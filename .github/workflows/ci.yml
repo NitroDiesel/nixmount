@@ -85,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo clippy --manifest-path driver/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --target-dir target/driver -- -D warnings
-        - run: cargo clippy --manifest-path driver/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --target-dir target/driver --features lab -- -D warnings
+      - run: cargo clippy --manifest-path driver/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --target-dir target/driver --features lab -- -D warnings
       - name: Build and inspect the unsigned driver without loading it
         shell: pwsh
         run: |
