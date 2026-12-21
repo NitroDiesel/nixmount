@@ -117,8 +117,9 @@ impl Fs {
 
     /// Writes `data` at `off`, allocating as needed. Data goes straight to its final
     /// location, ahead of the commit that publishes the metadata (ordered mode).
-    /// Returns bytes written; a short count means the volume filled up part way.
-    pub fn write_data(&mut self, ino: u32, raw: &mut [u8], off: u64, data: &[u8]) -> Result<usize> {
+    /// With require_full, fail in the allocation pass so op rollback releases
+    /// every reservation before any mapped data is overwritten.
+    pub fn write_data(&mut self, ino: u32, raw: &mut [u8], off: u64, data: &[u8], require_full: bool) -> Result<usize> {
         let bs = self.g.bs as u64;
         let max = self.max_file_size(raw);
         if off.checked_add(data.len() as u64).is_none_or(|e| e > max) {
@@ -147,7 +148,7 @@ impl Fs {
                 }
                 Run { phys: None, len, .. } => match self.alloc_file(ino, raw, lblk, len.min(want))? {
                     Some((p, n)) => (p, n as u64, true),
-                    None if done > 0 => break,
+                    None if done > 0 && !require_full => break,
                     None => return Err(FsError::NoSpace),
                 },
             };

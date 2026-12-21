@@ -15,6 +15,10 @@
 //! fresh delete-on-close fixture files on the guest's virtual disk instead.
 //! `--namespace-checks` renames, moves and deletes inside a new uniquely named
 //! tree on such a file. See driver_lab/namespace.rs.
+//! `--shell-checks` copies in and out, renames, moves and deletes with the
+//! Windows Shell's SHFileOperationW and no UI, between a new local temp
+//! directory and a new uniquely named tree on such a file. See
+//! driver_lab/shell.rs.
 //! All writable checks require the guest marker. See driver_lab/write.rs.
 use fscore::{BlockDev, Filesystem, FsError, MountOpts};
 use nixmount_drive::Session;
@@ -177,6 +181,9 @@ mod write;
 #[cfg(windows)]
 #[path = "driver_lab/namespace.rs"]
 mod namespace;
+#[cfg(windows)]
+#[path = "driver_lab/shell.rs"]
+mod shell;
 
 #[cfg(windows)]
 struct LabDevice(std::fs::File);
@@ -202,6 +209,21 @@ impl LabDevice {
 #[cfg(windows)]
 impl Link for LabDevice {
     fn call_with(&mut self, code: u32, input: &[u8], capacity: usize) -> Result<Vec<u8>, Refusal> {
+        let mut output = vec![0; capacity];
+        let returned = self.exchange(code, input, &mut output)?.len();
+        output.truncate(returned);
+        Ok(output)
+    }
+}
+
+#[cfg(windows)]
+impl LabDevice {
+    fn exchange<'a>(
+        &mut self,
+        code: u32,
+        input: &[u8],
+        output: &'a mut [u8],
+    ) -> Result<&'a [u8], Refusal> {
         use std::{os::windows::io::AsRawHandle, ptr};
         use windows_sys::Win32::{
             Foundation::{
@@ -210,7 +232,7 @@ impl Link for LabDevice {
             },
             System::IO::DeviceIoControl,
         };
-        let mut output = vec![0u8; capacity];
+        let capacity = output.len();
         let mut returned = 0;
         // SAFETY: synchronous handle, input and output remain live and distinct.
         // Empty buffers are passed as null with a zero length.
@@ -246,12 +268,7 @@ impl Link for LabDevice {
                 _ => Refusal::Os(error),
             });
         }
-        let returned = returned as usize;
-        if returned > capacity {
-            return Err(Refusal::Os(-1));
-        }
-        output.truncate(returned);
-        Ok(output)
+        output.get(..returned as usize).ok_or(Refusal::Os(-1))
     }
 }
 
@@ -728,9 +745,13 @@ fn main() -> io::Result<()> {
     if args == ["--namespace-checks"] {
         return write::run(write::Mode::Namespace);
     }
+    #[cfg(windows)]
+    if args == ["--shell-checks"] {
+        return write::run(write::Mode::Shell);
+    }
     Err(io::Error::other(
         "expected no arguments, --device, --device-checks, --view-checks, --write-checks, --pressure-checks, --semantics-checks, \
-         --copy-checks, --disk-checks or --namespace-checks on a Windows test VM",
+         --copy-checks, --disk-checks, --namespace-checks or --shell-checks on a Windows test VM",
     ))
 }
 

@@ -55,7 +55,9 @@ impl Session {
         let (status, value, len) = match self.execute(r, payload) {
             Ok(Reply::Done) => (Status::Ok, 0, 0),
             Ok(Reply::Handle(h)) => (Status::Ok, h, 0),
-            Ok(Reply::Count(n)) if r.op == Op::Write => (Status::Ok, n as u64, 0),
+            Ok(Reply::Count(n)) if matches!(r.op, Op::Write | Op::WritePart) => {
+                (Status::Ok, n as u64, 0)
+            }
             Ok(Reply::Count(n)) => (Status::Ok, 0, n),
             Ok(Reply::Capacity { total, free }) => {
                 payload[..8].copy_from_slice(&free.to_le_bytes());

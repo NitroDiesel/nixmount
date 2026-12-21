@@ -108,7 +108,7 @@ impl Fs {
                     set_size(&mut r, target.len() as u64);
                 } else {
                     r = self.new_inode(ino, S_IFLNK | 0o777, owner, self.data_flags());
-                    self.write_data(ino, &mut r, 0, target)?;
+                    self.write_data(ino, &mut r, 0, target, true)?;
                 }
                 (r, FileKind::Symlink)
             }
@@ -281,7 +281,7 @@ impl Fs {
         self.put_inode(dir, raw)
     }
 
-    fn op_write(&mut self, ino: u32, off: u64, data: &[u8]) -> Result<usize> {
+    fn op_write(&mut self, ino: u32, off: u64, data: &[u8], require_full: bool) -> Result<usize> {
         let mut raw = self.inode(ino)?;
         match raw.kind() {
             FileKind::File => {}
@@ -291,7 +291,7 @@ impl Fs {
         if raw.flags() & F_INLINE != 0 {
             return Err(FsError::ReadOnly);
         }
-        let n = self.write_data(ino, &mut raw, off, data)?;
+        let n = self.write_data(ino, &mut raw, off, data, require_full)?;
         let now = Time::now();
         set_mtime(&mut raw, now);
         set_ctime(&mut raw, now);
@@ -526,7 +526,12 @@ impl Filesystem for Ext4 {
 
     fn write(&self, ino: Ino, off: u64, data: &[u8]) -> Result<usize> {
         let n = id(ino)?;
-        self.op(|f| f.op_write(n, off, data))
+        self.op(|f| f.op_write(n, off, data, false))
+    }
+
+    fn write_full(&self, ino: Ino, off: u64, data: &[u8]) -> Result<()> {
+        let n = id(ino)?;
+        self.op(|f| f.op_write(n, off, data, true)).map(|_| ())
     }
 
     fn set_attr(&self, ino: Ino, attr: &SetAttr) -> Result<Stat> {

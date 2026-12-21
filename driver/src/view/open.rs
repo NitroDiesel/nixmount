@@ -171,20 +171,16 @@ pub(super) fn open(
     {
         return Err(STATUS_MEDIA_WRITE_PROTECTED);
     }
-    // CopyFile requests WRITE_DAC on writable destinations. The device ACL
-    // controls the open. Setting security remains unsupported.
+    // CopyFile and the Shell request WRITE_DAC on writable destinations,
+    // including an existing directory just created during a recursive copy.
+    // The device ACL controls the open. Setting security remains unsupported.
     // Reject supersede, delete-on-close, WRITE_OWNER and generic access.
     if !matches!(
         disposition,
         FILE_OPEN | FILE_OPEN_IF | FILE_CREATE | FILE_OVERWRITE | FILE_OVERWRITE_IF
     ) || options & (FILE_OPEN_BY_FILE_ID | FILE_DELETE_ON_CLOSE) != 0
         || access.rights & (0xf200_0000 | WRITE_OWNER) != 0
-        || (access.rights & WRITE_DAC != 0
-            && (access.rights & FILE_WRITE_DATA == 0
-                || !matches!(
-                    disposition,
-                    FILE_CREATE | FILE_OVERWRITE_IF | FILE_OVERWRITE | FILE_OPEN_IF
-                )))
+        || (access.rights & WRITE_DAC != 0 && access.rights & FILE_WRITE_DATA == 0)
     {
         return Err(STATUS_NOT_SUPPORTED);
     }
@@ -226,6 +222,9 @@ pub(super) fn open(
     };
     let (mut file, mut result) = lookup(root, path, disposition, dir)?;
     let mut publish = || {
+        if disposition == FILE_OPEN && access.rights & WRITE_DAC != 0 && !file.dir {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
         if file.dir && !target_dir && (regular || overwrite) {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         }

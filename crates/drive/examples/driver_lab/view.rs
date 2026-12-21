@@ -223,17 +223,18 @@ fn serve(
         writable,
     );
     let _ = bound.send(Ok(session));
+    let mut request = [0; FRAME];
     let mut response = [0; FRAME];
     let mut served = 0;
     // LAB_WAIT idles in the driver for a short bounded time. Busy means
     // nothing arrived, so the stop flag is due for a look.
     let result = loop {
-        match link.call(LAB_WAIT, &id) {
+        match link.exchange(LAB_WAIT, &id, &mut request) {
             Ok(frame) => {
                 let reply = if writable {
-                    service.serve_lab_write(&frame, &mut response)
+                    service.serve_lab_write(frame, &mut response)
                 } else {
-                    service.serve_read_only(&frame, &mut response)
+                    service.serve_read_only(frame, &mut response)
                 };
                 let reply = match reply {
                     Ok(reply) => reply,
@@ -244,8 +245,8 @@ fn serve(
                         )))
                     }
                 };
-                before_reply(&frame);
-                if let Err(e) = link.call(ANSWER, reply) {
+                before_reply(frame);
+                if let Err(e) = link.exchange(ANSWER, reply, &mut []) {
                     break Err(io::Error::other(format!(
                         "answer request {}: {e:?}",
                         served + 1
@@ -419,6 +420,36 @@ fn names(dir: &Path) -> io::Result<Vec<(String, fs::FileType)>> {
 }
 
 fn listing(drive: &Mapping) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW},
+    };
+    // The Shell probes individual children through a directory search.
+    // On the wide fixture a failure to filter would return another file.
+    for name in ["file-273", "missing"] {
+        let path = wide(&drive.path(&format!(r"wide\{name}")).to_string_lossy());
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: the path is terminated and data is writable for both calls.
+        unsafe {
+            let h = FindFirstFileW(path.as_ptr(), &mut data);
+            if h == INVALID_HANDLE_VALUE {
+                let e = io::Error::last_os_error();
+                if name != "missing" || e.raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32) {
+                    return Err(e);
+                }
+                continue;
+            }
+            let first = data.cFileName;
+            let more = FindNextFileW(h, &mut data);
+            let end = io::Error::last_os_error();
+            FindClose(h);
+            assert_ne!(name, "missing");
+            assert!(first.starts_with(&wide(name)));
+            assert_eq!(more, 0);
+            assert_eq!(end.raw_os_error(), Some(ERROR_NO_MORE_FILES as i32));
+        }
+    }
+    println!("exact directory searches passed");
     assert!(fs::metadata(drive.root())?.is_dir());
     println!("root metadata passed");
     let root = names(&drive.root())?;

@@ -57,7 +57,17 @@ fn from_filetime(bytes: &[u8]) -> Result<Option<Time>> {
     }
 }
 
+// At most one bounded allocation per serialized session. Staged bytes are
+// never visible through the filesystem, including on disconnect.
+struct StagedWrite {
+    handle: u64,
+    offset: u64,
+    total: usize,
+    data: Vec<u8>,
+}
+
 pub struct Session {
+    staged: Option<StagedWrite>,
     fs: Box<dyn Filesystem>,
     id: NonZeroU64,
     sequence: u64,
@@ -87,6 +97,7 @@ impl Session {
         )]);
         let objects = HashMap::from([(fs.root(), ROOT)]);
         Self {
+            staged: None,
             fs,
             id,
             sequence: 0,
@@ -177,11 +188,14 @@ impl Session {
                 Op::Create
                     | Op::Mkdir
                     | Op::Write
+                    | Op::BeginWrite
+                    | Op::WritePart
                     | Op::Truncate
                     | Op::Remove
                     | Op::Rename
                     | Op::SetTimes
                     | Op::Move
+                    | Op::Replace
                     | Op::Disposition
             );
         if mutation && !self.writable {
@@ -204,9 +218,28 @@ impl Session {
     }
 
     fn perform(&mut self, r: Request<'_>, output: &mut [u8]) -> Result<Reply> {
-        let ino = self.get(r.handle)?;
         use Op::*;
+        // Any intervening operation or wrong continuation discards the draft.
+        let staged = self.staged.take();
+        let ino = self.get(r.handle)?;
         match r.op {
+            WritePart => {
+                let mut w = staged.ok_or(FsError::Invalid("missing write start"))?;
+                if r.handle != w.handle
+                    || r.offset != w.offset + w.data.len() as u64
+                    || r.data.len()
+                        != (w.total - w.data.len()).min(nixmount_protocol::reply::MAX_WRITE)
+                {
+                    return Err(FsError::Invalid("invalid write continuation"));
+                }
+                w.data.extend_from_slice(r.data);
+                if w.data.len() < w.total {
+                    self.staged = Some(w);
+                    return Ok(Reply::Done);
+                }
+                self.fs.write_full(ino, w.offset, &w.data)?;
+                return Ok(Reply::Count(w.total));
+            }
             Open | Create | Mkdir => {
                 let dir = self.directory(ino)?;
                 if self.handles.len() >= MAX_HANDLES || self.last_handle == u64::MAX {
@@ -261,7 +294,7 @@ impl Session {
                 );
                 return Ok(Reply::Handle(self.last_handle));
             }
-            Read | Write | Truncate => {
+            Read | Write | BeginWrite | Truncate => {
                 if self.fs.stat(ino)?.kind != FileKind::File {
                     return Err(FsError::IsDir);
                 }
@@ -273,11 +306,22 @@ impl Session {
                         return self.fs.read(ino, r.offset, out).map(Reply::Count);
                     }
                     Write => {
-                        let count = self.fs.write(ino, r.offset, r.data)?;
-                        if count == 0 || count > r.data.len() {
-                            return Err(FsError::Io(std::io::Error::other("invalid write count")));
-                        }
-                        return Ok(Reply::Count(count));
+                        self.fs.write_full(ino, r.offset, r.data)?;
+                        return Ok(Reply::Count(r.data.len()));
+                    }
+                    BeginWrite => {
+                        let total = r
+                            .write_size()
+                            .ok_or(FsError::Invalid("invalid write size"))?;
+                        let mut data = Vec::new();
+                        data.try_reserve_exact(total)
+                            .map_err(|_| FsError::NoSpace)?;
+                        self.staged = Some(StagedWrite {
+                            handle: r.handle,
+                            offset: r.offset,
+                            total,
+                            data,
+                        });
                     }
                     _ => {
                         self.fs.set_attr(
@@ -336,7 +380,7 @@ impl Session {
                 };
                 self.fs.set_attr(ino, &attr)?;
             }
-            Move => {
+            Move | Replace => {
                 if self.pending.contains(&ino) {
                     return Err(FsError::Invalid(PENDING));
                 }
@@ -347,17 +391,49 @@ impl Session {
                     self.get(r.offset)?
                 };
                 self.directory(to)?;
-                // Both engines treat a rename onto a second hard link to the
-                // same inode as a no-op. Never rebind our handle to that link.
-                if to != f.parent || r.data != f.name {
-                    match self.fs.lookup(to, r.data) {
-                        Ok(_) => return Err(FsError::Exists),
-                        Err(FsError::NotFound) => (),
-                        Err(e) => return Err(e),
-                    }
+                if to == f.parent && r.data == f.name {
+                    return Ok(Reply::Done);
                 }
+                // Keep both checks and the engine rename in the same serialized
+                // dispatch. The target is never unlinked in a separate operation.
+                let mut retired = None;
+                let replace = match self.fs.lookup(to, r.data) {
+                    Err(FsError::NotFound) => false,
+                    Err(e) => return Err(e),
+                    Ok(target) => {
+                        // A second hard link to the source would be a no-op in
+                        // the engine. Never rebind our open handle to that link.
+                        if r.op != Replace || target == ino {
+                            return Err(FsError::Exists);
+                        }
+                        if target.tree != to.tree || target == self.fs.root() {
+                            return Err(FsError::CrossDevice);
+                        }
+                        if self.pending.contains(&target) {
+                            return Err(FsError::Invalid(PENDING));
+                        }
+                        if self.handles.values().any(|open| open.ino == target) {
+                            return Err(FsError::Invalid(SHARING));
+                        }
+                        let victim = self.fs.stat(target)?;
+                        if victim.kind != FileKind::File
+                            || self.fs.stat(ino)?.kind != FileKind::File
+                        {
+                            return Err(FsError::Unsupported(
+                                "only regular files can be replaced".into(),
+                            ));
+                        }
+                        if victim.nlink == 1 {
+                            retired = Some(target);
+                        }
+                        true
+                    }
+                };
                 let new_name = r.data.to_vec();
-                self.fs.rename(f.parent, &f.name, to, &new_name, false)?;
+                self.fs.rename(f.parent, &f.name, to, &new_name, replace)?;
+                if let Some(old) = retired {
+                    self.objects.remove(&old);
+                }
                 let f = self.handles.get_mut(&r.handle).ok_or(BAD_HANDLE)?;
                 f.parent = to;
                 f.name = new_name;
@@ -436,6 +512,11 @@ impl Session {
 
     pub fn detach(self) -> Result<()> {
         self.fs.unmount()?;
+        if self.staged.is_some() {
+            return Err(FsError::Io(std::io::Error::other(
+                "detached during a write",
+            )));
+        }
         if !self.pending.is_empty() {
             return Err(FsError::Io(std::io::Error::other(
                 "detached with pending deletions",

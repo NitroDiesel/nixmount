@@ -49,9 +49,13 @@ impl File {
         // x64 FILE_RENAME_INFORMATION. RootDirectory is a user handle, never
         // dereference it or resolve a drive letter supplied in the buffer.
         let h = src.first_chunk::<20>().ok_or(STATUS_INFO_LENGTH_MISMATCH)?;
-        if class == FileRenameInformationEx
-            && u32::from_le_bytes([h[0], h[1], h[2], h[3]]) & !3 != 0
-        {
+        // The classic structure has a one-byte Boolean followed by padding.
+        let flags = if class == FileRenameInformationEx {
+            u32::from_le_bytes([h[0], h[1], h[2], h[3]])
+        } else {
+            u32::from(h[0] != 0)
+        };
+        if flags & !3 != 0 {
             return Err(STATUS_NOT_SUPPORTED);
         }
         let length = u32::from_le_bytes([h[16], h[17], h[18], h[19]]) as usize;
@@ -89,9 +93,14 @@ impl File {
         if !safe_name(&name[..n]) {
             return Err(STATUS_OBJECT_NAME_INVALID);
         }
-        // Even when the caller permits replacement, the worker must refuse
-        // collisions until it can preserve the displaced inode for open files.
-        rpc(self.session, Op::Move, self.handle, to, &name[..n], &mut [])?;
+        // The worker still refuses replacement of an open file, including
+        // POSIX requests which would need to preserve the displaced inode.
+        let op = if flags & 1 != 0 {
+            Op::Replace
+        } else {
+            Op::Move
+        };
+        rpc(self.session, op, self.handle, to, &name[..n], &mut [])?;
         self.flush()
     }
 
@@ -167,33 +176,46 @@ impl File {
         if pos > i64::MAX as u64 - src.len() as u64 {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        // A failed later frame must not leave an unreported prefix. The
+        // worker reserves one request and applies it in a single engine op.
+        let op = if src.len() > MAX_WRITE {
+            let total = (src.len() as u32).to_le_bytes();
+            rpc(
+                self.session,
+                Op::BeginWrite,
+                self.handle,
+                pos,
+                &total,
+                &mut [],
+            )?;
+            Op::WritePart
+        } else {
+            Op::Write
+        };
         let mut done = 0usize;
         while done < src.len() {
-            // Finish the first partial block, then send whole blocks. Avoid
-            // rewriting the same CoW block on both sides of a frame boundary.
-            let room = MAX_WRITE - (pos as usize + done) % MAX_WRITE;
-            let end = smaller(done + room, src.len());
+            let end = smaller(done + MAX_WRITE, src.len());
             let part = src.get(done..end).ok_or(STATUS_DATA_ERROR)?;
             let count = rpc(
                 self.session,
-                Op::Write,
+                op,
                 self.handle,
                 pos + done as u64,
                 part,
                 &mut [],
             )?
             .0 as usize;
-            if count == 0 || count > part.len() {
+            if count != if end == src.len() { end } else { 0 } {
                 return Err(STATUS_DATA_ERROR);
             }
-            done = done.checked_add(count).ok_or(STATUS_DATA_ERROR)?;
-            let new_end = pos + done as u64;
-            self.changed(if self.size > new_end {
-                self.size
-            } else {
-                new_end
-            })?;
+            done = end;
         }
+        let new_end = pos + done as u64;
+        self.changed(if self.size > new_end {
+            self.size
+        } else {
+            new_end
+        })?;
         if through {
             self.flush()?;
         }

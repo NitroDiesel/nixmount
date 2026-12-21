@@ -21,7 +21,7 @@ use windows_sys::Win32::{
 };
 
 /// The file kept after the cross-directory move: pattern(MOVED_SEED, MOVED).
-/// Several 4 KiB frames, and not a multiple of one.
+/// Not a multiple of a 4 KiB block.
 const MOVED_SEED: u64 = 20;
 const MOVED: usize = 3 * 4096 + 777;
 const RENAMED: &[u8] = b"renamed through the NixMount lab view\n";
@@ -61,7 +61,7 @@ pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Resul
     ns.rename_file()?;
     ns.move_across()?;
     ns.rename_dir()?;
-    ns.refuse_replace()?;
+    ns.replace()?;
     ns.cancel_delete()?;
     ns.delete_file()?;
     ns.remove_dirs()?;
@@ -234,7 +234,7 @@ impl Ns<'_> {
         Ok(())
     }
 
-    /// Move a multi-frame file from one directory to another. It stays to the end.
+    /// Move a file from one directory to another. It stays to the end.
     fn move_across(&mut self) -> io::Result<()> {
         let (from, to) = (self.rel("from"), self.rel("to"));
         self.dir(&from)?;
@@ -266,22 +266,24 @@ impl Ns<'_> {
         Ok(())
     }
 
-    /// Replacement is unsupported: std::fs::rename asks for it and must fail,
-    /// MoveFileExW without replace must report the collision. Both files keep
-    /// their names and bytes.
-    fn refuse_replace(&mut self) -> io::Result<()> {
+    /// A save must preserve both names on refusal. A closed destination
+    /// may be replaced only when the caller requested that behavior.
+    fn replace(&mut self) -> io::Result<()> {
         let (a, b) = (self.rel("keep-source.txt"), self.rel("keep-target.txt"));
         self.file(&a, KEEP_SOURCE)?;
         self.file(&b, KEEP_TARGET)?;
-        let step = "std::fs::rename over an existing file";
+        let step = "std::fs::rename over an open file";
         let target = self.at(&b)?;
-        match fs::rename(self.guarded(&a, step)?, &target) {
-            Ok(()) => return Err(io::Error::other(format!("{step}: replaced the target"))),
-            Err(e) => println!(
-                "{step} refused: {e} [os code {}]",
-                e.raw_os_error().unwrap_or(-1)
-            ),
-        }
+        let mut reader = fs::File::open(&target)?;
+        refused(
+            fs::rename(self.guarded(&a, step)?, &target),
+            ERROR_SHARING_VIOLATION,
+            step,
+        )?;
+        let mut previous = Vec::new();
+        reader.read_to_end(&mut previous)?;
+        same(&previous, KEEP_TARGET, step)?;
+        drop(reader);
         self.holds(&a, step)?;
         self.holds(&b, step)?;
         let step = "MoveFileExW without replace over an existing file";
@@ -293,6 +295,26 @@ impl Ns<'_> {
         self.holds(&a, step)?;
         self.holds(&b, step)?;
         println!("refused replacement kept both files");
+
+        let saved = self.rel("saved.txt");
+        self.file(&saved, b"previous version\n")?;
+        for (draft, bytes) in [
+            ("save.tmp", b"first revision\n".as_slice()),
+            (
+                "from/save.tmp",
+                b"second revision after replacement\n".as_slice(),
+            ),
+        ] {
+            let source = self.rel(draft);
+            self.file(&source, bytes)?;
+            let to = self.at(&saved)?;
+            fs::rename(self.guarded(&source, "save by rename")?, to).at("save by rename")?;
+            self.gone(&source, "save by rename")?;
+            let moved = self.added.remove(&source).expect("just created");
+            self.added.insert(saved.clone(), moved);
+            self.holds(&saved, "replacement contents")?;
+        }
+        println!("same-directory and cross-directory file replacement passed");
         Ok(())
     }
 

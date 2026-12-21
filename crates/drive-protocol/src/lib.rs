@@ -9,7 +9,7 @@ pub mod request;
 pub const DEVICE_TYPE: u32 = 0x8337;
 /// Vendor function 0x800, METHOD_BUFFERED, FILE_READ_ACCESS.
 pub const GET_CAPABILITIES: u32 = (DEVICE_TYPE << 16) | (1 << 14) | (0x800 << 2);
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const HELLO_SIZE: usize = 16;
 pub const MAX_TRANSFER: usize = 1024 * 1024;
 pub const CAP_MOUNT: u32 = 1;

@@ -3,8 +3,9 @@
 //! separately to avoid allocating a buffer the size of its logical file.
 //!
 //! All writable checks require a guest marker and a verified lab mapping.
-//! Disk and namespace checks use only newly created, exclusive,
-//! delete-on-close files. The namespace checks are in namespace.rs.
+//! Disk, namespace and shell checks use only newly created, exclusive,
+//! delete-on-close files. The namespace checks are in namespace.rs, the
+//! Windows Shell checks in shell.rs.
 //! Capture is optional and never overwrites a previous result.
 use super::{
     decompress, mount,
@@ -49,6 +50,7 @@ pub enum Mode {
     Pressure,
     Disk,
     Namespace,
+    Shell,
 }
 
 pub fn run(mode: Mode) -> io::Result<()> {
@@ -144,7 +146,7 @@ fn scratch(name: &str, bytes: &[u8]) -> io::Result<FileDev> {
 fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
     let bytes = decompress(compressed)?;
     let pristine = walk(&*mount(name, Arc::new(Fixture(bytes.clone())), false)?)?;
-    let dev: Arc<dyn BlockDev> = if matches!(mode, Mode::Disk | Mode::Namespace) {
+    let dev: Arc<dyn BlockDev> = if matches!(mode, Mode::Disk | Mode::Namespace | Mode::Shell) {
         Arc::new(scratch(name, &bytes)?)
     } else {
         Arc::new(MemDev::new(bytes))
@@ -174,6 +176,7 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
                 pressure(name, drive, &mut added)
             }
             Mode::Namespace => super::namespace::checks(name, drive, &mut added),
+            Mode::Shell => super::shell::checks(name, drive, &mut added),
         })?
     };
     ensure!(
@@ -192,6 +195,7 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
         Mode::Write | Mode::Disk => capture(name, name, &image, &added, || legend(name))?,
         // The namespace checks already printed what the image must hold.
         Mode::Namespace => capture(name, &format!("{name}-namespace"), &image, &added, || {})?,
+        Mode::Shell => capture(name, &format!("{name}-shell"), &image, &added, || {})?,
         Mode::Copy | Mode::Semantics | Mode::Pressure => {}
     }
     Ok(())
@@ -229,15 +233,10 @@ fn pressure(name: &str, drive: &Mapping, added: &mut Tree) -> io::Result<()> {
         }
     }
     file.sync_all().at("pressure last sync")?;
-    // An error can leave a prefix of the failing write. Check every byte,
-    // including any progress Windows did not acknowledge to the caller.
+    // The failed request must not extend the file by even one frame.
     let stored = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     ensure!(
-        if full {
-            (written..written + 4 * MIB).contains(&stored)
-        } else {
-            stored == written
-        },
+        stored == written,
         "unexpected length {stored} after {written} acknowledged bytes"
     );
     drop(file);
@@ -813,46 +812,58 @@ fn large(drive: &Mapping, root: &str, added: &mut Tree) -> io::Result<()> {
 }
 
 /// A new local directory for copy sources and targets. Dropping it removes
-/// the files recorded in it, then the directory, and nothing else.
-struct Local {
-    dir: PathBuf,
-    files: Vec<PathBuf>,
+/// the paths recorded in it, newest first, then the directory, and nothing
+/// else. Directories are removed only when empty.
+pub(super) struct Local {
+    pub(super) dir: PathBuf,
+    paths: Vec<PathBuf>,
 }
 
 impl Local {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new(label: &str) -> io::Result<Self> {
         marker()?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("nixmount-lab-copy-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nixmount-lab-{label}-{}-{stamp}",
+            std::process::id()
+        ));
         fs::create_dir(&dir).at(format_args!("create {}", dir.display()))?;
-        Ok(Self { dir, files: vec![] })
+        Ok(Self { dir, paths: vec![] })
     }
 
     /// A path in the directory that does not exist yet, recorded for removal.
-    fn fresh(&mut self, name: &str) -> io::Result<PathBuf> {
+    /// Record a parent before its children.
+    pub(super) fn fresh(&mut self, name: &str) -> io::Result<PathBuf> {
         let path = self.dir.join(name);
-        ensure!(
-            fs::symlink_metadata(&path).is_err(),
-            "{} already exists",
-            path.display()
-        );
-        self.files.push(path.clone());
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    path.display().to_string(),
+                ))
+            }
+        }
+        self.paths.push(path.clone());
         Ok(path)
     }
 }
 
 impl Drop for Local {
     fn drop(&mut self) {
-        for file in &self.files {
-            match fs::remove_file(file) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    eprintln!("could not remove {}: {e}", file.display())
-                }
-                _ => {}
+        for path in self.paths.iter().rev() {
+            let removed = match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => Err(e),
+                Ok(meta) if meta.is_dir() => fs::remove_dir(path),
+                Ok(_) => fs::remove_file(path),
+            };
+            if let Err(e) = removed {
+                eprintln!("could not remove {}: {e}", path.display());
             }
         }
         if let Err(e) = fs::remove_dir(&self.dir) {
@@ -875,7 +886,7 @@ fn copy_file_w(from: &Path, to: &Path, step: &str) -> io::Result<()> {
 fn copies(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
     let root = format!("{BASE}/copy");
     let data = pattern(7, COPY);
-    let mut local = Local::new()?;
+    let mut local = Local::new("copy")?;
     let source = local.fresh("source.bin")?;
     let mut f = fs::OpenOptions::new()
         .write(true)

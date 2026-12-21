@@ -5,14 +5,16 @@ use crate::{
     VERSION,
 };
 
-// Keep a full filesystem block available after the larger request header.
-pub const MAX_WRITE: usize = 4096;
+// Four aligned blocks per round trip. The broker holds one frame in static
+// storage. Keep the copy under the kernel queue lock bounded.
+pub const MAX_WRITE: usize = 16 * 1024;
 pub const FRAME: usize = crate::request::HEADER + MAX_WRITE;
 pub const HEADER: usize = 32;
-pub const MAX_READ: usize = 4096;
+pub const MAX_READ: usize = MAX_WRITE;
 const _: () = assert!(HEADER + MAX_READ <= FRAME);
 // One byte for kind, one byte for length and up to 255 filename bytes.
-pub const MAX_ENTRIES: usize = MAX_READ / 257;
+pub const MAX_ENTRIES: usize = 15;
+const _: () = assert!(MAX_ENTRIES * 257 <= MAX_READ);
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const OTHER: u8 = 3;
@@ -128,9 +130,10 @@ impl Expected {
         match r.op {
             Op::Info | Op::Volume => (),
             Op::Create | Op::Mkdir | Op::Flush if writable => (),
-            Op::Truncate | Op::SetTimes | Op::Move | Op::Disposition
+            Op::Truncate | Op::SetTimes | Op::Move | Op::Replace | Op::Disposition
                 if writable && r.handle != ROOT => {}
-            Op::Write
+            Op::BeginWrite if writable && r.write_size().is_some() => {}
+            Op::Write | Op::WritePart
                 if writable
                     && r.handle != ROOT
                     && (1..=MAX_WRITE).contains(&(r.length as usize)) => {}
@@ -201,8 +204,16 @@ impl Expected {
                 | Op::SetTimes
                 | Op::Flush
                 | Op::Move
+                | Op::Replace
+                | Op::BeginWrite
                 | Op::Disposition => value == 0 && payload.is_empty(),
-                Op::Write => value != 0 && value <= self.limit as u64 && payload.is_empty(),
+                Op::Write => value == self.limit as u64 && payload.is_empty(),
+                Op::WritePart => {
+                    (value == 0
+                        || (value > MAX_WRITE as u64
+                            && value <= crate::request::MAX_WRITE_REQUEST as u64))
+                        && payload.is_empty()
+                }
                 Op::Info => value <= i64::MAX as u64 && FileInfo::decode(payload).is_some(),
                 Op::Volume => {
                     let free = u64::from_le_bytes(payload.try_into().ok()?);

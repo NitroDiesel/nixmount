@@ -244,8 +244,8 @@ mod exchange {
             wake_worker();
             Ok((sequence, expected))
         })?;
-        // Flush and a close with pending deletion can commit a transaction.
-        let timeout = if matches!(op, Op::Flush | Op::Close) {
+        // The last write frame can submit up to 16 MiB to the engine.
+        let timeout = if matches!(op, Op::Flush | Op::Close | Op::WritePart) {
             -100_000_000i64
         } else {
             -10_000_000i64

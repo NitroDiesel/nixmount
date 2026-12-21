@@ -242,6 +242,11 @@ pub trait Filesystem: Send + Sync {
     /// Moves an entry; an existing target is replaced only if `replace` is set.
     fn rename(&self, from: Ino, name: &[u8], to: Ino, new_name: &[u8], replace: bool) -> Result<()>;
     fn write(&self, ino: Ino, off: u64, data: &[u8]) -> Result<usize>;
+    /// Reject insufficient allocation space before writing a prefix. This is
+    /// not a guarantee against media failure or power loss during data I/O.
+    fn write_full(&self, _ino: Ino, _off: u64, _data: &[u8]) -> Result<()> {
+        Err(FsError::Unsupported("full writes unavailable".into()))
+    }
     fn set_attr(&self, ino: Ino, attr: &SetAttr) -> Result<Stat>;
     /// Makes everything so far durable.
     fn sync(&self) -> Result<()>;

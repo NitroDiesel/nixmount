@@ -226,6 +226,50 @@ fn reject_bad_names_kinds_truncated_pages_and_unusable_handles() {
 }
 
 #[test]
+fn multi_frame_write_bounds_and_permissions() {
+    use nixmount_protocol::{reply::MAX_WRITE, request::MAX_WRITE_REQUEST};
+    let mut frame = [0; FRAME];
+    for size in [
+        0,
+        MAX_WRITE,
+        MAX_WRITE + 1,
+        MAX_WRITE_REQUEST,
+        MAX_WRITE_REQUEST + 1,
+    ] {
+        let data = (size as u32).to_le_bytes();
+        let start = Request {
+            op: Op::BeginWrite,
+            session: 1,
+            sequence: 1,
+            handle: 2,
+            offset: i64::MAX as u64 - size as u64,
+            length: 4,
+            data: &data,
+        };
+        let valid = size > MAX_WRITE && size <= MAX_WRITE_REQUEST;
+        assert_eq!(start.encode(&mut frame).is_some(), valid);
+        assert_eq!(Expected::for_view(&start, true).is_some(), valid);
+        assert!(Request {
+            offset: start.offset + 1,
+            ..start
+        }
+        .encode(&mut frame)
+        .is_none());
+        for r in [
+            start,
+            Request {
+                op: Op::WritePart,
+                ..start
+            },
+        ] {
+            assert!(Expected::for_request(&r).is_none());
+            assert!(Expected::for_view(&r, false).is_none());
+            assert!(Expected::for_view(&Request { handle: ROOT, ..r }, true).is_none());
+        }
+    }
+}
+
+#[test]
 fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
     use nixmount_protocol::reply::MAX_WRITE;
     let mut q = Broker::new();
@@ -277,6 +321,7 @@ fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
     let mut answer = [0; HEADER + 1];
     for (status, value, len) in [
         (Status::Ok, 0, HEADER),
+        (Status::Ok, 1, HEADER),
         (Status::Ok, MAX_WRITE as u64 + 1, HEADER),
         (Status::Ok, 1, HEADER + 1),
         (Status::Io, 1, HEADER),
@@ -321,7 +366,14 @@ fn namespace_changes_require_writable_view_and_open_nonroot_handle() {
         data: &[],
         ..rename
     };
-    for r in [rename, delete] {
+    for r in [
+        rename,
+        Request {
+            op: Op::Replace,
+            ..rename
+        },
+        delete,
+    ] {
         let len = r.encode(&mut frame).unwrap();
         assert_eq!(q.control(1, LAB_POST, &frame[..len], 0), Err(Unsupported));
         assert_eq!(q.post_view(&r, false).unwrap_err(), Unsupported);

@@ -45,6 +45,35 @@ pub struct File {
     target_dir: bool,
     pending: bool,
     cookie: Option<u64>,
+    // Captured once per directory handle. A zero length means list all.
+    filter: Option<Search>,
+}
+#[derive(Clone, Copy)]
+struct Search {
+    len: u8,
+    name: [u8; 255],
+}
+impl Search {
+    fn new(pattern: &[u16]) -> Result<Self> {
+        let mut search = Self {
+            len: 0,
+            name: [0; 255],
+        };
+        if pattern.is_empty() || pattern == [42] {
+            return Ok(search);
+        }
+        for &unit in pattern {
+            if unit > 127 || search.len == 255 {
+                return Err(STATUS_OBJECT_NAME_INVALID);
+            }
+            search.name[search.len as usize] = unit as u8;
+            search.len += 1;
+        }
+        if !safe_name(&search.name[..search.len as usize]) {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        Ok(search)
+    }
 }
 // Avoid iterator adapters that emit C++ EH personality references under MSVC CFG.
 fn slot(table: &mut [File], key: usize) -> Option<&mut File> {
@@ -112,6 +141,7 @@ impl File {
         target_dir: false,
         pending: false,
         cookie: None,
+        filter: None,
     };
     fn close(self) {
         let _ = self.close_checked();
@@ -351,7 +381,7 @@ fn volume(f: File, class: i32, dst: &mut [u8]) -> Result<usize> {
 
 // One entry per call is valid even without SL_RETURN_SINGLE_ENTRY. Never
 // advance past an entry when the caller supplied too small an output buffer.
-fn list(f: File, class: i32, restart: bool, dst: &mut [u8]) -> Result<usize> {
+fn list(f: File, class: i32, restart: bool, pattern: &[u16], dst: &mut [u8]) -> Result<usize> {
     if !f.dir {
         return Err(STATUS_NOT_A_DIRECTORY);
     }
@@ -364,6 +394,22 @@ fn list(f: File, class: i32, restart: bool, dst: &mut [u8]) -> Result<usize> {
         FileNamesInformation => 12,
         _ => return Err(STATUS_INVALID_INFO_CLASS),
     };
+    // Windows captures the first pattern, including across restarts. Do
+    // not turn a repeated exact lookup into a wildcard enumeration.
+    let search = match f.filter {
+        Some(s) => s,
+        None => {
+            let s = Search::new(pattern)?;
+            files(|id, t| {
+                if id == f.session {
+                    if let Some(e) = slot(t, f.key) {
+                        e.filter = Some(s);
+                    }
+                }
+            });
+            s
+        }
+    };
     let mut cursor = if restart { Some(0) } else { f.cookie };
     // FindFirstFile expects FILE_NOT_FOUND for an empty initial search.
     // NO_MORE_FILES is reserved for a subsequent FindNextFile.
@@ -375,40 +421,51 @@ fn list(f: File, class: i32, restart: bool, dst: &mut [u8]) -> Result<usize> {
     for _ in 0..32 {
         let offset = cursor.ok_or(exhausted)?;
         let mut entry = [0; 257];
-        let (next, n) = rpc(f.session, Op::List, f.handle, offset, &[], &mut entry)?;
-        cursor = (next != 0).then_some(next);
-        if n == 0 {
-            return Err(exhausted);
-        }
-        let name = entry.get(2..n).ok_or(STATUS_DATA_ERROR)?;
-        if !matches!(entry[0], FILE | DIRECTORY) || !safe_name(name) {
-            continue;
-        }
+        let exact = search.len != 0;
+        let name = if exact {
+            cursor = None;
+            &search.name[..search.len as usize]
+        } else {
+            let (next, n) = rpc(f.session, Op::List, f.handle, offset, &[], &mut entry)?;
+            cursor = (next != 0).then_some(next);
+            if n == 0 {
+                return Err(exhausted);
+            }
+            let name = entry.get(2..n).ok_or(STATUS_DATA_ERROR)?;
+            if !matches!(entry[0], FILE | DIRECTORY) || !safe_name(name) {
+                continue;
+            }
+            name
+        };
         if name.len() > 255 {
             return Err(STATUS_DATA_ERROR);
         }
         let size = base + name.len() * 2;
         let b = fit(dst, size)?;
         let len = (name.len() * 2) as u32;
-        if class == FileNamesInformation {
-            b[8..12].copy_from_slice(&len.to_le_bytes());
-        } else {
+        if exact || class != FileNamesInformation {
             let child = match f.child(name, Op::Open) {
+                Err(STATUS_OBJECT_NAME_NOT_FOUND) if exact => return Err(exhausted),
                 Err(STATUS_DELETE_PENDING) => continue,
                 result => result?,
             };
-            if class == FileIdBothDirectoryInformation {
-                fit(b, 104)?[96..104].copy_from_slice(&child.info.object.to_le_bytes());
-            } else if class == FileIdFullDirectoryInformation {
-                fit(b, 80)?[72..80].copy_from_slice(&child.info.object.to_le_bytes());
-            }
-            let b = fit(b, 64)?;
-            times(&mut b[8..40], &child);
-            b[40..48].copy_from_slice(&child.size.to_le_bytes());
-            b[48..56].copy_from_slice(&child.info.allocated.to_le_bytes());
-            b[56..60].copy_from_slice(&child.attrs().to_le_bytes());
-            b[60..64].copy_from_slice(&len.to_le_bytes());
             child.close();
+            if class != FileNamesInformation {
+                if class == FileIdBothDirectoryInformation {
+                    fit(b, 104)?[96..104].copy_from_slice(&child.info.object.to_le_bytes());
+                } else if class == FileIdFullDirectoryInformation {
+                    fit(b, 80)?[72..80].copy_from_slice(&child.info.object.to_le_bytes());
+                }
+                let b = fit(b, 64)?;
+                times(&mut b[8..40], &child);
+                b[40..48].copy_from_slice(&child.size.to_le_bytes());
+                b[48..56].copy_from_slice(&child.info.allocated.to_le_bytes());
+                b[56..60].copy_from_slice(&child.attrs().to_le_bytes());
+                b[60..64].copy_from_slice(&len.to_le_bytes());
+            }
+        }
+        if class == FileNamesInformation {
+            b[8..12].copy_from_slice(&len.to_le_bytes());
         }
         utf16(&mut b[base..], name);
         files(|id, t| {
@@ -593,7 +650,7 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
                 (*fo).Flags & FO_WRITE_THROUGH != 0 || (*sp).Flags as u32 & SL_WRITE_THROUGH != 0;
             // Bound work per dispatch before making any change. A successful
             // disk WriteFile must cover the entire buffer, even across frames.
-            if len > 16 * 1024 * 1024 {
+            if len > nixmount_protocol::request::MAX_WRITE_REQUEST {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let (n, pos) = f.write(offset, slice::from_raw_parts(buf, len), through)?;
@@ -654,20 +711,25 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
             IRP_MJ_QUERY_VOLUME_INFORMATION => volume(f, (*params.cast::<QueryArgs>()).class, dst),
             _ => {
                 let q = &(*sp).Parameters.QueryDirectory;
-                if !q.FileName.is_null() {
+                let mut filter = &[][..];
+                if f.filter.is_none() && !q.FileName.is_null() {
                     let pattern = &*q.FileName;
-                    if pattern.Length != 0
-                        && (pattern.Length != 2
+                    if pattern.Length != 0 {
+                        if pattern.Length > pattern.MaximumLength
+                            || !pattern.Length.is_multiple_of(2)
+                            || pattern.Length > 510
                             || pattern.Buffer.is_null()
-                            || *pattern.Buffer != 42)
-                    {
-                        return Err(STATUS_NOT_SUPPORTED);
+                        {
+                            return Err(STATUS_OBJECT_NAME_INVALID);
+                        }
+                        filter = slice::from_raw_parts(pattern.Buffer, pattern.Length as usize / 2);
                     }
                 }
                 list(
                     f,
                     q.FileInformationClass,
                     (*sp).Flags as u32 & SL_RESTART_SCAN != 0,
+                    filter,
                     dst,
                 )
             }

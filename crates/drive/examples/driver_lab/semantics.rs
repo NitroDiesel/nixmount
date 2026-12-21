@@ -14,6 +14,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ},
 };
 
+const CHUNK: usize = nixmount_protocol::reply::MAX_WRITE * 3 + 1;
+
 pub(super) fn run(fs: Box<dyn fscore::Filesystem>) -> io::Result<usize> {
     // Hold the first write-through flush until another file has closed.
     // Its cleanup has a shorter deadline than the barrier itself.
@@ -100,7 +102,6 @@ fn check(drive: &Mapping, started: mpsc::Receiver<()>, resume: mpsc::Sender<()>)
 
     // Each append spans multiple RPC frames. A competing append may appear
     // before or after this write, but never between its frames.
-    const CHUNK: usize = 12_289;
     let mut files = Vec::new();
     for _ in 0..4 {
         drive.verify()?;
@@ -167,7 +168,7 @@ pub(super) fn verify(fs: &dyn fscore::Filesystem) -> io::Result<()> {
         assert_eq!(&buf[..61], &[0; 61]);
         assert_eq!(&buf[61..], b"end");
         let shared = fs.lookup(fs.root(), b"sharing.bin")?;
-        assert_eq!(fs.stat(shared)?.size, 8 + 4 * 12289);
+        assert_eq!(fs.stat(shared)?.size, 8 + 4 * CHUNK as u64);
         fs.unmount()
     };
     check().map_err(io::Error::other)

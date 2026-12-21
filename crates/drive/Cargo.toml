@@ -11,13 +11,13 @@ nixmount-protocol = { path = "../drive-protocol" }
 fscore = { path = "../fscore" }
 
 [dev-dependencies]
+fscore = { path = "../fscore", features = ["testkit"] }
 flate2 = "1"
 btrfs = { path = "../btrfs" }
 ext4 = { path = "../ext4" }
 
 [target.'cfg(windows)'.dev-dependencies]
-fscore = { path = "../fscore", features = ["testkit"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_UI_Shell"] }
 
 [[example]]
 name = "driver_lab"

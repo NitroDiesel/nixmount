@@ -4,6 +4,8 @@ use crate::{MAX_TRANSFER, VERSION};
 
 pub const HEADER: usize = 40;
 pub const ROOT: u64 = 1;
+/// Maximum size of one Windows write, including all its transport frames.
+pub const MAX_WRITE_REQUEST: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -29,6 +31,12 @@ pub enum Op {
     Move = 16,
     /// Mark or unmark an open object for removal when it closes.
     Disposition = 17,
+    /// As Move, with explicit permission to replace an existing regular file.
+    Replace = 18,
+    /// Offset and little-endian u32 length of a multi-frame Windows write.
+    BeginWrite = 19,
+    /// Contiguous data. Only the final frame may publish the write.
+    WritePart = 20,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +122,8 @@ impl<'a> Request<'a> {
             Open | Create | Mkdir | Remove => self.offset == 0 && component(self.data),
             Rename => self.offset != 0 && self.names().is_some(),
             List => self.data.is_empty() && (1..=128).contains(&self.length),
-            Read | Write => {
+            BeginWrite => self.write_size().is_some(),
+            Read | Write | WritePart => {
                 (self.op != Read || self.data.is_empty())
                     && self.length != 0
                     && self.offset <= i64::MAX as u64 - u64::from(self.length)
@@ -123,9 +132,19 @@ impl<'a> Request<'a> {
             Close | Flush | Stat | Info => self.offset == 0 && self.data.is_empty(),
             Volume => self.handle == ROOT && self.offset == 0 && self.data.is_empty(),
             SetTimes => self.offset == 0 && self.data.len() == 24,
-            Move => self.handle != ROOT && view_component(self.data),
+            Move | Replace => self.handle != ROOT && view_component(self.data),
             Disposition => self.handle != ROOT && self.offset <= 1 && self.data.is_empty(),
         }
+    }
+
+    pub fn write_size(&self) -> Option<usize> {
+        let size = u32::from_le_bytes(self.data.try_into().ok()?) as usize;
+        (self.op == Op::BeginWrite
+            && self.handle != ROOT
+            && size > crate::reply::MAX_WRITE
+            && size <= MAX_WRITE_REQUEST
+            && self.offset <= i64::MAX as u64 - size as u64)
+            .then_some(size)
     }
 
     /// Rename payload is old name, one zero byte, new name.
@@ -181,6 +200,9 @@ impl<'a> Request<'a> {
             15 => Op::SetTimes,
             16 => Op::Move,
             17 => Op::Disposition,
+            18 => Op::Replace,
+            19 => Op::BeginWrite,
+            20 => Op::WritePart,
             _ => return None,
         };
         let r = Self {

@@ -619,6 +619,11 @@ impl Filesystem for Btrfs {
         self.op(data.len() as u64 + 2 * 65536, |f| f.op_write(ino, off, data))
     }
 
+    fn write_full(&self, ino: Ino, off: u64, data: &[u8]) -> Result<()> {
+        // op_write publishes the whole extent change or rolls it back.
+        self.write(ino, off, data).map(|_| ())
+    }
+
     fn set_attr(&self, ino: Ino, attr: &SetAttr) -> Result<Stat> {
         self.op(2 * 65536, |f| f.op_set_attr(ino, attr))
     }
