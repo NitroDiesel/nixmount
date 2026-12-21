@@ -3,9 +3,9 @@ use crate::ipc::{self, Request, Response, Secret};
 use crate::mounts::MountRequest;
 use crate::volumes::{self, Target, Volume};
 use crate::human;
-use crate::winfsp::Mount;
+use crate::mounts::start_host;
 use fscore::{resolve, FileKind, Filesystem, MountOpts};
-use std::io::Write;
+pub use nixmount_image::export_inode;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -16,33 +16,29 @@ NixMount: mount ext2/3/4 and Btrfs volumes on Windows.
 
 Usage:
   nixmount                        Open the interface
+  nixmount driver status          Query the independent driver without mounting
   nixmount list                   List Linux volumes
   nixmount info <target>          Show a volume's details and write eligibility
   nixmount mount <target> [X:]    Mount through the service
-      --rw                        Allow writing (the default is read-only)
-      --foreground                Mount in this process until Ctrl+C
-      --codepage <n>              Decode names with Windows code page n
+      --foreground                Mount in this process until Enter
       --show-dotfiles             Don't mark dotfiles hidden
-      --uid <n> --gid <n>         Owner of new files
+  nixmount import <target> <local-file> </new/path> --rw --uuid <UUID>
+                                  Create one new file on an offline volume
   nixmount unmount <X:>           Commit and detach
-  nixmount automount on|off <target> [X:] [--rw]   Mount whenever the volume is present
+  nixmount automount on|off <target> [X:]   Mount whenever the volume is present
   nixmount sync                   Commit all mounted volumes now
   nixmount ls <target> [path]     List a directory without mounting
   nixmount export <target> <path> <dest>   Copy files out without mounting
   nixmount scrub <X:>             Verify checksums on a mounted volume
-  nixmount snapshot <X:> <name> [--read-only]    Snapshot a mounted Btrfs volume
-  nixmount subvolume list|create|delete <X:> [name]    Manage Btrfs subvolumes and snapshots
-  nixmount install                Set up everything, including the driver
+  nixmount subvolume list <X:>    List Btrfs subvolumes
+  nixmount install                Install the program and service
   nixmount uninstall              Remove everything setup added
   nixmount service run|debug      Run the service (debug: in this console)
 
 A target is an image file (optionally file#partition) or disk:partition, e.g. 1:3.
-Encrypted (LUKS) volumes ask for their passphrase in a window, or take the first line of piped input.
+Encrypted (LUKS) volumes ask for their passphrase in a window, or take the first line of piped input.";
 
-WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
-https://github.com/winfsp/winfsp";
-
-const MAX_EXPORT_DEPTH: u32 = 512;
+const HOST_HELP: &str = "Current drive letters are read-only Windows projections. Encrypted volumes can be browsed and exported.";
 
 fn parse_target(s: &str) -> Target {
     if let Some((d, p)) = s.split_once(':') {
@@ -87,11 +83,11 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
     args.len() != n
 }
 
-fn take_value(args: &mut Vec<String>, flag: &str) -> Option<String> {
-    let i = args.iter().position(|a| a == flag)?;
-    let v = args.get(i + 1).cloned();
-    args.drain(i..(i + 2).min(args.len()));
-    v
+fn take_number(args: &mut Vec<String>, flag: &str) -> Result<Option<u32>, String> {
+    let Some(i) = args.iter().position(|a| a == flag) else { return Ok(None) };
+    let n = args.get(i + 1).and_then(|s| s.parse().ok()).ok_or_else(|| format!("{flag} requires a number"))?;
+    args.drain(i..i + 2);
+    Ok(Some(n))
 }
 
 /// The longest passphrase taken, in bytes. cryptsetup's own limit is 512 characters.
@@ -216,7 +212,7 @@ fn cmd_info(target: &str) -> Result<(), String> {
     println!("Block size: {}", i.block_size);
     println!("Features:   {}", i.features.join(" "));
     if i.ro_reasons.is_empty() {
-        println!("Writing:    available with --rw");
+        println!("Writing:    available for explicit offline imports");
     }
     for r in &i.ro_reasons {
         println!("Read-only:  {r}");
@@ -250,48 +246,6 @@ fn cmd_ls(target: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies a file or directory tree out of a volume. Names are sanitised, so a hostile
-/// volume can't climb out of `dest`; symlinks are skipped rather than followed.
-fn export(fs: &dyn Filesystem, ino: fscore::Ino, dest: &Path, depth: u32, count: &mut u64) -> Result<(), String> {
-    // A crafted directory can contain its own ancestor.
-    if depth > MAX_EXPORT_DEPTH {
-        return Err(format!("{}: folders are nested too deeply", dest.display()));
-    }
-    let st = fs.stat(ino).map_err(|e| e.to_string())?;
-    match st.kind {
-        FileKind::Dir => {
-            std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-            let mut ents = vec![];
-            fs.read_dir(ino, 0, &mut |_, e| {
-                ents.push(e);
-                true
-            })
-            .map_err(|e| e.to_string())?;
-            for e in ents {
-                if let Some(name) = crate::names::host_component(&e.name) {
-                    export(fs, e.ino, &dest.join(name), depth + 1, count)?;
-                }
-            }
-        }
-        FileKind::File => {
-            let mut f = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; 1 << 20];
-            let mut off = 0;
-            loop {
-                let n = fs.read(ino, off, &mut buf).map_err(|e| format!("{}: {e}", dest.display()))?;
-                if n == 0 {
-                    break;
-                }
-                f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-                off += n as u64;
-            }
-            *count += 1;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 /// How many files were copied out, in words.
 pub fn exported(n: u64) -> String {
     if n == 1 {
@@ -303,31 +257,33 @@ pub fn exported(n: u64) -> String {
 
 pub fn export_path(fs: &dyn Filesystem, path: &str, dest: &Path) -> Result<u64, String> {
     let ino = resolve(fs, path).map_err(|e| e.to_string())?;
-    let mut count = 0;
-    export(fs, ino, dest, 0, &mut count)?;
-    Ok(count)
+    export_inode(fs, ino, dest)
 }
 
 fn foreground(req: MountRequest, key: Option<luks::Key>) -> Result<(), String> {
+    let point = req.resolve_point()?;
     let opts = MountOpts { write: req.write, cache_bytes: 0 };
     let fs = volumes::open(&req.target, opts, key.as_ref()).map_err(|e| e.to_string())?;
     let info = fs.info();
-    let point = if req.mount_point.is_empty() { "X:" } else { &req.mount_point };
-    let mount = Mount::start(fs.clone(), point, req.host_options())?;
+    let mount = start_host(&fs, &point, req.host_options())?;
     println!("Mounted {} at {} ({})", info.fs_type, point, if info.read_only { "read-only" } else { "read-write" });
     for r in info.ro_reasons.iter().chain(&info.notes) {
         println!("  {r}");
     }
     println!("Press Enter to unmount.");
-    let keep = fs.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        let _ = keep.sync();
-    });
+    if !info.read_only {
+        let keep = Arc::downgrade(&fs);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let Some(f) = keep.upgrade() else { return };
+            if let Err(e) = f.sync() { eprintln!("Commit failed: {e}"); return; }
+        });
+    }
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
-    drop(mount);
+    let detach = mount.stop();
     fs.unmount().map_err(|e| e.to_string())?;
+    detach?;
     println!("Unmounted cleanly.");
     Ok(())
 }
@@ -336,7 +292,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
     let cmd = args.remove(0);
     let arg = |i: usize| args.get(i).cloned().ok_or_else(|| format!("missing argument\n\n{USAGE}"));
     match cmd.as_str() {
-        "help" | "--help" | "-h" | "/?" => println!("{USAGE}"),
+        "help" | "--help" | "-h" | "/?" => println!("{USAGE}\n{HOST_HELP}"),
         "install" | "uninstall" if !crate::install::elevated() => {
             if !crate::install::relaunch_elevated(&cmd) {
                 return Err("administrator rights are needed".into());
@@ -350,6 +306,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             crate::install::uninstall()?;
             println!("NixMount is removed.");
         }
+        "driver" if args.as_slice() == ["status"] => crate::driver::status()?,
         "list" => {
             let vols = match ipc::call(&Request::Scan) {
                 Ok(Response::Volumes(v)) => v,
@@ -367,18 +324,35 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             let n = export_path(fs.as_ref(), &arg(1)?, &PathBuf::from(arg(2)?))?;
             println!("{}.", exported(n));
         }
+        "import" => {
+            let [name, source, dest, rw, flag, uuid] = args.as_slice() else { return Err(USAGE.into()) };
+            if rw != "--rw" || flag != "--uuid" || uuid.is_empty() { return Err(USAGE.into()); }
+            let target = parse_target(name);
+            let key = key_for(&target, name)?;
+            let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+            let meta = input.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_file() { return Err("choose a regular file".into()); }
+            crate::import::validate(dest).map_err(|e| e.to_string())?;
+            let opts = MountOpts { write: true, cache_bytes: 0 };
+            let (fs, _) = volumes::open_with_devices(&target, opts, key.as_ref(), Some(uuid)).map_err(|e| e.to_string())?;
+            let result = crate::import::copy_new(&*fs, &mut input, meta.len(), dest);
+            fs.unmount().map_err(|e| format!("Commit failed. Check the volume before retrying. {e}"))?;
+            result.map_err(|e| e.to_string())?;
+            println!("Imported {} bytes", meta.len());
+        }
         "mount" => {
             let fg = take_flag(&mut args, "--foreground");
             let write = take_flag(&mut args, "--rw");
             let show = take_flag(&mut args, "--show-dotfiles");
-            let codepage = take_value(&mut args, "--codepage").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let uid = take_value(&mut args, "--uid").and_then(|v| v.parse().ok());
-            let gid = take_value(&mut args, "--gid").and_then(|v| v.parse().ok());
+            let codepage = take_number(&mut args, "--codepage")?.unwrap_or(0);
+            let uid = take_number(&mut args, "--uid")?;
+            let gid = take_number(&mut args, "--gid")?;
+            if args.len() > 2 || args.iter().any(|a| a.starts_with("--")) { return Err(USAGE.into()); }
             let name = args.first().cloned().ok_or(USAGE)?;
             let target = parse_target(&name);
-            let key = key_for(&target, &name)?;
             let req = MountRequest {
                 target,
+                expected_uuid: None,
                 mount_point: args.get(1).cloned().unwrap_or_default(),
                 write,
                 hide_dotfiles: !show,
@@ -386,6 +360,9 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 uid,
                 gid,
             };
+            req.check_host(false)?;
+            req.check_host(!crate::host::SUPPORTS_ENCRYPTED && volumes::luks_header(&req.target).is_some())?;
+            let key = if crate::host::SUPPORTS_ENCRYPTED { key_for(&req.target, &name)? } else { None };
             if fg {
                 return foreground(req, key);
             }
@@ -402,13 +379,17 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
         }
         "automount" => {
             let write = take_flag(&mut args, "--rw");
+            if write && !crate::host::SUPPORTS_WRITES { return Err(HOST_HELP.into()); }
+            if args.len() > 3 || args.iter().any(|a| a.starts_with("--")) { return Err(USAGE.into()); }
             let (mode, target) = (args.first().cloned().ok_or(USAGE)?, args.get(1).cloned().ok_or(USAGE)?);
+            if !matches!(mode.as_str(), "on" | "off") { return Err(USAGE.into()); }
             if volumes::luks_header(&parse_target(&target)).is_some() {
                 return Err(crate::service::NO_AUTO_ENCRYPTED.into());
             }
             let uuid = open_for_reading(&target)?.info().uuid;
             let mount = (mode == "on").then(|| MountRequest {
                 target: parse_target(&target),
+                expected_uuid: Some(uuid.clone()),
                 mount_point: args.get(2).cloned().unwrap_or_default(),
                 write,
                 hide_dotfiles: true,
@@ -423,13 +404,17 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
         }
         "scrub" => {
             let point = arg(0)?;
-            call(&Request::Scrub { point })?;
+            let Response::Scrub(started) = call(&Request::Scrub { point })? else {
+                return Err("verification was not acknowledged, update the service".into());
+            };
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                let Response::Scrub(s) = call(&Request::ScrubProgress)? else { break };
+                let Response::Scrub(s) = call(&Request::ScrubProgress)? else { return Err("verification status unavailable".into()) };
+                if s.job != started.job { return Err("verification job changed".into()); }
                 if !s.running {
-                    println!("Scanned {}, {} repaired, {} errors.", human(s.scanned_bytes), s.repaired, s.errors.len());
+                    println!("Scanned {}, {} repaired, {} errors.", human(s.scanned_bytes), s.repaired, s.error_count);
                     s.errors.iter().for_each(|e| println!("  {e}"));
+                    if s.error_count != 0 { return Err("verification failed".into()); }
                     break;
                 }
             }
@@ -470,6 +455,19 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_mode_rejects_writes_before_opening_the_target() {
+        if crate::host::SUPPORTS_WRITES { return; }
+        for args in [
+            vec!["mount", "absent.img", "X:", "--rw"],
+            vec!["mount", "absent.img", "X:", "--rw", "--foreground"],
+            vec!["automount", "on", "absent.img", "X:", "--rw"],
+        ] {
+            let error = run(args.into_iter().map(String::from).collect()).unwrap_err();
+            assert!(error.contains("read-only"), "{error}");
+        }
+    }
 
     #[test]
     fn targets() {

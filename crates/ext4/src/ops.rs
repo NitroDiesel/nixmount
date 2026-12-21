@@ -126,10 +126,7 @@ impl Fs {
     /// Releases an inode whose last link is gone.
     pub fn drop_inode(&mut self, ino: u32, raw: &mut [u8]) -> Result<()> {
         let is_dir = raw.is_dir();
-        let has_blocks = raw.kind() != FileKind::Symlink || self.i_blocks(raw) > 0;
-        if has_blocks && raw.flags() & F_INLINE == 0 {
-            self.truncate_to(ino, raw, 0)?;
-        }
+        self.release_past_eof(ino, raw, 0)?;
         self.release_xattr_block(raw)?;
         raw.put_u16(0x1A, 0);
         raw.put_u32(0x14, Time::now().sec as u32);
@@ -338,15 +335,20 @@ impl Fs {
     }
 
     /// Walks all in-use inodes, validating metadata checksums and block references.
-    fn scrub_all(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<CheckReport> {
+    fn scrub_all(&self, progress: &mut dyn FnMut(u64, u64), gate: &fscore::ScrubGate) -> Result<CheckReport> {
         let mut rep = CheckReport::default();
         let total = self.g.inodes as u64;
+        progress(0, total);
         for g in 0..self.g.groups {
+            gate.checkpoint()?;
             if self.gd_flags(g) & crate::alloc::BG_INODE_UNINIT != 0 {
                 continue;
             }
             let bm = self.block(self.inode_bitmap_loc(g))?;
             for bit in 0..self.g.ipg as usize {
+                if bit % 256 == 0 {
+                    gate.checkpoint()?;
+                }
                 if bm[bit / 8] & (1 << (bit % 8)) == 0 {
                     continue;
                 }
@@ -363,7 +365,7 @@ impl Fs {
                 };
                 match check(ino) {
                     Ok(n) => rep.scanned_bytes += n,
-                    Err(e) => rep.errors.push(format!("inode {ino}: {e}")),
+                    Err(e) => rep.record_error(format!("inode {ino}: {e}")),
                 }
                 if ino.is_multiple_of(4096) {
                     progress(ino as u64, total);
@@ -381,7 +383,7 @@ impl Ext4 {
     }
 
     fn write_lock(&self) -> Result<RwLockWriteGuard<'_, Fs>> {
-        self.fs.write().map_err(|_| FsError::Corrupt("engine stopped after an internal error".into()))
+        self.gate.write(&self.fs)
     }
 
     /// Runs one mutation as an atomic step of the transaction.
@@ -392,7 +394,11 @@ impl Ext4 {
         fs.begin_op();
         match f(&mut fs) {
             Ok(v) => {
-                fs.undo = None;
+                // The next data I/O bypasses the metadata cache. Finish any journaled
+                // truncate tail before releasing this exclusive lock.
+                if fs.undo.take().is_some_and(|u| u.staged_tail) {
+                    fs.commit()?;
+                }
                 Ok(v)
             }
             Err(FsError::NoSpace) if !fs.pending_free.is_empty() => {
@@ -471,7 +477,7 @@ impl Filesystem for Ext4 {
         if size > f.g.bs.max(FAST_SYMLINK) {
             return corrupt("symlink target too long");
         }
-        if f.i_blocks(&raw) == 0 && raw.flags() & (F_EXTENTS | F_INLINE) == 0 && size < FAST_SYMLINK {
+        if f.fast_symlink(&raw) && size < FAST_SYMLINK {
             return Ok(raw[I_BLOCK..I_BLOCK + size].to_vec());
         }
         let mut v = vec![0; size];
@@ -529,6 +535,12 @@ impl Filesystem for Ext4 {
     }
 
     fn sync(&self) -> Result<()> {
+        {
+            let f = self.read_lock()?;
+            if f.failure.is_none() && f.dirty.is_empty() && f.pending_free.is_empty() && f.touched.is_empty() {
+                return Ok(());
+            }
+        }
         self.write_lock()?.commit()
     }
 
@@ -537,6 +549,8 @@ impl Filesystem for Ext4 {
     }
 
     fn scrub(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<CheckReport> {
-        self.read_lock()?.scrub_all(progress)
+        let mut f = self.write_lock()?;
+        f.commit()?;
+        RwLockWriteGuard::downgrade(f).scrub_all(progress, &self.gate)
     }
 }

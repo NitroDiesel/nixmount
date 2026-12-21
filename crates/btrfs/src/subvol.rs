@@ -72,7 +72,7 @@ impl Fs {
         let mut parent = self.inode_item(dir)?;
         self.bump_dir(&mut parent, -2 * name.len() as i64);
         self.write_inode(dir, &parent)?;
-        if self.root_item(UUID_TREE).is_ok() {
+        if self.has_tree(UUID_TREE)? {
             let uuid = &item[247..263];
             let k = Key::new(uuid.u64_at(0), K_UUID_SUBVOL, uuid.u64_at(8));
             if self.get(self.tree(UUID_TREE)?, k)?.is_some() {
@@ -132,7 +132,7 @@ impl Fs {
     }
 
     fn register_uuid(&mut self, uuid: &[u8], id: u64) -> Result<()> {
-        if self.root_item(UUID_TREE).is_err() {
+        if !self.has_tree(UUID_TREE)? {
             return Ok(());
         }
         let k = Key::new(uuid.u64_at(0), K_UUID_SUBVOL, uuid.u64_at(8));
@@ -188,7 +188,7 @@ impl Fs {
 
     fn alloc_subvol_root(&mut self, id: u64) -> Result<Root> {
         let bytenr = self.fresh_leaf(id)?;
-        let r = Root { bytenr, level: 0 };
+        let r = Root { bytenr, level: 0, gen: self.txn.gen };
         self.set_root(id, r);
         Ok(r)
     }
@@ -215,7 +215,7 @@ impl Fs {
         let source = self.cow_root_for_snapshot(src.tree)?;
         let copy = self.copy_root(id, source)?;
         self.update_item(ROOT_TREE, src_key, |d| d.put_u64(200, gen))?;
-        let (lvl, node) = (copy.level, self.node(copy.bytenr, Some(copy.level))?);
+        let (lvl, node) = (copy.level, self.node(copy)?);
         debug_assert_eq!(level(&node), lvl);
         debug_assert!(nritems(&node) > 0 || lvl == 0);
         self.ref_children_for_snapshot(&node, id)?;

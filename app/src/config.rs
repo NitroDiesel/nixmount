@@ -44,19 +44,44 @@ fn old_dir() -> PathBuf {
 }
 
 impl Config {
-    pub fn load() -> Config {
-        std::fs::read(dir().join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    pub fn load() -> Result<Config, String> {
+        let folder = dir();
+        if folder.try_exists().map_err(|e| e.to_string())? && !locked_down(&folder) {
+            return Err("Unsafe settings directory permissions".into());
+        }
+        read_settings(&folder)
     }
 
-    /// Writes through a temporary file, so a crash can't leave half a config behind.
-    pub fn save(&self) -> Result<(), String> {
-        let d = dir();
+    pub fn update(edit: impl FnOnce(&mut Config)) -> Result<(), String> {
         prepare()?;
-        let tmp = d.join(TEMPORARY);
-        let body = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, d.join(FILE)).map_err(|e| e.to_string())
+        update_settings(&dir(), edit)
     }
+}
+
+fn read_settings(dir: &Path) -> Result<Config, String> {
+    match std::fs::read(dir.join(FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Invalid settings: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(format!("Cannot read settings: {e}")),
+    }
+}
+
+fn update_settings(dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<(), String> {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = read_settings(dir)?;
+    edit(&mut config);
+    let tmp = dir.join(TEMPORARY);
+    let body = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
+    let save = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(FILE))
+    };
+    save().map_err(|e| format!("Cannot save settings: {e}"))
 }
 
 /// The settings folder's permissions: owned by Administrators, full control for SYSTEM and
@@ -101,7 +126,11 @@ fn locked_down(d: &Path) -> bool {
 
 /// Creates the folder with its permissions already in place.
 fn create_locked(d: &Path) -> Result<(), String> {
-    let (sddl, path) = (crate::wide(LOCKED), crate::wide(&d.to_string_lossy()));
+    create_private_dir(d, LOCKED)
+}
+
+pub(crate) fn create_private_dir(d: &Path, permissions: &str) -> Result<(), String> {
+    let (sddl, path) = (crate::wide(permissions), crate::wide(&d.to_string_lossy()));
     let mut sd = null_mut();
     // SAFETY: strings are NUL-terminated; on success `sd` is LocalAlloc'd and freed below.
     unsafe {
@@ -124,32 +153,35 @@ fn create_locked(d: &Path) -> Result<(), String> {
 pub fn prepare() -> Result<(), String> {
     let d = dir();
     if d.exists() {
-        return Ok(());
+        if !locked_down(&d) { return Err("Unsafe settings directory permissions".into()); }
+        return bring_over(&old_dir(), &d);
     }
     if let Some(program) = d.parent() {
         std::fs::create_dir_all(program).map_err(|e| e.to_string())?;
     }
     create_locked(&d)?;
-    bring_over(&old_dir(), &d);
-    Ok(())
+    bring_over(&old_dir(), &d)
 }
 
 /// Moves settings from where versions up to 0.2.1 kept them. Any user could create that
 /// folder, so it is believed only if its permissions show that an install locked it, and
 /// otherwise left exactly as it is: it isn't ours.
-fn bring_over(old: &Path, new: &Path) {
-    if locked_down(old) {
-        move_settings(old, new);
+fn bring_over(old: &Path, new: &Path) -> Result<(), String> {
+    if !new.join(FILE).try_exists().map_err(|e| e.to_string())? && locked_down(old) {
+        move_settings(old, new).map_err(|e| format!("Cannot migrate settings: {e}"))?;
     }
+    Ok(())
 }
 
-/// The old copy goes only once the new one is in place: settings that can't be copied stay
-/// where they were, not nowhere.
-fn move_settings(old: &Path, new: &Path) {
+fn move_settings(old: &Path, new: &Path) -> std::io::Result<()> {
     let from = old.join(FILE);
-    if !from.exists() || std::fs::copy(&from, new.join(FILE)).is_ok() {
-        remove_from(old);
+    if from.try_exists()? {
+        let tmp = new.join(TEMPORARY);
+        std::fs::copy(&from, &tmp)?;
+        std::fs::rename(tmp, new.join(FILE))?;
     }
+    remove_from(old);
+    Ok(())
 }
 
 fn remove_from(d: &Path) {
@@ -169,6 +201,23 @@ pub fn remove() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_edits_are_serialized_and_bad_settings_survive() {
+        let dir = std::env::temp_dir().join(format!("nixmount-config-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let d = &dir;
+                scope.spawn(move || update_settings(d, |c| c.images.push(format!("{i}.img").into())).unwrap());
+            }
+        });
+        assert_eq!(read_settings(&dir).unwrap().images.len(), 8);
+        std::fs::write(dir.join(FILE), b"broken").unwrap();
+        assert!(update_settings(&dir, |c| c.images.clear()).is_err());
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), b"broken");
+        remove_from(&dir);
+    }
 
     #[test]
     fn only_a_folder_locked_to_administrators_is_trusted() {
@@ -193,7 +242,7 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(old.join(FILE), r#"{"images":["C:\\planted.img"]}"#).unwrap();
-        bring_over(&old, &new);
+        bring_over(&old, &new).unwrap();
         assert!(old.join(FILE).exists() && !new.join(FILE).exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -205,10 +254,10 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join(FILE), "{}").unwrap();
         // Nowhere to copy to: the settings stay where they were.
-        move_settings(&old, &new);
+        assert!(move_settings(&old, &new).is_err());
         assert!(old.join(FILE).exists());
         std::fs::create_dir_all(&new).unwrap();
-        move_settings(&old, &new);
+        move_settings(&old, &new).unwrap();
         assert!(new.join(FILE).exists() && !old.exists());
         std::fs::remove_dir_all(&base).unwrap();
     }

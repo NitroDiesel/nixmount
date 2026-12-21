@@ -7,12 +7,14 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+nixmount-protocol = { path = "../crates/drive-protocol" }
+nixmount-image = { path = "../crates/image" }
 fscore = { path = "../crates/fscore" }
 ext4 = { path = "../crates/ext4" }
 btrfs = { path = "../crates/btrfs" }
 luks = { path = "../crates/luks" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
@@ -25,6 +27,7 @@ features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_ProjectedFileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
@@ -50,3 +53,6 @@ embed-resource = "3"
 
 [dev-dependencies]
 flate2 = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_Vhd"] }

@@ -2,32 +2,25 @@
 
 ## Why user mode
 
-Ext4Fsd and WinBtrfs are kernel drivers. That design has three costs that no amount of care
-removes:
+The filesystem engines run in user mode. They use safe Rust and share the same traits
+on Windows and Linux. The desktop executable currently uses Windows ProjFS.
 
-- A parser bug on a hostile or damaged disk is a kernel bug: a blue screen at best.
-- New drivers need Microsoft's attestation signing to load under Secure Boot.
-- Nothing about a kernel driver can be tested without a machine to crash.
-
-NixMount keeps all filesystem logic in an ordinary process and uses [WinFsp], an existing signed
-driver, to forward Windows file requests to it. The price is a process hop per request. In
-exchange a panic fails one request, the engines contain no `unsafe`, and they run unchanged on
-Linux, where they can be judged by real tools.
-
-WinFsp is the only way to get this that gives a real filesystem. A driver of NixMount's own would
-need attestation signing and bring back everything above. Serving a loopback WebDAV or SMB share
-has no real file semantics, and WebDAV caps files at about 4 GB. ProjFS and Cloud Files don't give
-a drive letter. So WinFsp's signed, unmodified installer ships inside the executable.
+* The provider dynamically loads ProjectedFSLib from System32. Windows asks it
+  for sorted directory entries, placeholder metadata and aligned byte ranges. Each
+  mount has a fresh local cache and a drive letter mapped with DefineDosDevice.
+  Windows caches reads and has no general write-through contract here. NixMount
+  refuses writable and encrypted projections before opening the volume. It removes
+  the exact drive mapping and stops callbacks before removing the cache.
+* The [independent driver](../driver/README.md) builds separately. Its control
+  device owns one bounded read-only request queue. An isolated lab build accepts
+  test requests, and a portable harness exercises the same queue in memory. The
+  normal driver has no volume device to produce Windows file requests yet.
 
 ## Setup
 
-`nixmount.exe` is its own installer: `install.rs` handles install, upgrade and uninstall, with the
-WinFsp MSI embedded through `include_bytes!`. The MSI stays on disk in the executable and is only
-paged in during setup, so it costs no memory while running. A copy kept in the program folder
-marks that NixMount installed WinFsp, which is how uninstalling knows whether to remove it.
-
-To update WinFsp, replace `app/res/winfsp-*.msi` with a new release, checking its signature, and
-change the path in `install.rs`.
+The desktop executable installs itself. The service owns mounts. Setup uses Windows
+APIs for known folders, shortcuts and service management. It waits for shutdown and
+checks the final status before replacing the program. Setup does not install a kernel driver.
 
 ## Layout
 
@@ -36,8 +29,14 @@ crates/fscore   Block device trait, partition and signature detection, the Files
 crates/ext4     ext2/3/4 engine            #![forbid(unsafe_code)]
 crates/btrfs    Btrfs engine               #![forbid(unsafe_code)]
 crates/luks     LUKS1/LUKS2 unlocking and sector encryption   #![forbid(unsafe_code)]
+crates/image    Portable read-only tool and shared export logic
+crates/drive-protocol  Shared no_std request format
+crates/drive    User-mode drive session and file handles
+driver          Separate x64 kernel control device
 app             The Windows executable:
-                  winfsp.rs   Serves a Filesystem through WinFsp
+                  projected.rs  Native read-only provider
+                  import.rs   Offline creation of new files
+                  driver.rs   Driver status probe
                   service.rs  Owns the mounts, as a Windows service
                   ipc.rs      Named-pipe protocol between the interface and the service
                   disk.rs     Raw partition access and enumeration
@@ -45,11 +44,21 @@ app             The Windows executable:
                   cli.rs      The command line
 ```
 
-`unsafe` exists only in `app`, at the Win32 and WinFsp boundaries.
+The Windows app and kernel driver use `unsafe` for OS calls. The drive dispatcher
+and its shared protocol forbid unsafe Rust.
 
 Engines know nothing about Windows. They see a `BlockDev` (read, write, flush) and expose a
 `Filesystem` keyed by inode. Everything else is built on those two traits, including the crash
 simulator and the corruption tests.
+
+## Verification and commit coordination
+
+Each writable mount has an independent commit timer. A clean sync takes a shared lock.
+Verification commits pending work and downgrades the exclusive lock without a gap.
+It yields at checkpoints if a writer needs the engine. Btrfs finishes flushing any
+repairs before returning. Tree reads check the parent generation, level and first key
+before accepting a mirror, including cached blocks. A failed commit remains visible
+through sync and detach. Remount to determine the durable state after an I/O error.
 
 ## ext4: transactions through the real journal
 
@@ -68,8 +77,10 @@ Linux can leave behind, including revokes, wrapping and all checksum versions.
 Blocks freed in a transaction stay allocated until it commits, so a crash can never find a block
 reused while the old metadata still points at it.
 
-Each operation is a savepoint within the transaction. If one fails partway, for example on a full
-disk, its changes roll back and earlier work in the transaction survives.
+Each operation has a metadata savepoint. A partial-block shrink stages the cleared tail
+with the new inode size and commits before releasing the lock. Ordinary overwrites go
+directly to data blocks. Metadata recovery cannot guarantee atomic file contents.
+Volumes without a journal do not have journal crash protection.
 
 Read-only mounts of a dirty volume replay the log into an in-memory overlay. The device handle
 has no write access, so this is enforced by Windows as well as by the code.
@@ -108,8 +119,7 @@ passphrase with the keyslot's own Argon2 or PBKDF2 settings, decrypts the keyslo
 anti-forensic stripes, and checks the result against the header's digest. AES comes from the
 RustCrypto crates, using AES-NI where the CPU has it.
 
-The interface or command line unlocks, so the passphrase never crosses into the service: only
-the key does, when a volume is mounted.
+The interface or command line unlocks the volume. Encrypted drive letters are disabled.
 
 ## Interface
 
@@ -132,16 +142,18 @@ independent judges. Each runs in CI on every push.
 | Images written by the kernel | Compressed extents in all three codecs, journals left dirty, snapshots with shared trees, and RAID5 with any one device missing |
 | A volume shaped like a real install | A block group tree, a filesystem id changed after the fact and files the kernel compressed with zstd, all then edited here and judged by `btrfs check` and the kernel |
 | The kernel's subvolume cleaner | Dropping a deleted snapshot walks every reference, auditing snapshot accounting |
-| Power-cut simulator | Replays the write log to sampled points, losing a random part of what wasn't flushed. Recovery must land exactly on a commit boundary. On ext4, read-only recovery must also match a real replay without writing a byte |
+| Power-cut simulator | Replays the write log to sampled points, losing a random part of what wasn't flushed. The ext4 crash test compares directory names at commit boundaries. On ext4, read-only recovery must also match a real replay without writing a byte |
 | Reference model | Every random operation is mirrored in memory and compared with what the engine returns |
 | Corrupted images | Random damage must give errors, never a panic or hang. On Btrfs the damage is re-signed with valid checksums, as an attacker would |
 | Planted damage | Scrub must find a damaged sector or tree block and name it, and rewrite it when a good copy exists, after which `btrfs check` finds every checksum in order |
 | Full volumes | Filling a volume must fail cleanly, and still pass `e2fsck` or `btrfs check` afterwards |
-| Windows end to end | The real service, WinFsp, drive letters and raw partitions on a Windows runner, with the resulting images then checked by `e2fsck` and `btrfs check` on Linux |
+| Native Windows | Read-only projections of two fixture images, source hashes, cleanup and offline import round-trip |
+| Windows imports | Linux checks both images with filesystem tools, mounts them read-only and verifies the imported file hash |
+| Driver | Compile and inspect the unsigned x64 binary. Round-trip service requests against both engines in memory |
 | cryptsetup | LUKS volumes in five configurations made by `cryptsetup` and filled by the kernel are unlocked, read and edited here, then decrypted by Linux and checked as above. cryptsetup's own test images must decrypt to the checksums its test suite expects |
 
 Run the portable subset with `cargo test`. Tests needing the Linux tools skip themselves when
-they aren't installed. `ci/kernel-check.sh`, `ci/luks-check.sh` and `ci/windows-e2e.ps1` are the
+they aren't installed. `ci/kernel-check.sh`, `ci/luks-check.sh` and `ci/windows-native.ps1` are the
 end-to-end stages, and `ci/make-fixtures.sh` regenerates the images in `tests/fixtures`.
 
 ### Rehearsing on a real volume
@@ -161,5 +173,3 @@ nixmount-<hash>.exe --ignored --nocapture rehearse
 
 It judges the engine against itself, so it complements the judges above and doesn't replace
 them.
-
-[WinFsp]: https://winfsp.dev/rel/

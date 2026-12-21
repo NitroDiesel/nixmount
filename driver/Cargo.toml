@@ -1,0 +1,28 @@
+[package]
+name = "nixmount-driver"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[features]
+lab = []
+
+[dependencies]
+nixmount-protocol = { path = "../crates/drive-protocol" }
+windows-sys = { version = "=0.61.2", features = [
+    "Wdk_Foundation", "Wdk_System_SystemServices", "Wdk_Storage_FileSystem",
+    "Win32_Foundation", "Win32_Security", "Win32_System_IO",
+    "Win32_System_Kernel", "Win32_System_Power",
+] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+overflow-checks = true

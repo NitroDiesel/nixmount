@@ -1,4 +1,7 @@
 //! Physical disks: enumeration, and raw access with the alignment Windows requires.
+#[cfg(test)]
+mod vhd;
+
 use fscore::part::{probe, FsKind};
 use fscore::{BlockDev, FsError, Result};
 use std::ffi::c_void;

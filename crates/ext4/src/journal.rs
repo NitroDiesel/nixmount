@@ -73,7 +73,8 @@ impl Journal {
         if self.v3() {
             16
         } else {
-            8 + if self.wide() { 4 } else { 0 }
+            // Linux journal_tag_bytes includes two extra bytes for checksum v2.
+            8 + 4 * usize::from(self.wide()) + 2 * usize::from(self.v2())
         }
     }
     fn phys(&self, l: u32) -> Result<u64> {
@@ -123,10 +124,44 @@ impl Journal {
     }
 }
 
+pub(crate) struct Replay {
+    pub blocks: HashMap<u64, Arc<[u8]>>,
+    next_sequence: u32,
+}
+
 struct Tag {
     block: u64,
     flags: u32,
     csum: u32,
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_advances_past_all_commits_and_skips_incomplete_id() -> Result<()> {
+    let fs = crate::recovery_tests::mount(&crate::recovery_tests::fixture()?)?;
+    let mut f = fs.fs.write().unwrap();
+    let mut j = f.journal.take().unwrap();
+    j.start = j.first;
+    j.sequence = u32::MAX - 1;
+    let mut pos = j.start;
+    for seq in [u32::MAX - 1, u32::MAX, 0] {
+        let mut b = vec![0; j.bs];
+        put32(&mut b, 0, MAGIC);
+        put32(&mut b, 4, T_COMMIT);
+        put32(&mut b, 8, seq);
+        if j.csummed() {
+            let sum = j.block_csum(&b);
+            put32(&mut b, 0x10, sum);
+        }
+        f.dev.write_at(j.phys(pos)? * j.bs as u64, &b)?;
+        pos = j.next(pos);
+    }
+    let replay = f.scan_journal(&j)?;
+    f.replay_to_disk(&mut j, &replay)?;
+    let stored = f.open_journal(8)?;
+    assert!(stored.is_clean());
+    assert_eq!(stored.sequence, 2);
+    Ok(())
 }
 
 impl Fs {
@@ -165,8 +200,18 @@ impl Fs {
             return corrupt("journal block size differs from the filesystem");
         }
         let (maxlen, first) = (be32(&sb, 0x10), be32(&sb, 0x14));
-        if maxlen as u64 > blocks || first == 0 || first >= maxlen {
+        let start = be32(&sb, 0x1C);
+        if maxlen as u64 > blocks || first == 0 || first >= maxlen
+            || (start != 0 && !(first..maxlen).contains(&start)) {
             return corrupt("bad journal geometry");
+        }
+        if incompat & (F_CSUM_V2 | F_CSUM_V3) != 0 {
+            let stored = be32(&sb, 0xfc);
+            put32(&mut sb, 0xfc, 0);
+            if stored != crc32c_raw(!0, &sb[..1024]) {
+                return corrupt("invalid journal superblock checksum");
+            }
+            put32(&mut sb, 0xfc, stored);
         }
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&sb[0x30..0x40]);
@@ -176,7 +221,7 @@ impl Fs {
             maxlen,
             first,
             sequence: be32(&sb, 0x18),
-            start: be32(&sb, 0x1C),
+            start,
             incompat,
             seed: crc32c_raw(!0, &uuid),
             sb,
@@ -239,7 +284,7 @@ impl Fs {
 
     /// Reads the committed transactions in the log. The result maps each block to the
     /// contents replay would write. Nothing on disk changes.
-    pub fn scan_journal(&self, j: &Journal) -> Result<HashMap<u64, Arc<[u8]>>> {
+    pub fn scan_journal(&self, j: &Journal) -> Result<Replay> {
         // Pass 1: find the last complete commit and collect revocations.
         let mut revoked: HashMap<u64, u32> = HashMap::new();
         let (mut pos, mut seq) = (j.start, j.sequence);
@@ -294,8 +339,8 @@ impl Fs {
                 }
             }
             for r in txn_revokes {
-                let e = revoked.entry(r).or_insert(seq);
-                *e = (*e).max(seq);
+                // Scanning in commit order also handles transaction ID wrap.
+                revoked.insert(r, seq);
             }
             seq = seq.wrapping_add(1);
             end_seq = seq;
@@ -304,18 +349,22 @@ impl Fs {
         let mut out: HashMap<u64, Arc<[u8]>> = HashMap::new();
         let (mut pos, mut seq) = (j.start, j.sequence);
         while seq != end_seq {
+            if steps == 0 {
+                return corrupt("journal changed during recovery");
+            }
+            steps -= 1;
             let b = self.jblock(j, pos)?;
+            if be32(&b, 0) != MAGIC || be32(&b, 8) != seq {
+                return corrupt("journal changed during recovery");
+            }
             pos = j.next(pos);
             match be32(&b, 4) {
-                T_DESCRIPTOR => {
+                T_DESCRIPTOR if self.check_tail(j, &b) => {
                     for t in self.parse_tags(j, &b) {
                         let mut data = self.jblock(j, pos)?;
                         pos = j.next(pos);
                         if revoked.get(&t.block).is_some_and(|r| !seq_before(*r, seq)) {
                             continue;
-                        }
-                        if t.flags & TAG_ESCAPE != 0 {
-                            data[..4].copy_from_slice(&MAGIC.to_be_bytes());
                         }
                         if j.csummed() {
                             let c = j.tag_csum(seq, &data);
@@ -324,24 +373,29 @@ impl Fs {
                                 return corrupt(format!("journal block for {} failed its checksum", t.block));
                             }
                         }
+                        if t.flags & TAG_ESCAPE != 0 {
+                            data[..4].copy_from_slice(&MAGIC.to_be_bytes());
+                        }
                         self.check_block(t.block)?;
                         out.insert(t.block, data.into());
                     }
                 }
-                T_COMMIT => seq = seq.wrapping_add(1),
-                _ => {}
+                T_COMMIT if self.check_commit(j, &b) => seq = seq.wrapping_add(1),
+                T_REVOKE if self.check_tail(j, &b) => {}
+                _ => return corrupt("invalid journal record during recovery"),
             }
         }
-        Ok(out)
+        // Skip the first uncommitted ID as well. Its records may still be on disk.
+        Ok(Replay { blocks: out, next_sequence: end_seq.wrapping_add(1) })
     }
 
     /// Applies recovered blocks to disk and marks the log empty.
-    pub fn replay_to_disk(&mut self, j: &mut Journal, blocks: &HashMap<u64, Arc<[u8]>>) -> Result<()> {
-        for (n, b) in blocks {
+    pub fn replay_to_disk(&mut self, j: &mut Journal, replay: &Replay) -> Result<()> {
+        for (n, b) in &replay.blocks {
             self.dev.write_at(n * self.g.bs as u64, b)?;
         }
         self.dev.flush()?;
-        j.sequence = j.sequence.wrapping_add(1);
+        j.sequence = replay.next_sequence;
         self.write_jsb(j, 0)?;
         self.dev.flush()
     }
@@ -353,6 +407,15 @@ impl Fs {
         put32(&mut j.sb, 0x1C, start);
         j.seal_sb();
         self.dev.write_at(j.phys(0)? * self.g.bs as u64, &j.sb[..self.g.bs])
+    }
+
+    /// Marks the last transaction as committed but not yet checkpointed.
+    #[cfg(test)]
+    pub fn reopen_log(&mut self) -> Result<()> {
+        let mut j = self.journal.take().ok_or(FsError::Invalid("no journal"))?;
+        j.sequence = j.sequence.wrapping_sub(1);
+        let first = j.first;
+        self.write_jsb(&mut j, first)
     }
 
     /// Writes one transaction to the log, then to its final location, with barriers
@@ -393,8 +456,9 @@ impl Fs {
                 } else {
                     vec![]
                 };
-                // The checksum covers the real contents, before escaping.
-                let csum = if j.csummed() { j.tag_csum(seq, data) } else { 0 };
+                // Linux verifies the journal image before restoring the magic word.
+                let out: &[u8] = if escaped { &image } else { data };
+                let csum = if j.csummed() { j.tag_csum(seq, out) } else { 0 };
                 if j.v3() {
                     put32(&mut d, o, *n as u32);
                     put32(&mut d, o + 4, flags);
@@ -413,7 +477,6 @@ impl Fs {
                     d[o..o + 16].copy_from_slice(&j.sb[0x30..0x40]);
                     o += 16;
                 }
-                let out: &[u8] = if escaped { &image } else { data };
                 self.dev.write_at(j.phys(pos)? * bs as u64, out)?;
                 pos += 1;
             }
@@ -454,4 +517,41 @@ impl Fs {
 /// True if sequence `a` precedes `b`, allowing for wraparound.
 fn seq_before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
+}
+
+#[cfg(test)]
+#[test]
+fn checksums_cover_the_escaped_log_image() -> Result<()> {
+    for (flags, stride) in [(F_CSUM_V2, 10), (F_CSUM_V2 | F_64BIT, 14), (F_CSUM_V3 | F_64BIT, 16)] {
+        let fs = crate::recovery_tests::mount(&crate::recovery_tests::fixture()?)?;
+        let mut f = fs.fs.write().unwrap();
+        let mut j = f.journal.take().unwrap();
+        j.incompat = flags;
+        put32(&mut j.sb, 0x28, flags);
+        let seq = j.sequence;
+        let mut block = vec![0x35; j.bs];
+        put32(&mut block, 0, MAGIC);
+        let blocks = [(17, Arc::from(block.clone())), (18, Arc::from(block.clone()))];
+        f.journal_commit_inner(&mut j, &blocks)?;
+        let desc = f.jblock(&j, j.first)?;
+        assert_eq!(be32(&desc, 12 + stride + 16), 18);
+        let stored = f.jblock(&j, j.first + 1)?;
+        assert_eq!(be32(&stored, 0), 0);
+        let csum = j.tag_csum(seq, &stored);
+        if j.v3() {
+            assert_eq!(be32(&desc, 24), csum);
+        } else {
+            assert_eq!(be16(&desc, 16), csum & 0xffff);
+        }
+        j.start = j.first;
+        j.sequence = seq;
+        let replay = f.scan_journal(&j)?;
+        assert_eq!(replay.blocks.len(), 2);
+        assert_eq!(&*replay.blocks[&17], &block);
+        let mut damaged = stored;
+        damaged[123] ^= 1;
+        f.dev.write_at(j.phys(j.first + 1)? * j.bs as u64, &damaged)?;
+        assert!(matches!(f.scan_journal(&j), Err(FsError::Corrupt(_))));
+    }
+    Ok(())
 }

@@ -4,58 +4,16 @@
 //! a stream). Such characters move to the private-use range U+F000+c, the convention
 //! Cygwin and WSL also use, and invalid UTF-8 bytes to U+F700+byte, so every name
 //! survives a round trip and none can smuggle in path syntax.
+#![cfg_attr(not(test), allow(dead_code))]
 use std::path::Component;
 
 const CHAR_BASE: u32 = 0xF000;
 const BYTE_BASE: u32 = 0xF700;
 
-/// `/` can't appear in a real Linux name, but a crafted disk can hold one, and Windows
-/// reads it as a path separator.
-fn unsafe_on_windows(c: char) -> bool {
-    (c as u32) < 0x20 || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-}
+pub use nixmount_image::host_component;
 
-/// Turns a name from a volume into one path component for a real Windows folder, or None
-/// if it can only refer to somewhere else. This is the boundary that keeps a hostile
-/// volume's names from escaping an export destination.
-pub fn host_component(name: &[u8]) -> Option<String> {
-    if name.is_empty() || name == b"." || name == b".." {
-        return None;
-    }
-    let mut wide = to_wide(name, 0);
-    let text = String::from_utf16_lossy(&wide).to_uppercase();
-    let stem = text.split('.').next().unwrap_or("");
-    let numbered = stem.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.as_bytes()[3].is_ascii_digit();
-    // Windows reserves device names, even with an extension.
-    if matches!(stem, "CON" | "PRN" | "AUX" | "NUL") || numbered {
-        wide[0] = (CHAR_BASE + wide[0] as u32) as u16;
-    }
-    Some(String::from_utf16_lossy(&wide))
-}
-
-/// Linux name to Windows name.
 pub fn to_wide(name: &[u8], codepage: u32) -> Vec<u16> {
-    if codepage != 0 {
-        return decode_codepage(name, codepage);
-    }
-    let mut out = Vec::with_capacity(name.len());
-    let mut buf = [0u16; 2];
-    for chunk in name.utf8_chunks() {
-        let valid = chunk.valid();
-        for (i, c) in valid.char_indices() {
-            let last = i + c.len_utf8() == valid.len() && chunk.invalid().is_empty();
-            let end_of_name = last && std::ptr::eq(valid.as_bytes().as_ptr_range().end, name.as_ptr_range().end);
-            if unsafe_on_windows(c) || (end_of_name && matches!(c, '.' | ' ') && name != b"." && name != b"..") {
-                out.push((CHAR_BASE + c as u32) as u16);
-            } else {
-                out.extend_from_slice(c.encode_utf16(&mut buf));
-            }
-        }
-        out.extend(chunk.invalid().iter().map(|b| (BYTE_BASE + *b as u32) as u16));
-    }
-    out
+    if codepage == 0 { nixmount_image::wide_component(name) } else { decode_codepage(name, codepage) }
 }
 
 /// Windows name to Linux name. Returns None for names that aren't valid UTF-16.

@@ -1,3 +1,4 @@
 /target
+/driver/target
 *.img
 *.pdb

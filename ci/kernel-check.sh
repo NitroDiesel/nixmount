@@ -17,10 +17,11 @@ for expected in "$out"/*.expected; do
   echo "kernel agrees: $tag"
 done
 
-# A snapshot of a mounted, synced ext4 has committed but unchecked-pointed transactions.
+# Exercise writable journal recovery. Linux can flag orphan_file as pending
+# while mounted, which intentionally makes NixMount refuse writes.
 img="$out/dirty-src.img"
 truncate -s 96M "$img"
-mke2fs -q -F -t ext4 -J size=8 "$img"
+mke2fs -q -F -t ext4 -O ^orphan_file -J size=8 "$img"
 sudo mount -o loop,commit=1 "$img" "$mnt"
 sudo mkdir "$mnt/journaled"
 for i in $(seq 1 200); do sudo sh -c "echo file-$i > '$mnt/journaled/f$i'"; done

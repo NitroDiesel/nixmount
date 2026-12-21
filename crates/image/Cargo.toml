@@ -1,0 +1,17 @@
+[package]
+name = "nixmount-image"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "Driver-free, read-only Linux disk image inspection and export"
+
+[dependencies]
+fscore = { path = "../fscore" }
+btrfs = { path = "../btrfs" }
+ext4 = { path = "../ext4" }
+luks = { path = "../luks" }
+zeroize = "1"
+tempfile = "3"
+
+[dev-dependencies]
+flate2 = "1"

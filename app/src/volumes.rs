@@ -3,7 +3,7 @@ use crate::disk::{self, RawDev};
 use btrfs::Btrfs;
 use ext4::Ext4;
 use fscore::part::{self, FsKind};
-use fscore::{BlockDev, FileDev, Filesystem, FsError, MountOpts, Result, SliceDev, VolumeInfo};
+use fscore::{BlockDev, FileDev, Filesystem, FsError, MountOpts, Result, VolumeInfo};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,8 +89,8 @@ type Devices = Vec<Arc<dyn BlockDev>>;
 fn devices(target: &Target, write: bool) -> Result<Devices> {
     match target {
         Target::Image { path, partition } => {
-            let file: Arc<dyn BlockDev> = Arc::new(FileDev::open(path, write)?);
-            Ok(vec![image_slice(file, *partition)?])
+            let file: Arc<dyn BlockDev> = Arc::new(FileDev::stable(path, write)?);
+            Ok(vec![nixmount_image::image_slice(file, *partition)?])
         }
         Target::Partition { disk, part } => Ok(vec![Arc::new(RawDev::open(*disk, *part, write)?)]),
         Target::Group { members } => members
@@ -98,26 +98,6 @@ fn devices(target: &Target, write: bool) -> Result<Devices> {
             .map(|(d, p)| Ok(Arc::new(RawDev::open(*d, *p, write)?) as Arc<dyn BlockDev>))
             .collect(),
     }
-}
-
-/// A whole image, or the slice of it holding one partition. With no partition given, the
-/// first one holding a mountable filesystem is chosen.
-fn image_slice(file: Arc<dyn BlockDev>, partition: Option<u32>) -> Result<Arc<dyn BlockDev>> {
-    let usable = |d: &dyn BlockDev| {
-        let k = part::probe(d);
-        k.mountable() || k == FsKind::Luks
-    };
-    if partition.is_none() && usable(file.as_ref()) {
-        return Ok(file);
-    }
-    for p in part::partitions(file.as_ref(), 512)? {
-        let s: Arc<dyn BlockDev> = Arc::new(SliceDev::new(file.clone(), p.start, p.len));
-        let wanted = partition.is_none_or(|n| n == p.index);
-        if wanted && usable(s.as_ref()) {
-            return Ok(s);
-        }
-    }
-    Err(FsError::Unsupported("no ext or btrfs filesystem found".into()))
 }
 
 /// The encryption header, if `target` is a LUKS volume. Reading it needs no passphrase.
@@ -137,7 +117,7 @@ pub fn unlock(target: &Target, passphrase: &[u8]) -> Result<luks::Key> {
 /// Opens a volume with the engine its signature calls for. Devices are opened read-only
 /// unless writing was requested, so a read-only mount cannot write even by accident.
 pub fn open(target: &Target, opts: MountOpts, key: Option<&luks::Key>) -> Result<Arc<dyn Filesystem>> {
-    open_with_devices(target, opts, key).map(|(fs, _)| fs)
+    open_with_devices(target, opts, key, None).map(|(fs, _)| fs)
 }
 
 /// Also hands back the devices, so a mount can tell when they stop answering. LUKS devices
@@ -146,6 +126,7 @@ pub fn open_with_devices(
     target: &Target,
     opts: MountOpts,
     key: Option<&luks::Key>,
+    expected_uuid: Option<&str>,
 ) -> Result<(Arc<dyn Filesystem>, Devices)> {
     let mut devs = devices(target, opts.write)?;
     for d in &mut devs {
@@ -153,10 +134,25 @@ pub fn open_with_devices(
             let key = key.ok_or_else(|| FsError::Unsupported(LOCKED.into()))?;
             let header = luks::read_header(d.as_ref())?;
             *d = Arc::new(header.open(d.clone(), key)?);
+        } else if key.is_some() {
+            return Err(FsError::Invalid("expected an encrypted volume"));
         }
     }
     let Some(first) = devs.first() else { return Err(FsError::Invalid("no devices")) };
-    let fs: Arc<dyn Filesystem> = match part::probe(first.as_ref()) {
+    // Resolve identity on the very handles about to be used. Writable ext4
+    // initialization can replay a journal before the host even starts.
+    let kind = part::probe(first.as_ref());
+    if let Some(expected) = expected_uuid {
+        let uuid = match kind {
+            FsKind::Ext(_) => ext4::inspect(first.clone())?.uuid,
+            FsKind::Btrfs => Btrfs::open(devs.clone(), PEEK)?.info().uuid,
+            _ => return Err(FsError::Invalid("unrecognized volume")),
+        };
+        if expected.is_empty() || uuid != expected {
+            return Err(FsError::Invalid("volume identity changed, refresh before mounting"));
+        }
+    }
+    let fs: Arc<dyn Filesystem> = match kind {
         FsKind::Ext(_) => Arc::new(Ext4::open(first.clone(), opts)?),
         FsKind::Btrfs => Arc::new(Btrfs::open(devs.clone(), opts)?),
         k => return Err(FsError::Unsupported(format!("{} volumes can't be mounted", k.name()))),

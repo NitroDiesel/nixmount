@@ -19,6 +19,8 @@ mod inode;
 mod journal;
 mod mount;
 mod ops;
+#[cfg(test)]
+mod recovery_tests;
 mod xattr;
 
 use fscore::cache::BlockCache;
@@ -31,6 +33,7 @@ pub use mount::{inspect, Ext4};
 pub(crate) const ROOT_INO: u32 = 2;
 
 /// Immutable geometry derived from the validated superblock.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Geo {
     pub bs: usize,
     pub blocks: u64,
@@ -117,6 +120,7 @@ pub(crate) struct Fs {
     pub touched: BTreeSet<u32>,
     pub journal: Option<journal::Journal>,
     pub read_only: bool,
+    pub failure: Option<String>,
     pub ro_reasons: Vec<String>,
     pub notes: Vec<String>,
     pub features: Vec<String>,
@@ -131,6 +135,7 @@ pub(crate) struct Undo {
     pub gds: HashMap<u32, Vec<u8>>,
     pub sb: Vec<u8>,
     pub pending: usize,
+    pub staged_tail: bool,
 }
 
 impl Fs {

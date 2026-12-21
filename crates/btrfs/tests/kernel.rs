@@ -23,6 +23,7 @@ fn reads_every_codec() {
     for codec in ["zlib", "lzo", "zstd"] {
         let img = out.join(format!("kernel-{codec}.image"));
         if !img.exists() {
+            assert!(std::env::var_os("NIXMOUNT_REQUIRE_FIXTURES").is_none(), "missing fixture {}", img.display());
             continue;
         }
         let want = host_tree(&out.join(format!("kernel-{codec}.src")));
@@ -37,6 +38,7 @@ fn edits_kernel_snapshots() {
     let Some(out) = dir() else { return };
     let img = out.join("kernel-snap.image");
     if !img.exists() {
+        assert!(std::env::var_os("NIXMOUNT_REQUIRE_FIXTURES").is_none(), "missing fixture {}", img.display());
         return;
     }
     let want = host_tree(&out.join("kernel-snap.src"));
@@ -81,6 +83,7 @@ fn edits_a_lived_in_volume() {
     let Some(out) = dir() else { return };
     let img = out.join("kernel-lived.image");
     if !img.exists() {
+        assert!(std::env::var_os("NIXMOUNT_REQUIRE_FIXTURES").is_none(), "missing fixture {}", img.display());
         return;
     }
     let want = host_tree(&out.join("kernel-lived.src"));
@@ -130,6 +133,7 @@ fn raid5_reads_and_rebuilds() {
     let Some(out) = dir() else { return };
     let imgs: Vec<PathBuf> = (0..3).map(|i| out.join(format!("kernel-raid5.{i}.image"))).collect();
     if !imgs[0].exists() {
+        assert!(std::env::var_os("NIXMOUNT_REQUIRE_FIXTURES").is_none(), "missing fixture {}", imgs[0].display());
         return;
     }
     let want = host_tree(&out.join("kernel-raid5.src"));

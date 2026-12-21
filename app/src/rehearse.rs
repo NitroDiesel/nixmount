@@ -417,12 +417,13 @@ fn verify(dev: Arc<dyn BlockDev>) {
     match result {
         Ok(rep) => {
             let (gb, secs) = (rep.scanned_bytes as f64 / 1e9, t.elapsed().as_secs_f64());
-            println!("checksums: {gb:.1} GB verified in {secs:.0} s ({:.0} MB/s), {} errors", gb * 1000.0 / secs.max(0.001), rep.errors.len());
+            println!("checksums: {gb:.1} GB verified in {secs:.0} s ({:.0} MB/s), {} errors", gb * 1000.0 / secs.max(0.001), rep.error_count);
             for e in rep.errors.iter().take(10) {
                 println!("  {}", plain(&FsError::Corrupt(e.clone())));
             }
+            assert_eq!(rep.error_count, 0, "verification found errors");
         }
-        Err(e) => println!("checksums: the pass stopped: {}", plain(&e)),
+        Err(e) => panic!("checksums: the pass stopped: {}", plain(&e)),
     }
 }
 
@@ -446,7 +447,7 @@ fn rehearse() {
     let overlay = Arc::new(Overlay { base: raw, blocks: Mutex::default(), flushes: AtomicU64::new(0) });
     let mut dev: Arc<dyn BlockDev> = overlay.clone();
     if part::probe(dev.as_ref()) == FsKind::Luks {
-        let pass = std::env::var("NIXMOUNT_PASSPHRASE").expect("an encrypted volume needs NIXMOUNT_PASSPHRASE");
+        let pass = zeroize::Zeroizing::new(std::env::var("NIXMOUNT_PASSPHRASE").expect("an encrypted volume needs NIXMOUNT_PASSPHRASE"));
         let header = luks::read_header(dev.as_ref()).unwrap();
         let key = header.unlock(dev.as_ref(), pass.as_bytes()).expect("unlocking");
         dev = Arc::new(header.open(dev.clone(), &key).unwrap());
@@ -493,6 +494,7 @@ fn rehearse() {
         let mut step = "start";
         match exercise(fs.as_ref(), parent, &mut rng, &mut step) {
             Ok(m) => made.push(m),
+            Err(FsError::ReadOnly) if !parent.is_empty() => continue,
             Err(e) => errors.add(&format!("new folder, {step}"), &e),
         }
     }
@@ -627,5 +629,8 @@ fn rehearse() {
     if std::env::var_os("NIXMOUNT_REHEARSE_SCRUB").is_some() {
         verify(dev);
     }
+    assert!(before.errors.0.is_empty() && after.errors.0.is_empty() && readback.0.is_empty());
+    assert_eq!((wrong, bad_edits, changed, vanished, appeared, contents), (0, 0, 0, 0, 0, 0));
+    assert!(errors.0.is_empty(), "one or more rehearsal operations failed");
     println!("nothing reached the disk; the whole rehearsal took {}", since(&clock));
 }

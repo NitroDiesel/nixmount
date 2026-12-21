@@ -1,6 +1,6 @@
-//! Reading B-trees. Every node is checksum-verified and structurally validated before
-//! any field in it is used.
-use crate::{bad, Fs, Key, Root};
+//! Reading B-trees. Every node is checksum-verified, structurally validated and compared
+//! with what its parent says about it before any field in it is used.
+use crate::{bad, Fs, Key, Root, K_ROOT_ITEM};
 use fscore::{FsError, Le, Result};
 use std::sync::Arc;
 
@@ -48,12 +48,74 @@ pub fn node_ptr(b: &[u8], i: usize) -> u64 {
     b.u64_at(HDR + i * KEY_PTR + 17)
 }
 
+/// What a parent block, root item or superblock records about the tree block it points to.
+/// A copy that disagrees is stale or misplaced, however good its checksum.
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    pub bytenr: u64,
+    pub level: u8,
+    pub gen: u64,
+    /// The block's first key. Only a parent block records it.
+    pub first: Option<Key>,
+}
+
+impl From<Root> for Link {
+    fn from(r: Root) -> Link {
+        Link { bytenr: r.bytenr, level: r.level, gen: r.gen, first: None }
+    }
+}
+
+impl Link {
+    /// Pointer number i of an interior node.
+    pub fn child(b: &[u8], i: usize) -> Link {
+        Link {
+            bytenr: node_ptr(b, i),
+            level: level(b).saturating_sub(1),
+            gen: b.u64_at(HDR + i * KEY_PTR + 25),
+            first: Some(node_key(b, i)),
+        }
+    }
+
+    fn check(&self, b: &[u8]) -> Result<()> {
+        let at = self.bytenr;
+        if level(b) != self.level {
+            return bad(format!("tree block {at:#x} has the wrong level"));
+        }
+        if generation(b) != self.gen {
+            let found = generation(b);
+            return bad(format!("tree block {at:#x} is from generation {found}, not {}", self.gen));
+        }
+        let first = (nritems(b) > 0).then(|| if level(b) > 0 { node_key(b, 0) } else { item_key(b, 0) });
+        if self.first.is_some() && self.first != first {
+            return bad(format!("tree block {at:#x} doesn't start where its parent says"));
+        }
+        Ok(())
+    }
+}
+
+impl Root {
+    pub fn from_item(d: &[u8]) -> Root {
+        Root { bytenr: d.u64_at(176), level: d.u8_at(238), gen: d.u64_at(160) }
+    }
+
+    /// The root tree and chunk tree a superblock commits to.
+    pub fn from_super(sb: &[u8]) -> (Root, Root) {
+        (
+            Root { bytenr: sb.u64_at(0x50), level: sb.u8_at(0xC6), gen: sb.u64_at(0x48) },
+            Root { bytenr: sb.u64_at(0x58), level: sb.u8_at(0xC7), gen: sb.u64_at(0xA4) },
+        )
+    }
+}
+
 /// Rejects a node whose structure could mislead later reads.
 pub fn validate(b: &[u8], nodesize: usize) -> Result<()> {
     let n = nritems(b);
     if level(b) > 0 {
         if HDR + n * KEY_PTR > nodesize {
             return bad("too many pointers in node");
+        }
+        if n == 0 {
+            return bad("empty interior node");
         }
         for i in 1..n {
             if node_key(b, i - 1) >= node_key(b, i) {
@@ -101,35 +163,48 @@ impl Path {
 }
 
 impl Fs {
-    /// Fetches and verifies a tree block.
-    pub fn node(&self, logical: u64, want_level: Option<u8>) -> Result<Arc<[u8]>> {
-        let b = if let Some(b) = self.txn_node(logical) {
-            b
-        } else if let Some(b) = self.cache.get(logical) {
-            b
-        } else {
-            let mut v = vec![0u8; self.nodesize];
-            let check = |b: &[u8]| {
-                b.u64_at(0x30) == logical
-                    && b[0x20..0x30] == self.fsid
-                    && self.csum_matches(&b[0x20..], &b[..self.csum_size])
-            };
-            self.read_verified(logical, &mut v, &check)?;
-            validate(&v, self.nodesize)?;
-            let b: Arc<[u8]> = v.into();
-            self.cache.insert(logical, b.clone());
-            b
-        };
-        if want_level.is_some_and(|l| l != level(&b)) {
-            return bad(format!("tree block {logical:#x} has the wrong level"));
+    /// Whether bytes read from disk are the block `at` refers to, whole and up to date.
+    pub fn check_node(&self, at: &Link, b: &[u8]) -> Result<()> {
+        if b.u64_at(0x30) != at.bytenr
+            || b[0x20..0x30] != self.fsid
+            || !self.csum_matches(&b[0x20..], &b[..self.csum_size])
+        {
+            return bad(format!("checksum mismatch at {:#x}", at.bytenr));
         }
-        Ok(b)
+        at.check(b)?;
+        validate(b, self.nodesize)
+    }
+
+    /// Fetches a tree block, taking the first copy that passes every check.
+    pub fn node(&self, at: impl Into<Link>) -> Result<Arc<[u8]>> {
+        let at = at.into();
+        if let Some(b) = self.txn_node(at.bytenr) {
+            // The parent's copy of the first key can lag behind an edit in progress.
+            Link { first: None, ..at }.check(&b)?;
+            return Ok(b);
+        }
+        if let Some(b) = self.cache.get(at.bytenr).filter(|b| at.check(b).is_ok()) {
+            return Ok(b);
+        }
+        let mut v = vec![0u8; self.nodesize];
+        let mut why = FsError::Corrupt("no readable copy".into());
+        for m in 0..self.chunk_at(at.bytenr)?.mirrors() {
+            match self.read_mirror(at.bytenr, &mut v, m).and_then(|()| self.check_node(&at, &v)) {
+                Ok(()) => {
+                    let b: Arc<[u8]> = v.into();
+                    self.cache.insert(at.bytenr, b.clone());
+                    return Ok(b);
+                }
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
     }
 
     /// Finds the first item with key `>= key`.
     pub fn search(&self, root: Root, key: Key) -> Result<Path> {
         let mut nodes = vec![];
-        let mut cur = self.node(root.bytenr, Some(root.level))?;
+        let mut cur = self.node(root)?;
         for lvl in (0..=root.level).rev() {
             let n = nritems(&cur);
             if lvl == 0 {
@@ -159,7 +234,7 @@ impl Fs {
                 }
             }
             let slot = lo.saturating_sub(1);
-            let child = self.node(node_ptr(&cur, slot), Some(lvl - 1))?;
+            let child = self.node(Link::child(&cur, slot))?;
             nodes.push((cur, slot));
             cur = child;
         }
@@ -180,8 +255,7 @@ impl Fs {
                 p.nodes[up].1 = start;
                 for d in up..depth - 1 {
                     let (n, s) = &p.nodes[d];
-                    let lvl = level(n) - 1;
-                    let child = self.node(node_ptr(n, *s), Some(lvl))?;
+                    let child = self.node(Link::child(n, *s))?;
                     p.nodes[d + 1] = (child, 0);
                 }
                 return Ok(true);
@@ -234,10 +308,10 @@ impl Fs {
         for up in (0..last).rev() {
             let (node, slot) = &p.nodes[up];
             if *slot > 0 {
-                let mut cur = self.node(node_ptr(node, slot - 1), Some(level(node) - 1))?;
+                let mut cur = self.node(Link::child(node, slot - 1))?;
                 while level(&cur) > 0 {
                     let i = nritems(&cur).saturating_sub(1);
-                    cur = self.node(node_ptr(&cur, i), Some(level(&cur) - 1))?;
+                    cur = self.node(Link::child(&cur, i))?;
                 }
                 let n = nritems(&cur);
                 return Ok((n > 0).then(|| (item_key(&cur, n - 1), item_data(&cur, n - 1).to_vec())));
@@ -249,14 +323,23 @@ impl Fs {
     /// Reads a root item's tree location by subvolume id.
     pub fn root_item(&self, id: u64) -> Result<(Key, Vec<u8>)> {
         let mut out = None;
-        let start = Key { obj: id, ty: crate::K_ROOT_ITEM, off: 0 };
+        let start = Key { obj: id, ty: K_ROOT_ITEM, off: 0 };
         self.scan(self.root_tree, start, &mut |k, d| {
-            if k.obj == id && k.ty == crate::K_ROOT_ITEM {
+            if k.obj == id && k.ty == K_ROOT_ITEM {
                 out = Some((k, d.to_vec()));
             }
             Ok(false)
         })?;
         out.ok_or(FsError::NotFound)
+    }
+
+    /// Whether tree `id` exists. Failing to find out is an error, not a no.
+    pub fn has_tree(&self, id: u64) -> Result<bool> {
+        match self.root_item(id) {
+            Ok(_) => Ok(true),
+            Err(FsError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Current root of tree `id`, seeing uncommitted changes.
@@ -265,6 +348,6 @@ impl Fs {
             return Ok(r);
         }
         let (_, item) = self.root_item(id)?;
-        Ok(Root { bytenr: item.u64_at(176), level: item.u8_at(238) })
+        Ok(Root::from_item(&item))
     }
 }

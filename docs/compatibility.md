@@ -4,6 +4,10 @@ The rule behind these tables: a volume is writable only if every feature it uses
 supported. Otherwise it mounts read-only and says why. NixMount never ignores a feature to get
 write access.
 
+These tables describe the Rust engines. The native Windows projection is read-only,
+omits symlinks and special files, and excludes LUKS to avoid plaintext caches.
+Use offline import for new files. Writable drive letters are [in development](../driver/README.md).
+
 ## ext2, ext3, ext4
 
 | Feature | Read | Write |
@@ -43,6 +47,8 @@ volumes at all, and did not journal its writes.
 | Multi-device filesystems | Yes | Yes |
 | Degraded (a device missing) | Yes | Read-only |
 | Pending tree log after a crash | The log is ignored | Read-only until Linux replays it |
+| Unfinished balance or device replace | Yes | Read-only until Linux finishes or cancels it |
+| Recorded errors, seed devices, interrupted conversions | Yes | Read-only |
 | Quotas | Yes | Read-only: accounting would go stale |
 | `mixed_groups`, simple quotas, verity | Yes | Read-only |
 | Zoned, `extent_tree_v2`, RAID stripe tree | Not mountable | |
@@ -61,7 +67,7 @@ apply to what it holds.
 | AES-XTS, and AES-CBC with ESSIV or plain IVs | Yes |
 | Argon2id, Argon2i, and PBKDF2 with SHA-1, SHA-256 or SHA-512 | Yes |
 | Encryption sectors of 512 to 4096 bytes | Yes |
-| Damaged primary LUKS2 header | Opens from the second copy |
+| Damaged primary LUKS2 header | Can use the second copy if primary magic and version still identify LUKS2 |
 | Unlocking with a TPM, FIDO2 key or smart card | No: add a passphrase in Linux |
 | Key files and detached headers | No |
 | Other ciphers, such as Serpent, Twofish or Adiantum | No |
@@ -76,8 +82,8 @@ Replaced by something better:
 
 | Original | NixMount |
 |---|---|
-| Kernel drivers | User-mode engines on WinFsp |
-| 54,000 lines of code page tables | One call into Windows for `--codepage` |
+| Kernel drivers | Rust engines in user mode with optional read-only Windows ProjFS |
+| 54,000 lines of code page tables | UTF-8 in the projected view |
 | `Ext2Mgr`, `Ext2Srv`, `shellbtrfs.dll`, `mkbtrfs.exe` and two drivers | One executable |
 | Registry-based mount settings | Saved per volume by UUID |
 | Dead drive letter cleanup | Not needed: letters are removed with the mount |
@@ -94,8 +100,7 @@ Not implemented yet. For these, use Linux or the original tools:
 - Formatting (`mkbtrfs`), resizing, balance, adding and removing devices
 - Btrfs send and receive, reflink copy, defragmentation
 - Writing compressed Btrfs data, and writing to RAID5 and RAID6
-- Creating hard links from Windows: WinFsp has no operation for this. Hard links made on Linux
-  work normally, including deleting and renaming them.
+- Creating hard links from Windows
 - Extended attributes as NTFS alternate data streams, per-file ACLs, and uid-to-SID mapping
 - WSL (LXSS) metadata, booting Windows from Btrfs, and the Explorer shell extension
 - Mounting at a folder instead of a drive letter

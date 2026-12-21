@@ -13,13 +13,6 @@ Btrfs. No source file from either project was copied or translated. This matters
 GPL-2.0-only and LGPL-3.0 code cannot be combined in one program. GPL-2.0 was chosen so that
 NixMount stays compatible with Ext4Fsd, the project it most directly replaces.
 
-WinFsp is used under its FLOSS exception, which permits linking with its DLL and distributing
-its unmodified installer. app/res holds the official, signed installer, unchanged, and the
-executable carries it for setup. The DLL is loaded at run time from where that installer puts it.
-
-  WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
-  https://github.com/winfsp/winfsp
-
 LUKS support is new code written against the LUKS1 and LUKS2 specifications. Three test
 images in tests/fixtures/cryptsetup come from cryptsetup's own test suite (GPL-2.0-or-later),
 re-compressed and renamed, and are only used by tests:

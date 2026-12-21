@@ -1,6 +1,8 @@
 name: ci
 on:
+  workflow_call:
   push:
+    branches: ["**"]
   pull_request:
 
 env:
@@ -18,10 +20,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y e2fsprogs btrfs-progs cryptsetup
       - run: mke2fs -V; btrfs --version; cryptsetup --version; uname -r
       - name: Engines vs e2fsck / btrfs check
-        run: cargo test --no-fail-fast --profile ci-test -p ext4 -p btrfs -p fscore -p luks -- --nocapture --test-threads=4
+        run: cargo test --locked --no-fail-fast --profile ci-test -p ext4 -p btrfs -p fscore -p luks -p nixmount-image -p nixmount-protocol -p nixmount-drive -- --nocapture --test-threads=4
       - name: Linux kernel reads what the engines wrote
         run: bash ci/kernel-check.sh "$NIXMOUNT_OUT"
       - name: Kernel-made images (dirty journals, compression, shared snapshots)
+        env:
+          NIXMOUNT_REQUIRE_FIXTURES: "1"
         run: |
           cargo test --profile ci-test -p ext4 --test dirty -- --nocapture
           cargo test --profile ci-test -p btrfs --test kernel -- --nocapture
@@ -40,50 +44,57 @@ jobs:
           path: fixtures
           retention-days: 7
 
-  windows:
+  native:
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p nixmount
-      - run: cargo test -p fscore -p ext4 -p btrfs -p luks -p nixmount
-      - name: End to end through the real service and WinFsp
-        shell: pwsh
-        env:
-          NIXMOUNT_MSI_LOG: ${{ github.workspace }}e2emsi.log
-        run: ci/windows-e2e.ps1 -Exe (Resolve-Path target/release/nixmount.exe).Path -Out e2e
-      - name: Upgrading from the last release keeps settings and an open mount
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: ./ci/windows-build.ps1
+      - name: Native Windows projection on disposable images
         shell: pwsh
         run: |
-          Invoke-WebRequest https://github.com/NitroDiesel/nixmount/releases/latest/download/NixMount-Setup.exe -OutFile last-release.exe
-          ci/windows-upgrade.ps1 -Old (Resolve-Path last-release.exe).Path -New (Resolve-Path target/release/nixmount.exe).Path -Out upgrade
-      - name: Upgrading from 0.2.1 moves its settings to where they live now
+          $result = Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart
+          if ($result.RestartNeeded) { throw "ProjFS requires a runner with the feature enabled at boot" }
+          ./ci/windows-native.ps1
+      - name: Reinstall with a remembered read-only mount
         shell: pwsh
         run: |
-          Invoke-WebRequest https://github.com/NitroDiesel/nixmount/releases/download/v0.2.1/NixMount-Setup.exe -OutFile release-0.2.1.exe
-          ci/windows-upgrade.ps1 -Old (Resolve-Path release-0.2.1.exe).Path -New (Resolve-Path target/release/nixmount.exe).Path -Out upgrade-0.2.1
-      - name: The bundled installer is the official, unmodified release
-        shell: pwsh
-        run: |
-          $hash = (Get-FileHash app/res/winfsp-2.1.25156.msi).Hash
-          if ($hash -ne "073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A") { throw "unexpected MSI: $hash" }
+          $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/nixmount.exe).Path
+          ./ci/windows-upgrade.ps1 -Old $exe -New $exe -Out target/reinstall
       - uses: actions/upload-artifact@v4
         with:
-          name: nixmount-windows-x64
-          path: target/release/nixmount.exe
+          name: nixmount-native-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/nixmount.exe
+            target/x86_64-pc-windows-msvc/release/nixmount-image.exe
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: e2e-images
-          path: |
-            e2e/*.img
-            e2e/msi.log
+          path: target/verified-images
+          if-no-files-found: error
           retention-days: 3
 
-  # What Windows wrote through the whole stack, judged by the real Linux tools.
+  driver:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --manifest-path driver/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --target-dir target/driver -- -D warnings
+      - name: Build and inspect the unsigned driver without loading it
+        shell: pwsh
+        run: |
+          ./driver/build.ps1
+          ./driver/build.ps1 -Lab
+      - name: Read embedded fixtures through the in-process driver queue
+        run: cargo run --locked -p nixmount-drive --example driver_lab
+
   verify:
-    needs: windows
+    needs: native
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -91,31 +102,14 @@ jobs:
         with:
           name: e2e-images
           path: e2e
-      - run: sudo apt-get update && sudo apt-get install -y e2fsprogs btrfs-progs cryptsetup
-      - name: e2fsck
-        run: |
-          for f in e2e/ext*.img; do
-            echo "== $f"
-            e2fsck -fn -E no_optimize_extents "$f"
-          done
-      - name: btrfs check
-        run: btrfs check --check-data-csum e2e/btrfs-default.img
-      - name: Linux mounts them
+      - run: sudo apt-get update && sudo apt-get install -y e2fsprogs btrfs-progs
+      - run: e2fsck -fn -E no_optimize_extents e2e/ext4-default.img
+      - run: btrfs check --readonly --check-data-csum e2e/btrfs-default.img
+      - name: Linux reads the files imported on Windows
         run: |
           mkdir m
-          sudo mount -o loop,ro -t ext4 e2e/ext4-default.img m
-          grep -q "content 1" m/e2e/renamed.txt
-          sudo umount m
-          sudo mount -o loop,ro -t btrfs e2e/btrfs-default.img m
-          grep -q "content 1" m/e2e/renamed.txt
-          sudo umount m
-      - name: Linux unlocks the encrypted volume Windows wrote to
-        run: |
-          [ -f e2e/luks2-btrfs.img ] || { echo "no encrypted fixture yet"; exit 0; }
-          printf 'nixmount\n' | sudo cryptsetup open e2e/luks2-btrfs.img nm-e2e
-          sudo btrfs check --readonly --check-data-csum /dev/mapper/nm-e2e
-          mkdir -p luks
-          sudo mount -o ro /dev/mapper/nm-e2e luks
-          grep -q "written through LUKS" luks/e2e-luks.txt
-          sudo umount luks
-          sudo cryptsetup close nm-e2e
+          for kind in ext4 btrfs; do
+            sudo mount -o loop,ro -t "$kind" "e2e/$kind-default.img" m
+            sudo sha256sum m/copy.exe | cut -d' ' -f1 | grep -Fx "$(cat e2e/import.sha256)"
+            sudo umount m
+          done

@@ -1,0 +1,6 @@
+[package]
+name = "nixmount-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared wire format for the NixMount driver and Windows service"

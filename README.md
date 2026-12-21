@@ -1,38 +1,40 @@
 # NixMount
 
-Mount ext2, ext3, ext4 and Btrfs volumes on Windows, LUKS-encrypted ones included, with drive
-letters, in one small program.
+Read Linux files on Windows, browse LUKS volumes and copy files in or out. NixMount
+implements ext2/3/4, Btrfs and LUKS in Rust. [Ext4Fsd] and [WinBtrfs] are references.
+Neither driver is required.
 
-![NixMount showing a mounted Btrfs volume](docs/images/mounted-dark.png)
+## Current status
 
-NixMount is a Rust reimplementation of two long-running projects, [Ext4Fsd] and [WinBtrfs],
-combined into a single application. Both are kernel drivers written in C. NixMount does the
-same job in memory-safe user-mode code, so a bug or a corrupted disk can fail one request but
-can't crash Windows.
+**Writable Windows drive letters are in development.** The [independent Rust driver](driver/README.md)
+has a read-only request queue and a test harness using embedded images. Windows file
+requests cannot reach the engines through it yet. The desktop installer excludes it.
 
-| | Ext4Fsd + WinBtrfs | NixMount |
+| Build | Explorer | Files without mounting |
 |---|---|---|
-| Install | Separate installers per project | One 4 MB file, nothing else to download |
-| Runs as | Two kernel drivers | One program, using the Microsoft-signed [WinFsp] driver it carries |
-| Bad data on disk | Can crash the machine | An error on that request |
-| ext4 writes | Not journaled | Journaled through the real jbd2 log |
-| Mounting read-only | May replay the journal to disk | Never writes: recovery happens in memory |
-| Encrypted (LUKS) volumes | Not supported | Unlocked with their passphrase |
-| Secure Boot | Workarounds or a paid signature | Nothing to sign |
-| Source | About 220,000 lines of C and C++, with bundled libraries | About 18,000 lines of Rust |
-| Memory | Kernel pool | 5 MB for the interface, 2 MB for the idle service |
+| Native (default) | Experimental read-only drive letters using Windows ProjFS | Browse, export, verify images and import a new file offline |
+| `nixmount-image` | None | Portable read-only image inspection, verification and export |
+
+**The native build contains no WinFsp driver or installer.** Its optional Explorer integration
+uses [Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system).
+Windows caches files on the system drive. Encrypted volumes stay in the browser to avoid
+caching decrypted files. See the [guide](docs/guide.md) for restrictions.
 
 ## Getting started
 
-1. Download `NixMount-Setup.exe` from [Releases](../../releases) and run it.
-2. Select **Install**. This is the only setup step: the driver is included.
-3. Pick a volume and select **Mount**.
+[Download NixMount-Setup.exe](https://github.com/NitroDiesel/nixmount/releases/latest/download/NixMount-Setup.exe) for Windows x64. Releases through 0.2.4 use WinFsp.
+Use a recent stable Rust toolchain and the Windows SDK to build the desktop program.
 
-Volumes mount read-only until you turn on **Allow writing**. To look through a volume or copy
-files out without installing anything, use **Browse files**.
+```powershell
+.\ci\windows-build.ps1
+.\target\x86_64-pc-windows-msvc\release\nixmount-image.exe info backup.img
+.\target\x86_64-pc-windows-msvc\release\nixmount-image.exe export backup.img /home/me/report.pdf report.pdf
+```
 
-Windows may warn about an unrecognized app the first time, because the file isn't code-signed.
-Select **More info**, then **Run anyway**.
+Run `target/x86_64-pc-windows-msvc/release/nixmount.exe` to browse without installing. For drive letters enable
+Windows Projected File System and select **Install**. Release builds use the name
+`NixMount-Setup.exe`. Installing over 0.2.4 replaces its service and removes access
+to writable mounts. Keep the older installation if you depend on those mounts.
 
 ## How far to trust it
 
@@ -43,7 +45,8 @@ disk first.
 
 ## Documentation
 
-- [User guide](docs/guide.md): mounting, writing, snapshots, the command line, troubleshooting
+- [Review since 0.2.4](docs/review.md) covers fixes, regression tests and remaining risks.
+- [User guide](docs/guide.md): mounting, offline import, the command line, troubleshooting
 - [Compatibility](docs/compatibility.md): which filesystem features work, and what changed from the originals
 - [Design](docs/design.md): how it works and how it is verified
 - [Security](docs/security.md): the threat model and what the design does about it
@@ -56,9 +59,5 @@ Built by NitroDiesel and Claude. See [CONTRIBUTORS](CONTRIBUTORS.md).
 
 GPL-2.0-only. See [NOTICE](NOTICE) for how this relates to the original projects.
 
-WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
-<https://github.com/winfsp/winfsp>
-
 [Ext4Fsd]: https://github.com/bobranten/Ext4Fsd
 [WinBtrfs]: https://github.com/maharmstone/btrfs
-[WinFsp]: https://winfsp.dev/rel/

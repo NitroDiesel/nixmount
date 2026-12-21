@@ -30,6 +30,7 @@ impl Fs {
 
     /// Writable view of a block owned by this transaction.
     fn edit(&mut self, logical: u64) -> Result<&mut [u8]> {
+        self.txn.modified = true;
         let b = self.txn.nodes.get_mut(&logical).ok_or_else(|| FsError::Corrupt("edit of a clean block".into()))?;
         Ok(Arc::make_mut(b))
     }
@@ -40,7 +41,7 @@ impl Fs {
         b[0x20..0x30].copy_from_slice(&self.fsid);
         b.put_u64(0x30, logical);
         b.put_u64(0x38, HEADER_FLAGS);
-        let chunk_uuid = self.chunk_tree_uuid();
+        let chunk_uuid = self.chunk_tree_uuid()?;
         b[0x40..0x50].copy_from_slice(&chunk_uuid);
         b.put_u64(0x50, self.txn.gen);
         b.put_u64(0x58, tree);
@@ -50,13 +51,14 @@ impl Fs {
         Ok(logical)
     }
 
-    /// Returns a writable copy of `logical`, which the caller must link in.
-    fn cow(&mut self, tree: u64, logical: u64, level: u8) -> Result<u64> {
-        if self.txn.nodes.contains_key(&logical) {
-            return Ok(logical);
+    /// Returns a writable copy of the block at `at`, which the caller must link in.
+    fn cow(&mut self, tree: u64, at: impl Into<Link>) -> Result<u64> {
+        let at = at.into();
+        let old = self.node(at)?;
+        if self.txn.nodes.contains_key(&at.bytenr) {
+            return Ok(at.bytenr);
         }
-        let old = self.node(logical, Some(level))?;
-        let new = self.new_block(tree, level)?;
+        let new = self.new_block(tree, at.level)?;
         self.update_refs_for_cow(tree, &old, new)?;
         let header_flags = old.u64_at(0x38) & !1;
         let dst = self.edit(new)?;
@@ -64,14 +66,14 @@ impl Fs {
         dst.copy_from_slice(&old);
         dst[..0x60].copy_from_slice(&keep_new[..0x60]);
         dst.put_u64(0x38, header_flags & !2 | HEADER_FLAGS);
-        self.cache.remove(logical);
+        self.cache.remove(at.bytenr);
         Ok(new)
     }
 
     pub fn cow_root(&mut self, tree: u64) -> Result<Root> {
         let r = self.tree_for_write(tree)?;
-        let new = self.cow(tree, r.bytenr, r.level)?;
-        let root = Root { bytenr: new, level: r.level };
+        let new = self.cow(tree, r)?;
+        let root = Root { bytenr: new, level: r.level, gen: self.txn.gen };
         self.set_root(tree, root);
         Ok(root)
     }
@@ -92,7 +94,7 @@ impl Fs {
 
     /// Adds a level above the current root.
     fn grow_root(&mut self, tree: u64, root: Root) -> Result<Root> {
-        let child = self.node(root.bytenr, Some(root.level))?;
+        let child = self.node(root)?;
         let first = if root.level == 0 { item_key(&child, 0) } else { node_key(&child, 0) };
         let new = self.new_block(tree, root.level + 1)?;
         let gen = self.txn.gen;
@@ -101,7 +103,7 @@ impl Fs {
         Self::put_key(b, HDR, first);
         b.put_u64(HDR + 17, root.bytenr);
         b.put_u64(HDR + 25, gen);
-        let r = Root { bytenr: new, level: root.level + 1 };
+        let r = Root { bytenr: new, level: root.level + 1, gen };
         self.set_root(tree, r);
         Ok(r)
     }
@@ -161,9 +163,9 @@ impl Fs {
                     return bad("empty interior node");
                 }
                 let slot = (0..n).rev().find(|i| node_key(b, *i) <= key).unwrap_or(0);
-                let child = node_ptr(b, slot);
-                let copied = self.cow(tree, child, lvl - 1)?;
-                if copied != child {
+                let child = Link::child(b, slot);
+                let copied = self.cow(tree, child)?;
+                if copied != child.bytenr {
                     self.set_ptr(cur, slot, copied)?;
                 }
                 if need > 0 && lvl > 1 && nritems(&self.txn.nodes[&copied]) + 2 >= self.max_ptrs() {
@@ -336,7 +338,7 @@ impl Fs {
                 // The whole tree emptied: the root becomes an empty leaf.
                 let b = self.edit(parent)?;
                 b.put_u8(0x64, 0);
-                self.set_root(tree, Root { bytenr: parent, level: 0 });
+                self.set_root(tree, Root { bytenr: parent, level: 0, gen: self.txn.gen });
                 return Ok(());
             }
         }
@@ -353,10 +355,10 @@ impl Fs {
             if nritems(b) != 1 {
                 return Ok(());
             }
-            let child = node_ptr(b, 0);
-            let copied = self.cow(tree, child, r.level - 1)?;
+            let child = Link::child(b, 0);
+            let copied = self.cow(tree, child)?;
             self.drop_tree_block(tree, r.bytenr, r.level);
-            self.set_root(tree, Root { bytenr: copied, level: r.level - 1 });
+            self.set_root(tree, Root { bytenr: copied, level: r.level - 1, gen: self.txn.gen });
         }
     }
 
@@ -416,13 +418,13 @@ impl Fs {
 
     /// Copies a root block under a new tree id, as the root of a snapshot.
     pub fn copy_root(&mut self, tree: u64, src: Root) -> Result<Root> {
-        let body = self.node(src.bytenr, Some(src.level))?;
+        let body = self.node(src)?;
         let new = self.new_block(tree, src.level)?;
         let dst = self.edit(new)?;
         let keep = dst[..0x60].to_vec();
         dst.copy_from_slice(&body);
         dst[..0x60].copy_from_slice(&keep);
-        let r = Root { bytenr: new, level: src.level };
+        let r = Root { bytenr: new, level: src.level, gen: self.txn.gen };
         self.set_root(tree, r);
         Ok(r)
     }

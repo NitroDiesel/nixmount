@@ -1,7 +1,6 @@
-# End-to-end on a real Windows machine with no WinFsp installed: the one-step setup, the real
-# service and driver, drive letters, raw partitions and hotplug, then a full uninstall. The
-# images it leaves behind go to the Linux job, where e2fsck and btrfs check judge them.
+# Future writable-drive acceptance suite for disposable Windows VMs only.
 param([string]$Exe, [string]$Out)
+throw 'Disabled until a signed NixMount filesystem driver is available.'
 $ErrorActionPreference = 'Stop'
 trap {
     "TRAPPED: $_"
@@ -10,7 +9,6 @@ trap {
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
-$driver = "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll"
 $program = "$env:ProgramFiles\NixMount"
 $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NixMount'
 $link = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\NixMount.lnk"
@@ -46,7 +44,6 @@ function Wait-For($condition) {
     $false
 }
 
-Check 'the machine starts without the driver' (-not (Test-Path $driver))
 
 # Versions up to 0.2.1 kept settings in %ProgramData%\NixMount, a folder any user could create
 # first. One planted there must be neither believed nor touched: not its settings, and not a
@@ -71,7 +68,6 @@ Check 'setup leaves a planted folder as it found it' ((Test-Path "$planted\confi
 Check 'setup leaves what a planted junction points at alone' ((Test-Path "$decoy\private.txt") -and (Get-Acl "$decoy\private.txt").Sddl -eq $private)
 Check 'ordinary users cannot read or change the settings' (-not ((icacls $settings | Out-String) -match 'Users'))
 $held.Close()
-Check 'setup installed the bundled driver' (Test-Path $driver)
 Check 'setup started the service' ((Get-Service NixMount).Status -eq 'Running')
 Check 'setup installed to Program Files' (Test-Path "$program\nixmount.exe")
 Check 'setup added a Start menu entry' (Test-Path $link)
@@ -274,10 +270,8 @@ $f.Close()
 Remove-Item $vhd, $create
 
 "step: uninstall"
-# Uninstalling reverses all of it, including the driver setup brought.
 NixMount uninstall
 Check 'uninstall removed the service' (-not (Get-Service NixMount -ErrorAction SilentlyContinue))
-Check 'uninstall removed the bundled driver' (-not (Test-Path $driver))
 Check 'uninstall removed the program' (-not (Test-Path $program))
 Check 'uninstall removed the Start menu entry' (-not (Test-Path $link))
 Check 'uninstall removed the installed apps entry' (-not (Test-Path $arp))

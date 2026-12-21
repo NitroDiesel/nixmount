@@ -19,7 +19,7 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
   or an error, and offsets and sizes from the disk are range-checked before use.
 - **Bounded work.** Tree walks, directory walks, journal scans, partition chains and decompression
   all have limits, so a crafted loop or decompression bomb ends in an error.
-- **Contained failure.** A panic is caught at the WinFsp boundary and fails that one request.
+- **Contained failure.** A panic is caught at the Windows provider callback boundary and fails that one request.
 - **Checksums first.** Btrfs tree blocks are verified and structurally validated before any field
   is used.
 - **Symlinks stay inside.** Link targets are resolved against the volume root, as in a chroot.
@@ -34,7 +34,8 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
 The service runs as SYSTEM, so its boundaries matter:
 
 - Its named pipe admits only SYSTEM and Administrators, and rejects remote clients. Claiming the
-  first pipe instance stops another process from squatting on the name.
+  first instance detects an existing pipe. Clients verify privileged ownership, refuse
+  impersonation and check the service manager's process ID before sending a key.
 - Messages are size-limited and decoded with a schema, not parsed by hand.
 - It runs from `Program Files`, not from wherever it was downloaded, and its path is quoted. A
   service binary in a user-writable folder would be a privilege-escalation hole.
@@ -46,15 +47,17 @@ The service runs as SYSTEM, so its boundaries matter:
 - Versions up to 0.2.1 kept settings in `%ProgramData%\NixMount`, where any user can create
   folders. Setup brings settings over from there only if the folder's permissions show an
   earlier install locked it. A folder anyone else made is neither believed nor touched.
-- WinFsp's DLL is loaded by absolute path from the registry, which keeps DLL search-order attacks
-  out of the process.
+- The native provider loads ProjectedFSLib from System32. Local projection caches are
+  readable by signed-in users. Encrypted volumes cannot be projected.
+- The separate development driver restricts its control device to SYSTEM and Administrators.
+  The desktop installer never installs or starts the driver.
 
 ## Encrypted volumes
 
 - The passphrase stays in the window or command that unlocks. It never reaches the service, is
   never saved, and NixMount wipes its copies once the key is derived.
-- Mounting sends the service the volume key over the admin-only pipe. Messages carrying it are
-  wiped once read, and the key itself when the volume is locked or unmounted.
+- Encrypted volumes stay outside the projected filesystem. Exporting a file creates
+  a plaintext copy at the selected destination.
 - A key is checked against the volume's own digest before use, so a wrong one can't turn writes
   into garbage.
 - Header values from a hostile disk are bounded: every offset is checked against the device, and
@@ -62,7 +65,6 @@ The service runs as SYSTEM, so its boundaries matter:
   does, is refused instead of attempted.
 - A passphrase typed for the command line goes into a window of NixMount's own, never the
   console it was started from, where the shell would read it too.
-- Once mounted, an encrypted volume is as readable to signed-in users as any other mount.
 
 ## Setup
 
@@ -71,14 +73,12 @@ makes installers a classic target:
 
 - The executable is linked so that its imported DLLs load from `System32` only, never from next to
   the file. Tools it runs are found through the Windows system directory, not the search path.
-- The bundled WinFsp installer is unpacked into the admin-only program folder, never a temporary
-  one, so it can't be swapped between being written and being run.
-- That installer is the official signed release, unmodified, and CI checks it against a pinned hash.
+- The build checks the WDK package hash before extracting driver libraries.
 
 ## Data safety
 
 - Volumes mount read-only by default, and read-only mounts open the device without write access.
-- A write mount locks the partition so nothing else can write to it at the same time.
+- Offline import locks the partition so nothing else can write to it at the same time.
 - Unknown features are never ignored: an unknown incompatible feature refuses the mount, and an
   unknown read-only feature refuses writing.
 - An I/O error during a commit switches the volume to read-only instead of guessing.
@@ -97,11 +97,12 @@ makes installers a classic target:
 
 - Volume-level permissions: every signed-in user can read a mounted volume. See the
   [guide](guide.md#permissions).
-- WinFsp is part of the trusted base, as a kernel driver maintained by its own project.
 - `NixMount-Setup.exe` isn't code-signed, so Windows can't vouch for it. Check it against the
   published SHA-256 hash, or build it from source.
-- Automount trusts a volume's UUID, which a crafted disk can copy. A disk with a remembered UUID
-  gets mounted with the remembered options, including writing. It is still parsed with all the
+- Automount rechecks the UUID on the opened device before writable initialization.
+  It distinguishes image and physical sources and refuses ambiguous disk matches.
+  A UUID is an identifier, which a crafted disk can copy. A disk with a remembered UUID
+  could still receive its saved options, but saved write rules are dormant. It is parsed with the
   protections above.
 
 ## Reporting

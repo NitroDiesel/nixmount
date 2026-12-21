@@ -1,4 +1,4 @@
-//! The contract between filesystem engines and their hosts (WinFsp, CLI, browser, tests).
+//! The contract between filesystem engines and their hosts (Windows, CLI, browser, tests).
 use std::fmt;
 
 pub type Result<T> = std::result::Result<T, FsError>;
@@ -205,8 +205,19 @@ pub struct Subvolume {
 #[derive(Clone, Debug, Default)]
 pub struct CheckReport {
     pub scanned_bytes: u64,
+    pub error_count: u64,
     pub errors: Vec<String>,
     pub repaired: u64,
+}
+
+impl CheckReport {
+    /// Keep detailed examples bounded even when a whole device is missing.
+    pub fn record_error(&mut self, message: String) {
+        self.error_count += 1;
+        if self.errors.len() < 64 {
+            self.errors.push(message);
+        }
+    }
 }
 
 pub trait Filesystem: Send + Sync {
@@ -263,4 +274,27 @@ pub fn resolve(fs: &dyn Filesystem, path: &str) -> Result<Ino> {
         cur = fs.lookup(cur, part.as_bytes())?;
     }
     Ok(cur)
+}
+
+/// A verification pass holds a consistent read view, including during mirror repair.
+/// Yield at a safe boundary if an operation needs exclusive access to the engine.
+#[derive(Default)]
+pub struct ScrubGate(std::sync::atomic::AtomicUsize);
+
+impl ScrubGate {
+    pub fn write<'a, T>(&self, lock: &'a std::sync::RwLock<T>) -> Result<std::sync::RwLockWriteGuard<'a, T>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.fetch_add(1, Relaxed);
+        let result = lock.write();
+        self.0.fetch_sub(1, Relaxed);
+        result.map_err(|_| FsError::Corrupt("engine stopped after an internal error".into()))
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            Ok(())
+        } else {
+            Err(FsError::Invalid("verification interrupted by a pending operation, retry when idle"))
+        }
+    }
 }

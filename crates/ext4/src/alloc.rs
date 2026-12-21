@@ -127,7 +127,9 @@ impl Fs {
 
     fn stamp_bitmap_csums(&mut self, g: u32) -> Result<()> {
         let wide = self.g.desc_size >= 64;
-        if self.gd_flags(g) & BG_BLOCK_UNINIT == 0 {
+        // The two maps share a descriptor. Never certify an untouched (possibly
+        // damaged) map just because its neighbour changed in this transaction.
+        if self.gd_flags(g) & BG_BLOCK_UNINIT == 0 && self.dirty.contains_key(&self.block_bitmap_loc(g)) {
             let b = self.block(self.block_bitmap_loc(g))?;
             let c = crc32c_raw(self.g.csum_seed, &b[..(self.g.cpg / 8) as usize]);
             let d = self.gd_mut(g);
@@ -136,7 +138,7 @@ impl Fs {
                 d.put_u16(0x38, (c >> 16) as u16);
             }
         }
-        if self.gd_flags(g) & BG_INODE_UNINIT == 0 {
+        if self.gd_flags(g) & BG_INODE_UNINIT == 0 && self.dirty.contains_key(&self.inode_bitmap_loc(g)) {
             let b = self.block(self.inode_bitmap_loc(g))?;
             let c = crc32c_raw(self.g.csum_seed, &b[..(self.g.ipg / 8) as usize]);
             let d = self.gd_mut(g);
@@ -146,6 +148,50 @@ impl Fs {
             }
         }
         Ok(())
+    }
+
+    /// Refuses a damaged bitmap: allocating from one would overwrite live files. Blocks in
+    /// the running transaction are skipped, since their checksum is stamped at commit.
+    fn verify_bitmap(&self, loc: u64, bits: u32, stored: u32) -> Result<()> {
+        if !self.g.metadata_csum || self.dirty.contains_key(&loc) {
+            return Ok(());
+        }
+        let c = crc32c_raw(self.g.csum_seed, &self.block(loc)?[..(bits / 8) as usize]);
+        let mask = if self.g.desc_size >= 64 { !0 } else { 0xFFFF };
+        if c & mask != stored {
+            return corrupt(format!("allocation bitmap at block {loc} failed its checksum"));
+        }
+        Ok(())
+    }
+
+    fn verify_block_bitmap(&self, g: u32) -> Result<()> {
+        if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 {
+            return corrupt(format!("group {g} has blocks in use but no bitmap"));
+        }
+        self.verify_bitmap(self.block_bitmap_loc(g), self.g.cpg, self.gd_u32(g, 0x18, 0x38))
+    }
+
+    fn verify_inode_bitmap(&self, g: u32) -> Result<()> {
+        if self.gd_flags(g) & BG_INODE_UNINIT != 0 {
+            return corrupt(format!("group {g} has inodes in use but no bitmap"));
+        }
+        self.verify_bitmap(self.inode_bitmap_loc(g), self.g.ipg, self.gd_u32(g, 0x1A, 0x3A))
+    }
+
+    /// Rebuilds the superblock totals from the group descriptors, as Linux does on every
+    /// mount. Linux refreshes the stored totals only on a clean unmount, so after a crash
+    /// they are stale even when the journal has been replayed.
+    pub fn recount_free(&mut self) {
+        let (mut blocks, mut inodes) = (0u64, 0u32);
+        for g in 0..self.g.groups {
+            blocks += self.free_blocks_in(g).min(self.g.group_blocks(g)) as u64;
+            inodes = inodes.saturating_add(self.free_inodes_in(g).min(self.g.ipg));
+        }
+        // bigalloc counts clusters, and is never writable here.
+        if self.g.cpg == self.g.bpg {
+            self.set_free_total(blocks);
+        }
+        self.sb.put_u32(0x10, inodes);
     }
 
     /// Materialises the bitmap of a never-used group, which exists only implicitly.
@@ -237,6 +283,7 @@ impl Fs {
             if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 {
                 self.init_block_bitmap(g)?;
             }
+            self.verify_block_bitmap(g)?;
             let loc = self.block_bitmap_loc(g);
             let bm = self.block(loc)?;
             let span = self.g.group_blocks(g) as usize;
@@ -250,7 +297,9 @@ impl Fs {
             for b in s..s + n {
                 m[b / 8] |= 1 << (b % 8);
             }
-            let free = self.free_blocks_in(g) - n as u32;
+            let Some(free) = self.free_blocks_in(g).checked_sub(n as u32) else {
+                return corrupt(format!("group {g} has more free blocks than it claims"));
+            };
             self.set_gd_u32(g, 0xC, 0x2C, free);
             let total = self.free_total().saturating_sub(n as u64);
             self.set_free_total(total);
@@ -264,10 +313,29 @@ impl Fs {
         if start < self.g.first_data || start.checked_add(len as u64).is_none_or(|e| e > self.g.blocks) {
             return corrupt(format!("attempt to free blocks {start}+{len} outside the volume"));
         }
-        for b in start..start + len as u64 {
-            self.note_undo(b);
-            self.dirty.remove(&b);
-            self.cache.remove(b);
+        // Only a block actually removed from the transaction needs undo state.
+        // Recording every data block would consume hundreds of MiB on large deletes.
+        let range = start..start + len as u64;
+        self.cache.remove_range(range.clone());
+        let mut remember = |b, old| {
+            if let Some(u) = &mut self.undo {
+                u.blocks.entry(b).or_insert(Some(old));
+            }
+        };
+        if len as usize > self.dirty.capacity() {
+            self.dirty.retain(|&b, old| {
+                if range.contains(&b) {
+                    remember(b, old.clone());
+                    return false;
+                }
+                true
+            });
+        } else {
+            for b in range {
+                if let Some(old) = self.dirty.remove(&b) {
+                    remember(b, old);
+                }
+            }
         }
         self.pending_free.push((start, len));
         Ok(())
@@ -285,6 +353,7 @@ impl Fs {
                 let g = self.g.group_of(start);
                 let off = (start - self.g.group_start(g)) as usize;
                 let n = len.min(self.g.group_blocks(g) - off as u32);
+                self.verify_block_bitmap(g)?;
                 let loc = self.block_bitmap_loc(g);
                 let m = self.modify(loc)?;
                 let mut released = 0;
@@ -346,6 +415,7 @@ impl Fs {
                 let flags = self.gd_flags(g) & !BG_INODE_UNINIT;
                 self.gd_mut(g).put_u16(0x12, flags);
             }
+            self.verify_inode_bitmap(g)?;
             let bm = self.block(loc)?;
             // Group 0 holds the reserved inodes.
             let first = if g == 0 { self.g.first_ino as usize - 1 } else { 0 };
@@ -373,6 +443,7 @@ impl Fs {
     pub fn free_inode(&mut self, ino: u32, dir: bool) -> Result<()> {
         let g = self.inode_group(ino);
         let bit = ((ino - 1) % self.g.ipg) as usize;
+        self.verify_inode_bitmap(g)?;
         let loc = self.inode_bitmap_loc(g);
         let m = self.modify(loc)?;
         if m[bit / 8] & (1 << (bit % 8)) == 0 {

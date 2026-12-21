@@ -1,6 +1,6 @@
 //! Superblock validation and the mount policy: a volume is only writable when every
 //! feature it uses is fully supported and its state is known to be safe.
-use crate::inode::{Inode, F_INLINE};
+use crate::inode::Inode;
 use crate::journal::Journal;
 use crate::{corrupt, Fs, Geo, Shared};
 use fscore::cache::BlockCache;
@@ -80,6 +80,32 @@ const RO_ROCOMPAT: &[(u32, &str)] = &[
     (RO_SHARED_BLOCKS, "Deduplicated blocks (shared_blocks) can't be written yet"),
     (RO_READONLY, "The volume is flagged read-only"),
 ];
+
+/// Reasons the superblock itself argues against writing.
+fn write_blockers(sb: &[u8]) -> Vec<String> {
+    let (compat, incompat, ro) = (sb.u32_at(0x5C), sb.u32_at(0x60), sb.u32_at(0x64));
+    let mut reasons = vec![];
+    for (bit, why) in RO_INCOMPAT {
+        if incompat & bit != 0 {
+            reasons.push((*why).to_string());
+        }
+    }
+    for (bit, why) in RO_ROCOMPAT {
+        if ro & bit != 0 {
+            reasons.push((*why).to_string());
+        }
+    }
+    if ro & !(RO_WRITABLE | RO_ROCOMPAT.iter().fold(0, |a, r| a | r.0)) != 0 {
+        reasons.push(format!("Unknown read-only features {:#x}", ro & !RO_WRITABLE));
+    }
+    if compat & COMPAT_SPARSE_SUPER2 != 0 {
+        reasons.push("sparse_super2 volumes can't be written yet".into());
+    }
+    if sb.u16_at(0x3A) & 2 != 0 {
+        reasons.push("The filesystem has recorded errors. Run e2fsck in Linux first".into());
+    }
+    reasons
+}
 
 fn feature_names(compat: u32, incompat: u32, ro: u32) -> Vec<String> {
     let table: &[(u32, u32, &str)] = &[
@@ -206,6 +232,7 @@ fn sb_csum(sb: &[u8]) -> u32 {
 
 pub struct Ext4 {
     pub(crate) fs: Shared,
+    pub(crate) gate: fscore::ScrubGate,
 }
 
 impl Ext4 {
@@ -224,24 +251,8 @@ impl Ext4 {
             let unknown = incompat & !IN_KNOWN;
             return Err(FsError::Unsupported(format!("incompatible features {unknown:#x}")));
         }
-        let mut reasons: Vec<String> = vec![];
+        let mut reasons = write_blockers(&sb);
         let mut notes: Vec<String> = vec![];
-        for (bit, why) in RO_INCOMPAT {
-            if incompat & bit != 0 {
-                reasons.push((*why).to_string());
-            }
-        }
-        for (bit, why) in RO_ROCOMPAT {
-            if ro & bit != 0 {
-                reasons.push((*why).to_string());
-            }
-        }
-        if ro & !(RO_WRITABLE | RO_ROCOMPAT.iter().fold(0, |a, r| a | r.0)) != 0 {
-            reasons.push(format!("Unknown read-only features {:#x}", ro & !RO_WRITABLE));
-        }
-        if compat & COMPAT_SPARSE_SUPER2 != 0 {
-            reasons.push("sparse_super2 volumes can't be written yet".into());
-        }
         if !g.extents && g.is_64bit {
             reasons.push("64bit without extents isn't a supported layout".into());
         }
@@ -249,9 +260,6 @@ impl Ext4 {
             reasons.push("The superblock failed its checksum. Run e2fsck in Linux".into());
         }
         let state = sb.u16_at(0x3A);
-        if state & 2 != 0 {
-            reasons.push("The filesystem has recorded errors. Run e2fsck in Linux first".into());
-        }
         if dev.len() < g.blocks * g.bs as u64 {
             reasons.push("The device is smaller than the filesystem, so it may be truncated".into());
         }
@@ -283,6 +291,7 @@ impl Ext4 {
             touched: BTreeSet::new(),
             journal: None,
             read_only: true,
+            failure: None,
             ro_reasons: vec![],
             notes: vec![],
             features: feature_names(compat, incompat, ro),
@@ -300,23 +309,31 @@ impl Ext4 {
                 reasons.push("fast_commit journals can't be written yet".into());
             }
             if incompat & IN_RECOVER != 0 && !j.is_clean() {
-                let replay = fs.scan_journal(&j)?;
-                let want_write = want_write && reasons.is_empty();
-                if want_write {
-                    notes.push(format!("Journal recovered: {} blocks replayed", replay.len()));
+                // Validate the recovered view before the first write, including
+                // clearing the journal. A veto must leave the source untouched.
+                let mut replay = fs.scan_journal(&j)?;
+                fs.overlay = replay.blocks;
+                fs.reload_superblock()?;
+                for why in write_blockers(&fs.sb) {
+                    if !reasons.contains(&why) {
+                        reasons.push(why);
+                    }
+                }
+                let count = fs.overlay.len();
+                if want_write && reasons.is_empty() {
+                    replay.blocks = std::mem::take(&mut fs.overlay);
                     fs.replay_to_disk(&mut j, &replay)?;
                     fs.cache.clear();
+                    notes.push(format!("Journal recovered: {count} blocks replayed"));
                 } else {
                     notes.push(format!(
-                        "Not cleanly unmounted: {} journal blocks applied in memory only, nothing was written",
-                        replay.len()
+                        "Not cleanly unmounted: {count} journal blocks applied in memory only, nothing was written"
                     ));
-                    fs.overlay = replay;
                 }
-                fs.reload_superblock()?;
             }
             journal = Some(j);
         }
+        fs.recount_free();
         let want_write = want_write && reasons.is_empty();
         fs.journal = journal;
         fs.ro_reasons = reasons;
@@ -326,7 +343,7 @@ impl Ext4 {
             fs.mark_mounted()?;
             fs.process_orphans()?;
         }
-        Ok(Ext4 { fs: RwLock::new(fs) })
+        Ok(Ext4 { fs: RwLock::new(fs), gate: Default::default() })
     }
 }
 
@@ -364,10 +381,25 @@ impl Fs {
 
     /// Re-reads superblock and descriptors after journal recovery changed them.
     fn reload_superblock(&mut self) -> Result<()> {
-        let sb_blk = if self.g.bs == 1024 { 1 } else { 0 };
-        let off = if self.g.bs == 1024 { 0 } else { 1024 };
-        let b = self.block(sb_blk)?;
-        self.sb.copy_from_slice(&b[off..off + 1024]);
+        let (blk, off) = self.sb_location();
+        if let Some(b) = self.overlay.get(&blk) {
+            let sb = &b[off..off + 1024];
+            if self.g.metadata_csum && sb.u32_at(0x3FC) != sb_csum(sb) {
+                return corrupt("recovered superblock failed its checksum");
+            }
+            // The journal mapping, descriptor storage and mount policy were
+            // derived from the original layout. A resize needs Linux recovery.
+            let (compat, incompat, ro) = (sb.u32_at(0x5C), sb.u32_at(0x60), sb.u32_at(0x64));
+            if parse_geo(sb, self.dev.len())? != self.g
+                || (incompat ^ self.sb.u32_at(0x60)) & !IN_RECOVER != 0
+                || compat != self.sb.u32_at(0x5C)
+                || sb[0xD0..0xE8] != self.sb[0xD0..0xE8]
+            {
+                return corrupt("journal changes the filesystem layout or identity, recover in Linux first");
+            }
+            self.features = feature_names(compat, incompat, ro);
+            self.sb.copy_from_slice(sb);
+        }
         self.load_group_descriptors()
     }
 
@@ -387,7 +419,7 @@ impl Fs {
     }
 
     /// Writes the superblock directly, outside any transaction.
-    fn write_sb_direct(&mut self) -> Result<()> {
+    pub(crate) fn write_sb_direct(&mut self) -> Result<()> {
         self.stamp_superblock();
         self.dev.write_at(SB_OFFSET, &self.sb)?;
         self.dev.flush()?;
@@ -427,9 +459,10 @@ impl Fs {
             if raw.links() == 0 {
                 self.notes.push(format!("finished deleting orphaned inode {ino}"));
                 self.drop_inode(ino, &mut raw)?;
-            } else if raw.flags() & F_INLINE == 0 {
+            } else {
+                // Linux may have persisted i_size before removing the old mappings.
                 let size = raw.size();
-                self.truncate_to(ino, &mut raw, size)?;
+                self.release_past_eof(ino, &mut raw, size)?;
                 self.put_inode(ino, &mut raw)?;
             }
             ino = next;
@@ -443,6 +476,9 @@ impl Fs {
 
     /// Commits the running transaction.
     pub fn commit(&mut self) -> Result<()> {
+        if let Some(reason) = &self.failure {
+            return Err(FsError::Corrupt(reason.clone()));
+        }
         if self.read_only {
             return Ok(());
         }
@@ -450,7 +486,9 @@ impl Fs {
         if let Err(e) = &r {
             // The disk is in an unknown state: refuse further writes rather than guess.
             self.read_only = true;
-            self.ro_reasons.push(format!("A write failed, so the volume switched to read-only: {e}"));
+            let reason = format!("A write failed. Changes may have been lost. Remount required. {e}");
+            self.ro_reasons.push(reason.clone());
+            self.failure = Some(reason);
         }
         r
     }
@@ -503,16 +541,21 @@ impl Fs {
 
     /// Clean shutdown: commit, then record that nothing needs recovery.
     pub fn clean_unmount(&mut self) -> Result<()> {
+        self.commit()?;
         if self.read_only {
             return Ok(());
         }
-        self.commit()?;
         let v = self.sb.u32_at(0x60) & !IN_RECOVER;
         self.sb.put_u32(0x60, v);
         let state = self.sb.u16_at(0x3A) | 1;
         self.sb.put_u16(0x3A, state);
-        self.write_sb_direct()?;
         self.read_only = true;
+        if let Err(e) = self.write_sb_direct() {
+            let reason = format!("Failed to mark the filesystem clean. Check before remounting. {e}");
+            self.ro_reasons.push(reason.clone());
+            self.failure = Some(reason);
+            return Err(e);
+        }
         Ok(())
     }
 

@@ -1,21 +1,26 @@
-//! One-step setup. Everything needed ships inside this executable, including the signed
-//! WinFsp installer, so a user runs one file and approves one elevation prompt.
-use crate::{config, service, wide, winfsp};
-use std::os::windows::process::CommandExt;
+//! The native package uses Windows components only.
+use crate::{config, service, wide};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows_sys::Win32::System::Registry::*;
+#[cfg(test)]
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_ProgramFilesX64, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-/// The unmodified, Authenticode-signed installer from the WinFsp project. It stays in the
-/// executable's image and is only paged in during setup, so it costs no memory at run time.
-const WINFSP_MSI: &[u8] = include_bytes!("../res/winfsp-2.1.25156.msi");
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NixMount";
 
 /// True when this process holds a full administrator token.
@@ -43,15 +48,31 @@ pub fn relaunch_elevated(args: &str) -> bool {
     r as isize > 32
 }
 
+/// One of Windows' own folders, asked of Windows: anyone can set environment variables for
+/// their account, and an elevated program started from it inherits them.
+fn known_folder(id: &GUID, otherwise: &str) -> PathBuf {
+    let mut text = null_mut();
+    // SAFETY: `text` receives a NUL-terminated string to be freed whether or not this worked.
+    unsafe {
+        let ok = SHGetKnownFolderPath(id, 0, null_mut(), &mut text) >= 0 && !text.is_null();
+        let path = ok.then(|| {
+            let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, len)).into()
+        });
+        CoTaskMemFree(text.cast());
+        path.unwrap_or_else(|| otherwise.into())
+    }
+}
+
 /// Where the program is installed. Only administrators can create anything there.
 pub fn program_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"));
-    base.map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from).join("NixMount")
+    known_folder(&FOLDERID_ProgramFilesX64, r"C:\Program Files").join("NixMount")
 }
 
 /// Windows' own system folder, asked of Windows: tools run elevated must not come from a
 /// path that an environment variable could redirect.
-pub fn system_dir() -> PathBuf {
+#[cfg(test)]
+fn system_dir() -> PathBuf {
     let mut buf = [0u16; 260];
     // SAFETY: `buf` is sized by the length passed.
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -59,55 +80,7 @@ pub fn system_dir() -> PathBuf {
 }
 
 fn start_menu_link() -> PathBuf {
-    let base = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    base.join(r"Microsoft\Windows\Start Menu\Programs\NixMount.lnk")
-}
-
-/// Runs WinFsp's installer if the driver isn't already there.
-///
-/// The MSI is written into the program folder, not a temporary one. It runs elevated, and in
-/// a folder an ordinary user can write to, it could be swapped between writing and running.
-/// A copy left behind also records that NixMount installed WinFsp, so uninstalling knows
-/// whether it is ours to remove.
-fn ensure_winfsp(dir: &Path) -> Result<(), String> {
-    if winfsp::driver_present() {
-        return Ok(());
-    }
-    let msi = dir.join("winfsp.msi");
-    std::fs::write(&msi, WINFSP_MSI).map_err(|e| format!("could not unpack the driver: {e}"))?;
-    match run_msi("/i", &msi)? {
-        // Success, and success with a restart pending.
-        Some(0 | 1641 | 3010) => Ok(()),
-        Some(1618) => Err("another installation is running, wait for it to finish and try again".into()),
-        code => {
-            let _ = std::fs::remove_file(&msi);
-            Err(format!("the WinFsp driver failed to install (code {code:?})"))
-        }
-    }
-}
-
-/// Runs Windows Installer quietly. Its Restart Manager would otherwise close whatever holds a
-/// file it is replacing, and for a console program that means a Ctrl-C to the whole console,
-/// including whoever ran this. Disabled, a locked file just finishes at the next restart.
-fn run_msi(action: &str, msi: &Path) -> Result<Option<i32>, String> {
-    let mut cmd = Command::new(system_dir().join("msiexec.exe"));
-    cmd.arg(action).arg(msi).args(["/qn", "/norestart", "MSIRESTARTMANAGERCONTROL=Disable"]);
-    if let Some(log) = std::env::var_os("NIXMOUNT_MSI_LOG") {
-        cmd.arg("/l*v").arg(log);
-    }
-    cmd.status().map(|s| s.code()).map_err(|e| format!("could not run Windows Installer: {e}"))
-}
-
-/// Waits for the service's process to end. It reports itself stopped slightly before that,
-/// and until then it holds the program file and the driver's DLL.
-fn wait_for_release(exe: &Path) {
-    for _ in 0..50 {
-        let free = std::fs::OpenOptions::new().write(true).open(exe);
-        if free.is_ok() || !exe.exists() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    known_folder(&FOLDERID_CommonPrograms, r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs").join("NixMount.lnk")
 }
 
 fn set_string(key: HKEY, name: &str, value: &str) {
@@ -148,16 +121,71 @@ fn register_uninstaller(exe: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds the Start menu entry. A missing shortcut isn't worth failing setup over.
-fn create_shortcut(exe: &Path) {
-    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CW_LINK);\
-                  $s.TargetPath=$env:CW_EXE;$s.Description='Mount Linux volumes';$s.Save()";
-    let _ = Command::new(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("CW_LINK", start_menu_link())
-        .env("CW_EXE", exe)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+/// The start of every COM object's table of functions. Functions that aren't called are kept
+/// only as the space they take up.
+#[repr(C)]
+struct Unknown {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    _add_ref: usize,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+/// IShellLinkW, up to the last function used.
+#[repr(C)]
+struct ShellLinkW {
+    base: Unknown,
+    _get_path_to_get_description: [usize; 4],
+    set_description: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+    _get_working_directory_to_resolve: [usize; 12],
+    set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+}
+
+/// IPersistFile, up to the last function used.
+#[repr(C)]
+struct PersistFile {
+    base: Unknown,
+    _get_class_id_to_load: [usize; 3],
+    save: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT,
+}
+
+const IID_SHELL_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+
+/// Writes a shortcut to `exe` at `link`.
+fn create_shortcut(exe: &Path, link: &Path) -> Result<(), String> {
+    let check = |r: HRESULT| if r < 0 { Err(format!("could not create the shortcut ({r:#010x})")) } else { Ok(()) };
+    let (exe, link) = (wide(&exe.to_string_lossy()), wide(&link.to_string_lossy()));
+    let description = wide("Mount Linux volumes");
+    // SAFETY: the tables match the interfaces asked for, an object is used only once its
+    // creation succeeded and released once, strings are NUL-terminated, and COM is closed only
+    // if this opened it, after everything that came from it is gone.
+    unsafe {
+        let ours = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let mut shell = null_mut();
+        let mut done = check(CoCreateInstance(&ShellLink, null_mut(), CLSCTX_INPROC_SERVER, &IID_SHELL_LINK, &mut shell));
+        if done.is_ok() {
+            let calls = *shell.cast::<*const ShellLinkW>();
+            let mut file = null_mut();
+            done = check(((*calls).set_path)(shell, exe.as_ptr()))
+                .and_then(|()| check(((*calls).set_description)(shell, description.as_ptr())))
+                .and_then(|()| check(((*calls).base.query_interface)(shell, &IID_PERSIST_FILE, &mut file)));
+            if done.is_ok() {
+                let calls = *file.cast::<*const PersistFile>();
+                done = check(((*calls).save)(file, link.as_ptr(), 1));
+                ((*calls).base.release)(file);
+            }
+            ((*calls).base.release)(shell);
+        }
+        if ours {
+            CoUninitialize();
+        }
+        done
+    }
+}
+
+/// Whether two paths lead to the same file. Windows ignores case, and comparing text doesn't.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Installs or upgrades everything. Safe to run again: each step keeps what is already right.
@@ -165,81 +193,154 @@ pub fn install() -> Result<(), String> {
     let dir = program_dir();
     let dest = dir.join("nixmount.exe");
     let this = std::env::current_exe().map_err(|e| e.to_string())?;
-    // An upgrade has to stop the running copy. Its mounts close cleanly on the way.
+    // An upgrade has to stop the running copy. Its mounts close cleanly on the way, and if it
+    // won't stop, nothing of it is touched.
     service::stop()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let placed = config::prepare().and_then(|()| if this == dest { Ok(()) } else { replace_program(&this, &dest) });
+    let placed = config::prepare().and_then(|()| if same_file(&this, &dest) { Ok(()) } else { replace_program(&this, &dest) });
     if let Err(e) = placed {
         // Whatever is installed is better running than not.
         let _ = service::register(&dest);
         return Err(e);
     }
-    ensure_winfsp(&dir)?;
     service::register(&dest)?;
-    create_shortcut(&dest);
+    // A missing shortcut isn't worth failing setup over.
+    let _ = create_shortcut(&dest, &start_menu_link());
     register_uninstaller(&dest, &dir)
 }
 
-/// Copies the program into place. A service reports itself stopped just before its process
-/// exits, so the old file can stay locked for a moment after the stop returns.
+/// Copies the program into place. It is written beside the old one first, so a copy that fails
+/// partway leaves the old one whole. A virus scanner can hold a new or a just-closed program
+/// for a moment, so putting it in place is tried for a while.
 fn replace_program(from: &Path, to: &Path) -> Result<(), String> {
-    let mut last = None;
-    for _ in 0..50 {
-        match std::fs::copy(from, to) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    Err(format!("could not copy to {}: {}", to.display(), last.map_or_else(String::new, |e| e.to_string())))
+    let fresh = to.with_extension("new");
+    let placed = std::fs::copy(from, &fresh).and_then(|_| patiently(|| std::fs::rename(&fresh, to)));
+    placed.map_err(|e| {
+        let _ = std::fs::remove_file(&fresh);
+        format!("could not copy to {}: {e}", to.display())
+    })
 }
 
-/// Removes everything `install` added, including WinFsp if NixMount was what installed it.
-/// If another program brought WinFsp, it stays.
-pub fn uninstall() -> Result<(), String> {
-    let dir = program_dir();
-    service::unregister()?;
-    let _ = std::fs::remove_file(start_menu_link());
-    let key = wide(UNINSTALL_KEY);
-    // SAFETY: `key` is NUL-terminated.
-    unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, key.as_ptr()) };
-    let this = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dest = dir.join("nixmount.exe");
-    if this != dest {
-        wait_for_release(&dest);
-    }
-    let msi = dir.join("winfsp.msi");
-    if msi.exists() {
-        let code = run_msi("/x", &msi)?;
-        if !matches!(code, Some(0 | 1605 | 1641 | 3010)) {
-            return Err(format!("the WinFsp driver could not be removed (code {code:?})"));
-        }
-        let _ = std::fs::remove_file(&msi);
-    }
-    config::remove();
-    remove_program(&dir)
-}
-
-/// Deletes the program folder. A running program can't delete itself, so when uninstalling
-/// from the installed copy a short-lived shell finishes the job after this process exits.
-fn remove_program(dir: &Path) -> Result<(), String> {
-    let exe = dir.join("nixmount.exe");
-    if std::env::current_exe().map_err(|e| e.to_string())? == exe {
-        let cmd = format!("/C ping -n 3 127.0.0.1 >NUL & del /F /Q \"{}\" & rmdir \"{}\"", exe.display(), dir.display());
-        return Command::new(system_dir().join("cmd.exe"))
-            .raw_arg(cmd)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-    }
-    // The service process needs a moment to exit and release the file.
+/// Repeats something a file still in use makes fail, for up to 10 seconds.
+fn patiently(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     for _ in 0..50 {
-        if std::fs::remove_file(&exe).is_ok() || !exe.exists() {
-            let _ = std::fs::remove_dir(dir);
+        if f().is_ok() {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    Err(format!("could not delete {}", exe.display()))
+    f()
+}
+
+/// Remove this package. Leave separately installed drivers alone.
+pub fn uninstall() -> Result<(), String> {
+    let dir = program_dir();
+    service::unregister()?;
+    config::remove();
+    let _ = std::fs::remove_file(start_menu_link());
+    // Last, so that an uninstall that failed before this can be run again from Settings.
+    let key = wide(UNINSTALL_KEY);
+    // SAFETY: `key` is NUL-terminated.
+    unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, key.as_ptr()) };
+    remove_program(&dir)
+}
+
+/// Deletes the program folder. Windows won't delete a program that is running, which the
+/// installed copy is when it uninstalls itself, but it will rename one. So that moves out of
+/// the folder, and Windows deletes it at the next restart.
+fn remove_program(dir: &Path) -> Result<(), String> {
+    let exe = dir.join("nixmount.exe");
+    let running = std::env::current_exe().is_ok_and(|this| same_file(&this, &exe));
+    let gone = !exe.exists() || (!running && patiently(|| std::fs::remove_file(&exe)).is_ok());
+    let aside = if gone { None } else { Some(set_aside(&exe)?) };
+    let _ = std::fs::remove_dir(dir);
+    let Some(aside) = aside else { return Ok(()) };
+    let path = wide(&aside.to_string_lossy());
+    // SAFETY: `path` is NUL-terminated, and no destination means delete.
+    if unsafe { MoveFileExW(path.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) } == 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("NixMount is removed, except for {}, which you can delete: {e}", aside.display()));
+    }
+    Ok(())
+}
+
+/// Moves a program that is running out of its folder, to beside it. That is `Program Files`,
+/// where nobody but an administrator can touch it. The name is new each time, so that
+/// installing again before the restart doesn't lose the new copy to it.
+fn set_aside(exe: &Path) -> Result<PathBuf, String> {
+    let beside = exe.parent().and_then(Path::parent).ok_or("the program is in no folder")?;
+    let aside = beside.join(format!("NixMount-removed-{}.exe", std::process::id()));
+    patiently(|| std::fs::rename(exe, &aside)).map_err(|e| format!("could not remove {}: {e}", exe.display()))?;
+    Ok(aside)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nixmount-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn folders_come_from_windows() {
+        // Nothing on a normal system redirects these, so both ways of asking agree.
+        assert_eq!(program_dir(), PathBuf::from(std::env::var_os("ProgramW6432").unwrap()).join("NixMount"));
+        assert!(start_menu_link().ends_with(r"Start Menu\Programs\NixMount.lnk"));
+        assert!(start_menu_link().parent().unwrap().is_dir());
+        assert_eq!(known_folder(&GUID::from_u128(1), r"C:\fallback"), PathBuf::from(r"C:\fallback"));
+    }
+
+    #[test]
+    fn a_shortcut_points_at_the_program() {
+        let d = scratch("shortcut");
+        let (exe, link) = (std::env::current_exe().unwrap(), d.join("NixMount.lnk"));
+        create_shortcut(&exe, &link).unwrap();
+        let body = std::fs::read(&link).unwrap();
+        // A shell link's header: its size, then the class it belongs to.
+        assert_eq!(body[..8], [0x4c, 0, 0, 0, 0x01, 0x14, 0x02, 0]);
+        let holds = |s: &str| {
+            let utf16: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            body.windows(utf16.len()).any(|w| w == utf16)
+        };
+        assert!(holds(&exe.file_name().unwrap().to_string_lossy()) && holds("Mount Linux volumes"));
+        assert!(create_shortcut(&exe, &d.join("missing").join("NixMount.lnk")).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_program_is_replaced_whole_or_not_at_all() {
+        let d = scratch("replace");
+        let (new, to) = (d.join("download.exe"), d.join("nixmount.exe"));
+        std::fs::write(&to, "old").unwrap();
+        assert!(replace_program(&new, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        std::fs::write(&new, "new").unwrap();
+        replace_program(&new, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!d.join("nixmount.new").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What the installed copy relies on to uninstall itself.
+    #[test]
+    fn a_running_program_can_leave_its_folder() {
+        let d = scratch("aside");
+        let dir = d.join("NixMount");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("nixmount.exe");
+        std::fs::copy(system_dir().join("PING.EXE"), &exe).unwrap();
+        let mut running = Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let deleted = std::fs::remove_file(&exe);
+        let aside = set_aside(&exe);
+        let emptied = std::fs::remove_dir(&dir);
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert!(deleted.is_err(), "Windows deleted a running program");
+        assert!(aside.unwrap().exists());
+        emptied.unwrap();
+        let _ = patiently(|| std::fs::remove_dir_all(&d));
+    }
 }

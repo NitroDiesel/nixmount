@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
-const PIPE: &str = r"\\.\pipe\nixmount";
+const PIPE: &str = r"\\.\pipe\nixmount-projected";
 /// Requests are small; refusing anything large caps what a client can make us allocate.
 const MAX_MESSAGE: usize = 4 << 20;
 
@@ -99,6 +99,10 @@ pub enum Request {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScrubState {
+    #[serde(default)]
+    pub job: u64,
+    #[serde(default)]
+    pub error_count: u64,
     pub running: bool,
     pub point: String,
     pub done: u64,
@@ -112,7 +116,7 @@ pub struct ScrubState {
 pub enum Response {
     Ok,
     Error(String),
-    Status { mounts: Vec<MountStatus>, winfsp: bool, automount_uuids: Vec<String> },
+    Status { mounts: Vec<MountStatus>, host_available: bool, automount_uuids: Vec<String> },
     Volumes(Vec<Volume>),
     Volume(Box<Volume>),
     Mounted(MountStatus),
@@ -183,19 +187,69 @@ impl Pipe {
     }
 }
 
-/// Sends one request to the service. Between connections the server briefly has no free
-/// pipe instance, which shows up as busy or not-found, so those are retried.
-pub fn call(req: &Request) -> std::io::Result<Response> {
+/// Whether administrators or SYSTEM own this pipe. Any program can put a pipe at a free name,
+/// but only one already that privileged can make it belong to either of them.
+fn owned_by_admins(p: &Pipe) -> bool {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
+    };
+    let (mut owner, mut sd) = (null_mut(), null_mut());
+    let which = OWNER_SECURITY_INFORMATION;
+    // SAFETY: on success `owner` points into `sd`, which is LocalAlloc'd and freed after use.
+    unsafe {
+        if GetSecurityInfo(p.0, SE_KERNEL_OBJECT, which, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) != 0 {
+            return false;
+        }
+        let ours = !owner.is_null()
+            && [WinBuiltinAdministratorsSid, WinLocalSystemSid].into_iter().any(|sid| IsWellKnownSid(owner, sid) != 0);
+        LocalFree(sd);
+        ours
+    }
+}
+
+/// Checks who is at the other end before anything is sent. An ordinary request may go to any
+/// server administrators run, which is what `service debug` is. A volume key goes only to the
+/// process the service manager says is the NixMount service, and when that can't be
+/// established it isn't sent at all.
+fn check_server(p: &Pipe, carries_key: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    if !owned_by_admins(p) {
+        return Err("another program is answering in place of the NixMount service, so nothing was sent to it".into());
+    }
+    if !carries_key {
+        return Ok(());
+    }
+    let mut server = 0;
+    // SAFETY: a valid pipe handle and out-pointer.
+    let service = if unsafe { GetNamedPipeServerProcessId(p.0, &mut server) } == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        crate::service::process_id()
+    };
+    match service {
+        Ok(Some(id)) if id == server => Ok(()),
+        Ok(_) => Err("the key was not sent, because what answered isn't the installed NixMount service. \
+                      `nixmount service debug` doesn't take keys: mount encrypted volumes with --foreground there"
+            .into()),
+        Err(e) => Err(format!("the key was not sent, because the service could not be identified: {e}")),
+    }
+}
+
+/// Opens the client end of a pipe. Between connections the server briefly has no free
+/// instance, which shows up as busy or not-found, so those are retried.
+fn connect(name: &str) -> std::io::Result<Pipe> {
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
-    let wide = crate::wide(PIPE);
+    // By default a pipe's server may act as whoever connects, here an administrator.
+    let flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    let wide = crate::wide(name);
     for attempt in 0.. {
         // SAFETY: `wide` is NUL-terminated.
-        let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, 0, null_mut()) };
+        let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut()) };
         if h != INVALID_HANDLE_VALUE {
-            let p = Pipe(h);
-            p.send(req)?;
-            return p.receive();
+            return Ok(Pipe(h));
         }
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
@@ -208,6 +262,17 @@ pub fn call(req: &Request) -> std::io::Result<Response> {
         }
     }
     unreachable!()
+}
+
+/// Sends one request to the service, once sure of who is answering. A refusal comes back as
+/// an error response, so what people see is the reason and not a missing service.
+pub fn call(req: &Request) -> std::io::Result<Response> {
+    let p = connect(PIPE)?;
+    if let Err(e) = check_server(&p, matches!(req, Request::Mount { key: Some(_), .. })) {
+        return Ok(Response::Error(e));
+    }
+    p.send(req)?;
+    p.receive()
 }
 
 /// Creates one server end. The original design let Guests and Anonymous onto its pipe;
@@ -272,6 +337,82 @@ pub fn serve(handler: impl Fn(Request) -> Response + Send + Sync + 'static) -> s
                 DisconnectNamedPipe(p.0);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    /// A pipe served by this process with the given permissions, and a client connected to it.
+    fn pair(name: &str, sddl: &str) -> (Pipe, Pipe) {
+        let name = format!(r"\\.\pipe\nixmount-test-{name}-{}", std::process::id());
+        let (path, sddl) = (crate::wide(&name), crate::wide(sddl));
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: strings are NUL-terminated; `sd` outlives its use and is freed once.
+        let h = unsafe {
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, null_mut()), 0);
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            CreateNamedPipeW(path.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, &sa)
+        };
+        assert_ne!(h, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
+        // SAFETY: `sd` came from LocalAlloc and isn't used after this.
+        unsafe { LocalFree(sd) };
+        (Pipe(h), connect(&name).unwrap())
+    }
+
+    /// The account running the tests, as SDDL writes it.
+    fn me() -> String {
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut buf = [0u64; 32];
+        let (mut token, mut n, mut text) = (null_mut(), 0, null_mut());
+        // SAFETY: the buffer is aligned and sized as passed, and the string is NUL-terminated.
+        unsafe {
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token), 0);
+            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32, &mut n);
+            CloseHandle(token);
+            assert_ne!(ok, 0);
+            assert_ne!(ConvertSidToStringSidW((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text), 0);
+            let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            sid
+        }
+    }
+
+    /// What a squatter would do: make the pipe first, and let everybody connect.
+    #[test]
+    fn a_server_an_ordinary_account_runs_gets_nothing() {
+        let (_server, client) = pair("squatter", &format!("O:{}D:P(A;;GA;;;WD)", me()));
+        assert!(check_server(&client, false).is_err());
+        assert!(check_server(&client, true).is_err());
+    }
+
+    /// `service debug` is such a server: administrators run it, but it isn't the service.
+    #[test]
+    fn a_privileged_server_that_is_not_the_service_gets_no_key() {
+        if !crate::install::elevated() {
+            eprintln!("skipped: only an administrator can make a pipe administrators own");
+            return;
+        }
+        let (_server, client) = pair("debug", "O:BAD:P(A;;GA;;;BA)");
+        assert_eq!(check_server(&client, false), Ok(()));
+        assert!(check_server(&client, true).unwrap_err().contains("the key was not sent"));
+    }
+
+    #[test]
+    fn a_request_and_its_answer_cross_the_pipe() {
+        let (server, client) = pair("crossing", &format!("D:P(A;;GA;;;{})", me()));
+        client.send(&Request::Unmount { point: "X:".into() }).unwrap();
+        assert!(matches!(server.receive().unwrap(), Request::Unmount { point } if point == "X:"));
+        server.send(&Response::Ok).unwrap();
+        assert!(matches!(client.receive().unwrap(), Response::Ok));
     }
 }
 

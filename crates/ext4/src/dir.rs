@@ -93,6 +93,24 @@ impl Fs {
         }
     }
 
+    // Linux can leave the old leaf's tail marker in unused htree space after
+    // conversion. The root's ".." record and interior nodes span the whole block.
+    fn index_base(&self, raw: &[u8], lblk: u64, b: &[u8]) -> Option<usize> {
+        if raw.flags() & F_INDEX == 0 || !self.g.dir_index {
+            None
+        } else if lblk == 0 {
+            Some(32)
+        } else if b.u32_at(0) == 0 && rec_len(b, 0) == b.len() {
+            Some(8)
+        } else {
+            None
+        }
+    }
+
+    fn scan_end(&self, raw: &[u8], lblk: u64, b: &[u8]) -> usize {
+        if self.index_base(raw, lblk, b).is_some() { b.len() } else { self.leaf_end(b) }
+    }
+
     fn seal_leaf(&mut self, dir: u32, gen: u32, blk: u64) -> Result<()> {
         if !self.g.metadata_csum {
             return Ok(());
@@ -191,7 +209,7 @@ impl Fs {
         for lblk in 0..self.dir_blocks(raw) {
             let p = self.dir_phys(dir, raw, lblk)?;
             let b = self.block(p)?;
-            let end = self.leaf_end(&b);
+            let end = self.scan_end(raw, lblk, &b);
             let mut stop = false;
             self.parse_entries(&b, 0, end, &mut |e| {
                 stop = !f(e);
@@ -227,7 +245,7 @@ impl Fs {
         for lblk in cookie / bs..self.dir_blocks(raw) {
             let Some(p) = self.map(dir, raw, lblk)?.phys else { continue };
             let b = self.block(p)?;
-            let end = self.leaf_end(&b);
+            let end = self.scan_end(raw, lblk, &b);
             let base = lblk * bs;
             let mut stop = false;
             self.parse_entries(&b, 0, end, &mut |e| {
@@ -290,7 +308,7 @@ impl Fs {
         for level in 0..=levels {
             let count = cur.u16_at(base + 2) as usize;
             let limit = cur.u16_at(base) as usize;
-            if count == 0 || count > limit || base + count * 8 > cur.len() {
+            if count == 0 || count > limit || limit != self.dx_limit(base == 32) {
                 return corrupt("bad htree node");
             }
             let mut i = 0;
@@ -304,6 +322,9 @@ impl Fs {
             }
             nodes.push(DxNode { lblk, base, idx: i });
             let child = cur.u32_at(base + i * 8 + 4);
+            if child == 0 || child as u64 >= self.dir_blocks(raw) {
+                return corrupt("htree child outside directory");
+            }
             if level == levels {
                 return Ok(DxPath { nodes, leaf: child, may_continue });
             }
@@ -314,20 +335,24 @@ impl Fs {
         corrupt("bad htree walk")
     }
 
+    fn dx_checksum(&self, seed: u32, b: &[u8], base: usize) -> Result<u32> {
+        let (limit, count) = (b.u16_at(base) as usize, b.u16_at(base + 2) as usize);
+        let t = base + limit * 8;
+        if count == 0 || count > limit || t + 8 != b.len() {
+            return corrupt("invalid htree checksum bounds");
+        }
+        let c = crc32c_raw(seed, &b[..base + count * 8]);
+        let c = crc32c_raw(c, &b[t..t + 4]);
+        Ok(crc32c_raw(c, &[0; 4]))
+    }
+
     fn seal_dx(&mut self, dir: u32, gen: u32, blk: u64, base: usize) -> Result<()> {
         if !self.g.metadata_csum {
             return Ok(());
         }
         let b = self.block(blk)?;
-        let (limit, count) = (b.u16_at(base) as usize, b.u16_at(base + 2) as usize);
-        let t = base + limit * 8;
-        if t + 8 > b.len() {
-            return Ok(());
-        }
-        let c = crc32c_raw(self.inode_seed(dir, gen), &b[..base + count * 8]);
-        let c = crc32c_raw(c, &b[t..t + 4]);
-        let c = crc32c_raw(c, &[0; 4]);
-        self.modify(blk)?.put_u32(t + 4, c);
+        let c = self.dx_checksum(self.inode_seed(dir, gen), &b, base)?;
+        self.modify(blk)?.put_u32(b.len() - 4, c);
         Ok(())
     }
 
@@ -601,7 +626,7 @@ impl Fs {
         for lblk in 0..self.dir_blocks(raw) {
             let p = self.dir_phys(dir, raw, lblk)?;
             let b = self.block(p)?;
-            let end = self.leaf_end(&b);
+            let end = self.scan_end(raw, lblk, &b);
             let (mut prev, mut hit) = (None, None);
             let mut last = None;
             self.parse_entries(&b, 0, end, &mut |e| {
@@ -674,12 +699,41 @@ impl Fs {
             let Some(p) = self.map(dir, raw, lblk)?.phys else { continue };
             let b = self.block(p)?;
             let t = b.len() - TAIL;
-            if self.leaf_end(&b) == t && b.u32_at(t + 8) != crc32c_raw(seed, &b[..t]) {
+            let expected = if let Some(base) = self.index_base(raw, lblk, &b) {
+                self.dx_checksum(seed, &b, base)?
+            } else if self.leaf_end(&b) == t {
+                crc32c_raw(seed, &b[..t])
+            } else {
+                return corrupt(format!("directory {dir} block {lblk} lacks a checksum tail"));
+            };
+            if b.u32_at(t + 8) != expected {
                 return corrupt(format!("directory {dir} block {lblk} failed its checksum"));
             }
         }
         Ok(())
     }
+}
+
+#[test]
+fn linux_htree_root_can_retain_a_leaf_tail_marker() -> Result<()> {
+    let fs = crate::recovery_tests::mount(&crate::recovery_tests::fixture()?)?;
+    let mut f = fs.fs.write().unwrap();
+    let dir = crate::ROOT_INO;
+    let mut raw = f.inode(dir)?;
+    assert!(f.g.metadata_csum && f.g.dir_index);
+    assert_eq!(f.dir_blocks(&raw), 1);
+    f.make_indexed(dir, &mut raw)?;
+    let p = f.dir_phys(dir, &raw, 0)?;
+    let t = f.g.bs - TAIL;
+    f.modify(p)?[t..t + 4].copy_from_slice(&[12, 0, 0, 0xde]);
+    let mut names = vec![];
+    f.dir_list(dir, &raw, 0, &mut |_, e| { names.push(e.name); true })?;
+    assert!(names.iter().any(|name| name == b"lost+found"));
+    f.dir_verify(dir, &raw)?;
+    f.dir_remove(dir, &raw, b"lost+found")?;
+    f.modify(p)?[t + 8] ^= 1;
+    assert!(matches!(f.dir_verify(dir, &raw), Err(FsError::Corrupt(_))));
+    Ok(())
 }
 
 struct DxNode {

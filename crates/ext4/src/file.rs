@@ -2,7 +2,7 @@
 use crate::extent::{Extent, Run};
 use crate::inode::{set_size, Inode, F_ENCRYPT, F_EXTENTS, F_INLINE, I_BLOCK};
 use crate::{Fs, Result};
-use fscore::FsError;
+use fscore::{FileKind, FsError};
 
 /// Largest single device read, keeping buffers bounded for huge extents.
 const MAX_IO: usize = 8 << 20;
@@ -45,6 +45,19 @@ impl Fs {
                 Some(p) if !run.unwritten => {
                     self.check_block(p)?;
                     self.dev.read_at(p * bs + in_blk, dst)?;
+                    // Read-only journal recovery may also have replayed file data.
+                    if !self.overlay.is_empty() {
+                        let mut at = 0;
+                        while at < n {
+                            let offset = in_blk as usize + at;
+                            let lo = offset % self.g.bs;
+                            let len = (self.g.bs - lo).min(n - at);
+                            if let Some(block) = self.overlay.get(&(p + (offset / self.g.bs) as u64)) {
+                                dst[at..at + len].copy_from_slice(&block[lo..lo + len]);
+                            }
+                            at += len;
+                        }
+                    }
                 }
                 _ => dst.fill(0),
             }
@@ -75,42 +88,31 @@ impl Fs {
         self.g.group_start(self.inode_group(ino))
     }
 
-    /// Allocates and maps up to `want` blocks at `lblk` (a hole). Returns (phys, count).
-    fn alloc_file(&mut self, ino: u32, raw: &mut [u8], lblk: u64, want: u64) -> Result<(u64, u32)> {
+    /// Only a failed initial reservation permits a short write. Once a tree split or
+    /// indirect update has begun, an error must roll back the entire operation.
+    fn alloc_file(&mut self, ino: u32, raw: &mut [u8], lblk: u64, want: u64) -> Result<Option<(u64, u32)>> {
         let goal = self.goal(ino, raw, lblk);
-        if raw.flags() & F_EXTENTS != 0 {
-            let (p, n) = self.alloc_blocks(goal, want.min(u32::MAX as u64) as u32)?;
+        let extents = raw.flags() & F_EXTENTS != 0;
+        let limit = if extents { u32::MAX } else { 1024 };
+        let (p, n) = match self.alloc_blocks(goal, want.min(limit as u64) as u32) {
+            Err(FsError::NoSpace) => return Ok(None),
+            result => result?,
+        };
+        if extents {
             let e = Extent { lblk: lblk as u32, phys: p, len: n, unwritten: false };
-            if let Err(err) = self.ext_insert(ino, raw, e) {
-                // The tree needed a block the volume doesn't have. A write that already made
-                // progress keeps this transaction, so these blocks must not leak into it.
-                self.free_blocks(p, n)?;
-                return Err(err);
-            }
-            self.add_i_blocks(raw, n as i64);
-            Ok((p, n))
+            self.ext_insert(ino, raw, e)?;
         } else {
-            let (p, n) = self.alloc_blocks(goal, want.min(1024) as u32)?;
             for i in 0..n as u64 {
-                if let Err(err) = self.ind_set(raw, lblk + i, p + i) {
-                    if i == 0 {
-                        self.free_blocks(p, n)?;
-                        return Err(err);
-                    }
-                    // The first `i` blocks are mapped: keep those and hand back the rest.
-                    self.free_blocks(p + i, n - i as u32)?;
-                    self.add_i_blocks(raw, i as i64);
-                    return Ok((p, i as u32));
-                }
+                self.ind_set(raw, lblk + i, p + i)?;
             }
-            self.add_i_blocks(raw, n as i64);
-            Ok((p, n))
         }
+        self.add_i_blocks(raw, n as i64);
+        Ok(Some((p, n)))
     }
 
     /// Maps a single new block and returns it.
     pub fn alloc_file_block(&mut self, ino: u32, raw: &mut [u8], lblk: u64) -> Result<u64> {
-        Ok(self.alloc_file(ino, raw, lblk, 1)?.0)
+        Ok(self.alloc_file(ino, raw, lblk, 1)?.ok_or(FsError::NoSpace)?.0)
     }
 
     /// Writes `data` at `off`, allocating as needed. Data goes straight to its final
@@ -118,7 +120,7 @@ impl Fs {
     /// Returns bytes written; a short count means the volume filled up part way.
     pub fn write_data(&mut self, ino: u32, raw: &mut [u8], off: u64, data: &[u8]) -> Result<usize> {
         let bs = self.g.bs as u64;
-        let max = if raw.flags() & F_EXTENTS != 0 { (1u64 << 32) * bs } else { self.ind_limit() };
+        let max = self.max_file_size(raw);
         if off.checked_add(data.len() as u64).is_none_or(|e| e > max) {
             return Err(FsError::Invalid("file would exceed the maximum size"));
         }
@@ -139,10 +141,10 @@ impl Fs {
                     self.ext_mark_written(ino, raw, lblk as u32, n)?;
                     (p, n as u64, true)
                 }
-                Run { phys: None, len, .. } => match self.alloc_file(ino, raw, lblk, len.min(want)) {
-                    Ok((p, n)) => (p, n as u64, true),
-                    Err(FsError::NoSpace) if done > 0 => break,
-                    Err(e) => return Err(e),
+                Run { phys: None, len, .. } => match self.alloc_file(ino, raw, lblk, len.min(want))? {
+                    Some((p, n)) => (p, n as u64, true),
+                    None if done > 0 => break,
+                    None => return Err(FsError::NoSpace),
                 },
             };
             let n = (avail * bs - in_blk as u64).min((data.len() - done) as u64) as usize;
@@ -164,7 +166,10 @@ impl Fs {
         self.sb.put_u32(0x64, v);
     }
 
-    fn ind_limit(&self) -> u64 {
+    fn max_file_size(&self, raw: &[u8]) -> u64 {
+        if raw.flags() & F_EXTENTS != 0 {
+            return (1u64 << 32) * self.g.bs as u64;
+        }
         let p = self.g.bs as u64 / 4;
         (12 + p + p * p + p * p * p).min(u32::MAX as u64) * self.g.bs as u64
     }
@@ -221,20 +226,53 @@ impl Fs {
         Ok(())
     }
 
+    /// A short symlink may have allocated sectors solely for external attributes.
+    pub fn fast_symlink(&self, raw: &[u8]) -> bool {
+        let attr_sectors = if raw.file_acl() != 0 { self.g.bs as u64 / 512 } else { 0 };
+        raw.kind() == FileKind::Symlink && raw.flags() & (F_EXTENTS | F_INLINE) == 0
+            && self.i_blocks(raw) == attr_sectors
+    }
+
+    /// Orphan recovery and unlink can encounter mappings even at i_size == 0.
+    pub fn release_past_eof(&mut self, ino: u32, raw: &mut [u8], size: u64) -> Result<()> {
+        if raw.flags() & F_INLINE != 0 || self.fast_symlink(raw)
+            || !matches!(raw.kind(), FileKind::File | FileKind::Dir | FileKind::Symlink) {
+            return Ok(());
+        }
+        let from = size.div_ceil(self.g.bs as u64);
+        if raw.flags() & F_EXTENTS != 0 {
+            if let Ok(from) = u32::try_from(from) {
+                self.ext_truncate(ino, raw, from)?;
+            }
+        } else {
+            self.ind_truncate(raw, from)?;
+        }
+        Ok(())
+    }
+
     /// Sets the file size, releasing blocks when shrinking.
     pub fn truncate_to(&mut self, ino: u32, raw: &mut [u8], size: u64) -> Result<()> {
+        if size > self.max_file_size(raw) {
+            return Err(FsError::Invalid("file would exceed the maximum size"));
+        }
         let bs = self.g.bs as u64;
         let old = raw.size();
         if size < old {
-            self.zero_tail(ino, raw, size)?;
-            let from = size.div_ceil(bs);
-            if raw.flags() & F_EXTENTS != 0 {
-                self.ext_truncate(ino, raw, from.min(u32::MAX as u64) as u32)?;
-            } else {
-                self.ind_truncate(raw, from)?;
+            // Never destroy bytes still reachable through the previous inode before
+            // its new size commits. Include the partial block in the same journal entry.
+            if !size.is_multiple_of(bs) {
+                if let Run { phys: Some(p), unwritten: false, .. } = self.map(ino, raw, size / bs)? {
+                    self.cache.remove(p); // direct file writes bypass the block cache
+                    self.modify(p)?[(size % bs) as usize..].fill(0);
+                    self.undo.as_mut().ok_or(FsError::Invalid("truncate outside operation"))?.staged_tail = true;
+                }
             }
+            self.release_past_eof(ino, raw, size)?;
         } else if size > old {
             self.zero_tail(ino, raw, old)?;
+            if size >= 1 << 31 {
+                self.mark_large_file();
+            }
         }
         set_size(raw, size);
         Ok(())

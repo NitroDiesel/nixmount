@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/fscore", "crates/ext4", "crates/btrfs", "crates/luks", "app"]
+exclude = ["driver"]
+members = ["crates/fscore", "crates/ext4", "crates/btrfs", "crates/luks", "crates/image", "crates/drive-protocol", "crates/drive", "app"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-2.0-only"
 authors = ["NitroDiesel", "Claude <noreply@anthropic.com>"]
@@ -13,7 +14,7 @@ repository = "https://github.com/NitroDiesel/nixmount"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "unwind"   # panics are contained at the WinFsp FFI boundary
+panic = "unwind"   # panics are contained at Windows callback boundaries
 strip = true
 
 [profile.dev]

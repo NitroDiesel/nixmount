@@ -2,21 +2,20 @@
 
 ## Install
 
-Run `NixMount-Setup.exe` and approve the administrator prompt, which is needed because only
-administrators can read raw disks. Then select **Install**, or run `nixmount install`.
+Run the desktop program to browse and export files without installing. Raw partitions need
+administrator rights. To mount drives, select **Install** or run `nixmount install` from
+an elevated prompt. Setup adds a Start menu shortcut and a service under `Program Files`.
+Service mounts persist after the window closes and are visible to other users on this PC.
 
-Everything comes in that one file. Setup copies the program to `C:\Program Files\NixMount`, adds
-it to the Start menu, installs the WinFsp driver it carries, and starts a small background
-service. Mounts belong to the service, so they stay up after you close the window, are visible
-to every user on the PC, and are closed cleanly at shutdown.
+**Native** uses the optional [Windows Projected File System feature](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system)
+for read-only drive letters. Enable it in Windows Features and restart if Windows asks.
+No third-party driver is installed. Files opened through Explorer occupy local space under
+`Program Files\NixMount\view-*`. Unmount removes that cache. After a crash or failed
+cleanup, cached data may remain. Use Browse for sensitive data. Windows may show the free
+space and type of the underlying NTFS drive. Local changes never sync back to Linux.
 
-Running a newer `NixMount-Setup.exe` upgrades in place. Mounted volumes are closed cleanly first.
-
-Without installing, the same file can still **Browse files** and export them.
-
-To remove NixMount, use **Installed apps** in Windows Settings, or run `nixmount uninstall`. This
-removes everything setup added, including the driver. If WinFsp was already on the PC before
-NixMount, it stays, since something else may need it.
+**Upgrading from 0.2.4** replaces the service. This version cannot provide writable
+drive letters. Saved write rules stay inactive. Setup leaves third-party drivers alone.
 
 ## Mount a volume
 
@@ -24,9 +23,8 @@ Linux volumes appear in the list automatically. Pick one, choose a drive letter 
 particular one, and select **Mount**. A green dot marks mounted volumes. **Open** shows the
 volume in Explorer.
 
-**Unmount** before unplugging a disk or booting Linux. It commits everything and marks the
-volume clean. If a mounted disk is unplugged anyway, its drive letter goes away by itself, and
-Linux recovers the volume from its journal next time.
+Choose **Unmount** before unplugging a disk. The service detaches the letter and
+removes its projection cache. The source filesystem stays read-only.
 
 To mount a disk image, select **Add image**. Images with a partition table work too.
 
@@ -38,8 +36,8 @@ Windows.
 
 Volumes encrypted with LUKS, which Linux installers use for full-disk encryption, show a lock in
 the list. Select one, type the passphrase you use when Linux starts, and select **Unlock**. It
-then mounts and browses like any other volume. **Lock** forgets the key, and so does closing the
-window. A mounted volume keeps its key until it is unmounted.
+then opens in the browser. Encrypted drive letters are disabled to avoid a plaintext
+projection cache. **Lock** or close the window to forget the key.
 
 Unlocking takes a few seconds: LUKS makes each passphrase guess deliberately slow. Select
 **Cancel** or press Escape to stop waiting and do something else. The
@@ -52,81 +50,63 @@ window of their own, or read the first line of piped input.
 
 ## Write to a volume
 
-Volumes mount read-only unless **Allow writing** is on. A read-only mount can't change the disk
-in any way, even if the volume was not shut down cleanly: journal recovery then happens in
-memory, and Linux redoes it for real next time.
+The desktop program can import one **new file** into an unmounted filesystem. Get the
+filesystem UUID with `nixmount info backup.img`. Supply that UUID and an existing parent
+directory, for example
 
-Before writing:
+```powershell
+nixmount import backup.img .\report.pdf /home/me/report.pdf --rw --uuid <UUID>
+```
 
-- Shut Linux down fully. **Never write to a volume from a hibernated Linux.** Hibernation keeps
-  a picture of the filesystem in memory, and Linux restores that picture on resume, destroying
-  what you wrote. This can't be detected reliably.
-- Keep backups of anything you can't lose.
+NixMount checks the identity on the opened device before writable initialization.
+It creates a private file (mode 0600, parent owner), flushes its contents, then renames it
+without replacing an existing name. If power is lost a temporary `.nixmount-*.part`
+file may remain. Close other users of the source and destination before importing.
 
-If a volume uses a feature NixMount can't safely write, **Allow writing** is off and the window
-says why. See [Compatibility](compatibility.md).
-
-Changes reach the disk within five seconds, or at once when a program flushes a file. If a
-write fails, the volume switches to read-only and says so rather than continuing.
+Use disposable images for testing. Import modifies the source filesystem and may
+replay its journal. Back up important files before using it. See [Compatibility](compatibility.md).
 
 ## Browse and export
 
 **Browse files** opens the volume read-only inside the window. Select a file or folder and use
-**Export** to copy it to a Windows folder. Nothing is mounted and nothing on the volume changes.
+**Export** to copy it to a Windows folder. Pick a new destination. Existing files and folders
+are never merged or overwritten. Completed files remain if a later file fails. Links and
+special files are skipped and reported.
 
 ## Verify a volume
 
-**Verify checksums** checks a mounted volume. On Btrfs it reads every copy of all metadata and
-data, and repairs bad copies from good ones when the volume is writable and has redundancy. On
-ext4 it checks metadata, since ext4 has no checksums for file contents.
-
-## Snapshots
-
-On a mounted Btrfs volume, **Snapshot** makes a read-only snapshot at the top of the volume.
-Mounted volumes list their snapshots and subvolumes. Click one to delete it. The space comes
-back the next time Linux mounts the volume read-write.
-
-## File names
-
-Linux allows characters in names that Windows forbids, such as `:` and `?`, and names ending in
-a dot. They appear in Windows as lookalike private-use characters and map back exactly, so the
-real name on the volume is never altered. Names on these volumes are case-sensitive, so
-`Notes.txt` and `notes.txt` can sit side by side. Some Windows programs handle that poorly.
-
-Dotfiles are marked hidden. Use `--show-dotfiles` to turn that off.
-
-Names are read as UTF-8. For an old volume with another encoding, pass its Windows code page,
-for example `--codepage 1251`.
+**Verify checksums** starts a pass over a committed view. Btrfs checks tree blocks and
+checksummed data, excluding parity, superblock copies and unchecked file contents.
+A writable mirror can supply a replacement. Repairs count after readback and flush.
+Ext verifies inode, directory and extent metadata. It cannot verify file contents.
+A pending write or unmount can interrupt a pass. Retry when idle. The error count includes
+all reported problems, with at most 64 examples. The CLI exits unsuccessfully for errors
+or an interrupted job.
 
 ## Permissions
 
-Linux user IDs mean nothing on Windows, so permissions apply per volume: signed-in users can
-read a read-only mount, and read and change a writable one. New files take the owner of their
-parent folder unless you pass `--uid` and `--gid`. Windows ACLs aren't stored on these volumes:
-programs that set them succeed, but the ACL isn't kept.
-
-Symbolic links work, but always stay inside the volume. An absolute Linux link such as
-`/etc/hosts` resolves from the top of the volume, not from `C:\`.
+Service drive letters may expose files to other signed-in users. Linux owner and mode
+bits do not control access on Windows. The projection skips symlinks and special files.
+Names that map ambiguously to Windows names can prevent directory enumeration.
 
 ## Command line
 
-`nixmount help` lists every command. A few common ones:
+Run `nixmount help` for all commands. These examples read a local image and query
+the development driver's status. Checking status never starts or installs a driver.
 
-```
-nixmount list                        Show Linux volumes
-nixmount info 1:3                    Details, and whether writing is available
-nixmount mount 1:3 L: --rw           Mount disk 1, partition 3 as L:, writable
-nixmount mount backup.img            Mount an image on the next free letter
+```powershell
+nixmount driver status
+nixmount info backup.img
+nixmount ls backup.img /home
+nixmount export backup.img /home/me/report.pdf report.pdf
+nixmount mount backup.img L:
+nixmount scrub L:
 nixmount unmount L:
-nixmount ls 1:3 /home                List a folder without mounting
-nixmount export 1:3 /home/me D:\me   Copy out without mounting
-nixmount scrub L:                    Verify checksums
-nixmount snapshot L: before-upgrade --read-only
-nixmount subvolume delete L: before-upgrade
 ```
 
-`nixmount list` shows the disk and partition numbers. Run from an elevated prompt. NixMount is a
-windowed program, so a PowerShell script should end commands with `| Out-Host` to wait for them.
+Use a disk and partition number such as `1:3` for a physical partition, or
+`backup.img#2` for a partition in an image. A drive letter requires the optional
+Windows feature and the service, unless using `--foreground` for a temporary view.
 
 ## Troubleshooting
 
@@ -141,10 +121,8 @@ using the disk, such as a disk tool, a virtual machine or WSL. An image file giv
 message if something else has it open for writing, including NixMount itself under another
 drive letter.
 
-**A volume mounted read-only although I asked for writing.** It uses a feature that isn't
-writable, was not shut down cleanly in a way that can't be recovered here, or has recorded
-errors. The window lists the reason. Most clear after mounting it once in Linux or running
-`e2fsck`.
+**Can I edit files on a mounted drive?** This build rejects writable mounts. Offline
+import can add a new file. A separate NixMount driver is under development.
 
 **An encrypted volume won't unlock with the right passphrase.** If Linux unlocks it with a TPM
 or security key alone, it may have no passphrase at all. Add one in Linux with

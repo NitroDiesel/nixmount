@@ -6,8 +6,10 @@ use crate::ipc::{self, Request, Response, ScrubState, Secret};
 use crate::mounts::{MountRequest, MountStatus};
 use crate::volumes::{self, Target, Volume};
 use crate::{human, wide};
-use fscore::{resolve, DirEntry, FileKind, Filesystem, MountOpts};
-use std::path::PathBuf;
+use fscore::{DirEntry, FileKind, Filesystem, Ino, MountOpts};
+use std::os::windows::ffi::OsStringExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -33,6 +35,15 @@ const ID_PASS: usize = 100;
 const TIMER_STATUS: usize = 1;
 const TIMER_POLL: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// The most rows a folder listing shows. Exporting the folder is not limited by it.
+const MAX_ROWS: usize = 50_000;
+/// How many file sizes a listing delivers at a time.
+const SIZE_BATCH: usize = 128;
+
+/// What to say when a worker dies without an answer.
+const CRASHED: &str = "NixMount hit an internal error";
+const WRONG_ANSWER: &str = "the installed service is a different version, so install NixMount again";
 
 /// Held while a key is worked out, so that happens one at a time: each can need gigabytes of
 /// memory, and an attempt given up on still runs to its end.
@@ -124,7 +135,7 @@ enum Act {
     BrowseRow(usize),
     Export,
     Install,
-    WinFspHome,
+    WindowsFeatures,
     Dismiss,
     FocusPass,
     Unlock,
@@ -142,33 +153,158 @@ enum Service {
     Unknown,
     Missing,
     Ready,
+    /// It is there but didn't answer properly, so what is mounted isn't known for sure.
+    Failing(String),
 }
 
-/// A read-only file browser that needs neither WinFsp nor the service.
+type Caller = dyn Fn(&Request) -> std::io::Result<Response> + Send + Sync;
+
+/// Everything the window asks of the world outside it. A window with no screen behind it gets
+/// stand-ins, so drawing or testing one can't touch a real service or disk.
+#[derive(Clone)]
+struct Host {
+    call: Arc<Caller>,
+    scan_disks: fn() -> Vec<Volume>,
+    /// Asks the user to go ahead with something that can do harm.
+    ask: fn(HWND, &str, &str) -> bool,
+}
+
+impl Host {
+    fn real() -> Host {
+        Host { call: Arc::new(ipc::call), scan_disks: volumes::scan_disks, ask: message_box }
+    }
+
+    fn none() -> Host {
+        Host { call: Arc::new(|_| Err(std::io::ErrorKind::NotConnected.into())), scan_disks: Vec::new, ask: |_, _, _| false }
+    }
+}
+
+fn message_box(owner: HWND, title: &str, text: &str) -> bool {
+    let (t, b) = (wide(title), wide(text));
+    // SAFETY: strings are NUL-terminated.
+    let r = unsafe { MessageBoxW(owner, b.as_ptr(), t.as_ptr(), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) };
+    r == IDOK
+}
+
+/// A read-only file browser that needs neither a drive letter nor the service.
+///
+/// It moves by inode and keeps names as the bytes on the disk. What is painted is only a
+/// rendering of them, so a name that isn't text opens and exports like any other.
 struct Browser {
     fs: Option<Arc<dyn Filesystem>>,
     target: Target,
-    path: Vec<String>,
+    uuid: String,
+    /// The folders entered from the root down, by name and inode.
+    path: Vec<(Vec<u8>, Ino)>,
     rows: Vec<Row>,
+    /// The folder is still being read, so no rows doesn't mean it is empty.
+    loading: bool,
+    /// Why `rows` may not be everything in the folder.
+    problem: Option<String>,
     scroll: i32,
     selected: Option<usize>,
 }
 
+impl Browser {
+    fn new(fs: Option<Arc<dyn Filesystem>>, v: &Volume) -> Browser {
+        Browser {
+            fs,
+            target: v.target.clone(),
+            uuid: v.uuid.clone(),
+            path: vec![],
+            rows: vec![],
+            loading: false,
+            problem: None,
+            scroll: 0,
+            selected: None,
+        }
+    }
+}
+
+/// What an export copies: the volume it is on, its inode and its name there.
+type Source = (Arc<dyn Filesystem>, Ino, Vec<u8>);
+
 struct Row {
-    name: String,
+    name: Vec<u8>,
+    ino: Ino,
     kind: FileKind,
-    size: u64,
+    size: Size,
+}
+
+/// A file's size arrives after its name, because it takes another read for each file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Size {
+    Pending,
+    Known(u64),
+    Unreadable,
+}
+
+/// A name from a volume as text that can be painted. Bytes that aren't text, and characters
+/// that are invisible or reorder what surrounds them, show as their codes, so two different
+/// names never look the same because of them.
+fn shown(name: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(name.len());
+    for chunk in name.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let hidden = matches!(c, '\u{FFFD}' | '\u{FEFF}' | '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}'
+                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}');
+            if c.is_control() || hidden {
+                let _ = write!(out, "\u{FFFD}[U+{:04X}]", c as u32);
+            } else {
+                out.push(c);
+            }
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\u{FFFD}[{b:02X}]");
+        }
+    }
+    out
+}
+
+/// The verification pass this window started. It belongs to one mount of one volume, and is
+/// only ever shown for that.
+struct Watch {
+    target: Target,
+    /// What the volume was called, for when another one is selected.
+    name: String,
+    point: String,
+    state: ScrubState,
+    /// Why the outcome will never be known, if contact with the pass was lost.
+    lost: Option<String>,
+}
+
+impl Watch {
+    fn running(&self) -> bool {
+        self.lost.is_none() && self.state.running
+    }
+
+    fn on(&self, m: &MountStatus) -> bool {
+        m.target == self.target && m.mount_point.eq_ignore_ascii_case(&self.point)
+    }
 }
 
 enum Msg {
-    Status { mounts: Vec<MountStatus>, autos: Vec<String>, winfsp: bool },
+    Status { mounts: Vec<MountStatus>, autos: Vec<String>, host_available: bool },
     NoService,
+    /// The service exists but its status couldn't be read.
+    StatusFailed(String),
     Volumes(Vec<Volume>),
-    Added(Box<Volume>),
+    /// An image, and what went wrong remembering it.
+    Added { volume: Box<Volume>, warning: Option<String> },
     Done { note: Option<String> },
+    /// The automatic mount of `volume` was saved with these options.
+    AutoSaved { volume: Box<Volume>, choice: Choice },
     Failed(String),
-    Scrub(ScrubState),
-    Browser(Box<Browser>),
+    ScrubStarted(Box<Watch>),
+    /// What the service said when asked how pass `job` is doing.
+    Scrub { job: u64, result: Result<ScrubState, String> },
+    /// The outcome of browse step `job`: opening the volume, reading a folder, then the sizes
+    /// of its files from row `from` on.
+    Opened { job: u64, result: Result<Box<Browser>, String> },
+    Listed { job: u64, rows: Vec<Row>, problem: Option<String> },
+    Sizes { job: u64, from: usize, sizes: Vec<Size> },
+    ListLost { job: u64 },
     /// The outcome of unlock attempt `job`.
     Unlocked { job: u64, result: Unlock },
 }
@@ -185,30 +321,51 @@ struct Unlocked {
 }
 
 /// Options the user has chosen for each volume, by list position.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Choice {
     letter: Option<char>,
     write: bool,
+    /// The volume's automatic mount is known to use these options. One saved before this
+    /// window opened has options the service doesn't tell.
+    saved: bool,
 }
 
 struct App {
     hwnd: HWND,
+    host: Host,
     canvas: Canvas,
     dark: bool,
     volumes: Vec<Volume>,
     mounts: Vec<MountStatus>,
     autos: Vec<String>,
     choices: Vec<Choice>,
-    winfsp: bool,
+    /// Whether what gives volumes their drive letters is there to be used.
+    host_available: bool,
+    /// Drive letters are projections and not real drives: Windows shows what is on the volume
+    /// and keeps a copy of every file opened on this PC's disk. Nothing done there reaches the
+    /// volume, and encrypted volumes don't get a letter. A host that can write ends all of this.
+    projected: bool,
     service: Service,
     selected: usize,
     regions: Vec<Region>,
     hover: Option<Act>,
-    focus: Option<usize>,
+    /// What the keyboard is on. An action and not a position, because positions shift when
+    /// something arrives in the background.
+    focus: Option<Act>,
     busy: Option<String>,
     banner: Option<(bool, String)>,
     browser: Option<Browser>,
-    scrub: Option<ScrubState>,
+    /// The volume whose files are being opened, and the number of the browse step whose result
+    /// is wanted. Going elsewhere moves the number on, which also stops the step.
+    opening: Option<Target>,
+    browse_job: Arc<AtomicU64>,
+    scrub: Option<Watch>,
+    /// A question is on its way to the service. One at a time: a service that is slow to
+    /// answer must not gather a queue of them.
+    asking_scrub: bool,
+    asking_status: bool,
+    /// Something changed after the question was asked, so its answer is already old.
+    ask_again: bool,
     scanned: bool,
     side_scroll: usize,
     side_max: usize,
@@ -228,23 +385,44 @@ struct App {
     pass_brush: Option<(Color, HBRUSH)>,
     /// Put the cursor in the passphrase field once it is shown.
     focus_pass: bool,
+    #[cfg(test)]
+    inbox: (std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Msg>),
 }
 
-/// `Send` wrapper so workers can post back to the window.
-#[derive(Clone, Copy)]
-struct Wnd(usize);
-// SAFETY: PostMessageW is callable from any thread.
-unsafe impl Send for Wnd {}
+/// The window as workers see it: by number, because a raw `HWND` can't cross threads.
+#[derive(Clone)]
+struct Wnd {
+    hwnd: usize,
+    /// Where messages to a window that doesn't exist go, so tests can wait for them.
+    #[cfg(test)]
+    inbox: std::sync::mpsc::Sender<Msg>,
+}
 
 impl Wnd {
-    fn post(self, m: Msg) {
+    fn post(&self, m: Msg) {
+        // Posting to no window reaches this thread's own queue, where nobody would free it.
+        if self.hwnd == 0 {
+            #[cfg(test)]
+            let _ = self.inbox.send(m);
+            return;
+        }
         let p = Box::into_raw(Box::new(m));
         // SAFETY: on success the window procedure takes ownership of `p`.
-        let ok = unsafe { PostMessageW(self.0 as HWND, WM_WORKER, 0, p as LPARAM) };
+        let ok = unsafe { PostMessageW(self.hwnd as HWND, WM_WORKER, 0, p as LPARAM) };
         if ok == 0 {
             // SAFETY: the message was not delivered, so `p` is still owned here.
             drop(unsafe { Box::from_raw(p) });
         }
+    }
+
+    /// Runs `f` off the UI thread and posts what it returns, or `lost` if it panics: a
+    /// window left waiting for an answer that never comes could only be closed.
+    fn work(self, lost: Msg, f: impl FnOnce(&Wnd) -> Option<Msg> + Send + 'static) {
+        std::thread::spawn(move || {
+            if let Some(m) = catch_unwind(AssertUnwindSafe(|| f(&self))).unwrap_or(Some(lost)) {
+                self.post(m);
+            }
+        });
     }
 }
 
@@ -269,7 +447,137 @@ fn system_dark() -> bool {
     rc == 0 && v == 0
 }
 
+/// A path from a Windows dialog, exactly as given, up to its NUL.
+fn from_buf(buf: &[u16]) -> PathBuf {
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    std::ffi::OsString::from_wide(&buf[..n]).into()
+}
+
+/// Windows' own system folder, asked of Windows and not of the environment.
+fn system_dir() -> PathBuf {
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is sized by the length passed.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    from_buf(&buf)
+}
+
+/// What the dialog before a writable mount says. `auto` is for one that will happen
+/// unattended.
+fn write_warning(name: &str, auto: bool) -> (String, String) {
+    let (title, what, every) = if auto {
+        let what = "Windows will mount this volume with write access whenever it is present, without asking again.";
+        (format!("Always allow writing to {name}?"), what, " every time")
+    } else {
+        (format!("Allow writing to {name}?"), "Changes go straight to the volume.", "")
+    };
+    let text = format!(
+        "{what}\n\nIf Linux is hibernated on this disk, or the volume is in use anywhere else, writing can destroy \
+         data. Shut Linux down fully first{every}, and keep a backup of anything you can't lose."
+    );
+    (title, text)
+}
+
+/// What the dialog before a snapshot says: what it covers, and what it leaves out.
+fn snapshot_scope(name: &str, m: &MountStatus) -> (String, String) {
+    const LISTED: usize = 8;
+    let mut inside: Vec<String> = m.subvolumes.iter().take(LISTED).map(|s| shown(s.0.as_bytes())).collect();
+    if m.subvolumes.len() > LISTED {
+        inside.push(format!("and {} more", m.subvolumes.len() - LISTED));
+    }
+    let left_out = if inside.is_empty() {
+        "Any subvolumes inside it are separate and won't be included.".to_string()
+    } else {
+        format!("Subvolumes inside it are separate and won't be included, at any depth:\n{}", inside.join("\n"))
+    };
+    let text = format!(
+        "This makes a read-only snapshot of the top of {name}, which is what {} shows.\n\n{left_out}\n\n\
+         A snapshot stays on the same disk, so it isn't a backup.",
+        m.mount_point
+    );
+    ("Create a snapshot?".into(), text)
+}
+
+/// How a verification pass on a volume of type `kind` reads, and whether it is bad news.
+fn scrub_report(kind: &str, s: &ScrubState) -> (String, bool) {
+    if s.running {
+        // Every copy is read, so the count can pass the total before the end.
+        let pct = s.done.saturating_mul(100).checked_div(s.total).unwrap_or(0).min(99);
+        return (format!("Verifying… {pct}%"), false);
+    }
+    // The service keeps only some of the messages, but counts them all.
+    let errors = s.error_count.max(s.errors.len() as u64);
+    let repaired = match s.repaired {
+        0 => String::new(),
+        n => format!(" Repaired {n} from good copies."),
+    };
+    if errors > 0 {
+        const LISTED: usize = 5;
+        let mut text = format!("{errors} {} found.{repaired}", if errors == 1 { "problem" } else { "problems" });
+        for e in s.errors.iter().take(LISTED) {
+            text += &format!("\n{e}");
+        }
+        let more = errors - s.errors.len().min(LISTED) as u64;
+        if more > 0 {
+            text += &format!("\n…and {more} more");
+        }
+        return (text, true);
+    }
+    let text = if kind == "btrfs" {
+        format!("No checksum errors in {} read.{repaired}", human(s.scanned_bytes))
+    } else {
+        // ext has checksums for its own structures only.
+        format!("No errors in the volume's structure.{repaired} This type keeps no checksums of file contents.")
+    };
+    (text, false)
+}
+
 impl App {
+    /// A window showing nothing yet.
+    fn new(hwnd: HWND, canvas: Canvas, dark: bool, pass: HWND, host: Host) -> App {
+        App {
+            hwnd,
+            host,
+            canvas,
+            dark,
+            volumes: vec![],
+            mounts: vec![],
+            autos: vec![],
+            choices: vec![],
+            host_available: true,
+            projected: !crate::host::SUPPORTS_WRITES,
+            service: Service::Unknown,
+            selected: 0,
+            regions: vec![],
+            hover: None,
+            focus: None,
+            busy: Some("Starting…".into()),
+            banner: None,
+            browser: None,
+            opening: None,
+            browse_job: Arc::default(),
+            scrub: None,
+            asking_scrub: false,
+            asking_status: false,
+            ask_again: false,
+            scanned: false,
+            side_scroll: 0,
+            side_max: 0,
+            detail_scroll: 0,
+            detail_max: 0,
+            unlocked: vec![],
+            unlocking: None,
+            unlock_job: Arc::default(),
+            unlock_began: None,
+            pass,
+            pass_rect: None,
+            pass_at: None,
+            pass_brush: None,
+            focus_pass: false,
+            #[cfg(test)]
+            inbox: std::sync::mpsc::channel(),
+        }
+    }
+
     fn theme(&self) -> &'static Theme {
         if self.dark {
             &DARK
@@ -279,7 +587,11 @@ impl App {
     }
 
     fn wnd(&self) -> Wnd {
-        Wnd(self.hwnd as usize)
+        Wnd {
+            hwnd: self.hwnd as usize,
+            #[cfg(test)]
+            inbox: self.inbox.0.clone(),
+        }
     }
 
     fn invalidate(&self) {
@@ -289,6 +601,25 @@ impl App {
         }
         // SAFETY: the window is alive while `App` is.
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    /// Starts or restarts a timer, or stops it if given no period.
+    fn timer(&self, id: usize, period: Option<u32>) {
+        // With no window, Windows would make up a timer that belongs to the thread.
+        if self.hwnd.is_null() {
+            return;
+        }
+        // SAFETY: the window is alive.
+        unsafe {
+            match period {
+                Some(ms) => {
+                    SetTimer(self.hwnd, id, ms, None);
+                }
+                None => {
+                    KillTimer(self.hwnd, id);
+                }
+            }
+        }
     }
 
     /// Native menus ignore the window's theme unless asked. These two entry points have no
@@ -332,9 +663,38 @@ impl App {
         self.mounts.iter().find(|m| m.target == v.target)
     }
 
+    /// The selected volume's mount, if it has one.
+    fn mounted(&self) -> Option<&MountStatus> {
+        self.current().and_then(|v| self.mount_of(v))
+    }
+
     /// Where the selected volume is mounted, if it is.
     fn mount_point(&self) -> Option<String> {
-        self.current().and_then(|v| self.mount_of(v)).map(|m| m.mount_point.clone())
+        self.mounted().map(|m| m.mount_point.clone())
+    }
+
+    /// What people know the selected volume as.
+    fn current_name(&self) -> String {
+        self.current().map_or_else(String::new, |v| v.name().to_string())
+    }
+
+    /// Whether `new`, from a fresh scan, is the volume `old` was. A place in the list or on a
+    /// disk isn't enough: another disk can have taken that number. A scan sees only the
+    /// encryption header of a volume unlocked here, and that counts as the same one.
+    fn same_volume(&self, old: &Volume, new: &Volume) -> bool {
+        same_id(old, new) || self.unlocked.iter().any(|u| same_id(&u.open, old) && same_id(&u.locked, new))
+    }
+
+    /// Whether `v` can have a drive letter in this build.
+    fn letterable(&self, v: &Volume) -> bool {
+        v.mountable && !(self.projected && v.encrypted)
+    }
+
+    /// Takes back write access from volumes that can't have it, or that nothing identifies.
+    fn settle_choices(&mut self) {
+        for (v, c) in self.volumes.iter().zip(&mut self.choices) {
+            c.write &= !self.projected && v.ro_reasons.is_empty() && !v.uuid.is_empty();
+        }
     }
 
     fn key_of(&self, t: &Target) -> Option<luks::Key> {
@@ -371,11 +731,10 @@ impl App {
         let job = self.unlock_job.fetch_add(1, Relaxed) + 1;
         self.unlocking = Some(v.target.clone());
         self.unlock_began = Some(Instant::now());
-        let (w, wanted) = (self.wnd(), self.unlock_job.clone());
-        std::thread::spawn(move || {
-            if let Some(result) = try_unlock(&v, pass.as_bytes(), job, &wanted) {
-                w.post(Msg::Unlocked { job, result });
-            }
+        let wanted = self.unlock_job.clone();
+        let lost = Msg::Unlocked { job, result: Err(CRASHED.into()) };
+        self.wnd().work(lost, move |_| {
+            try_unlock(&v, pass.as_bytes(), job, &wanted).map(|result| Msg::Unlocked { job, result })
         });
     }
 
@@ -395,7 +754,7 @@ impl App {
         let Some(i) = self.unlocked.iter().position(|u| u.open.target == v.target) else { return };
         let u = self.unlocked.remove(i);
         if self.browser.as_ref().is_some_and(|b| b.target == v.target) {
-            self.browser = None;
+            self.close_browser();
         }
         self.volumes[self.selected] = u.locked;
         self.banner = Some((false, "Locked. The passphrase is needed to open it again".into()));
@@ -461,50 +820,90 @@ impl App {
         self.invalidate();
     }
 
-    fn refresh_status(&self) {
-        let w = self.wnd();
-        std::thread::spawn(move || match ipc::call(&Request::Status) {
-            Ok(Response::Status { mounts, automount_uuids, winfsp }) => {
-                w.post(Msg::Status { mounts, autos: automount_uuids, winfsp })
-            }
-            _ => w.post(Msg::NoService),
+    /// Asks what is mounted now. An answer already on its way would be out of date, so that one
+    /// is thrown away and the question asked again.
+    fn refresh_status(&mut self) {
+        if self.asking_status {
+            self.ask_again = true;
+        } else {
+            self.poll_status();
+        }
+    }
+
+    /// Asks what is mounted, unless that question is still waiting for its answer.
+    fn poll_status(&mut self) {
+        if std::mem::replace(&mut self.asking_status, true) {
+            return;
+        }
+        let call = self.host.call.clone();
+        self.wnd().work(Msg::StatusFailed(CRASHED.into()), move |_| {
+            Some(match call(&Request::Status) {
+                Ok(Response::Status { mounts, automount_uuids, host_available }) => Msg::Status { mounts, autos: automount_uuids, host_available },
+                Ok(Response::Error(e)) => Msg::StatusFailed(sentence(&e)),
+                Ok(_) => Msg::StatusFailed(sentence(WRONG_ANSWER)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Msg::NoService,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    Msg::StatusFailed("NixMount needs administrator rights to reach its service".into())
+                }
+                Err(e) => Msg::StatusFailed(format!("The service didn't answer: {e}")),
+            })
         });
+    }
+
+    /// Takes in the answer to a status question. True if something changed since it was asked,
+    /// in which case it has been asked again.
+    fn answer_is_old(&mut self) -> bool {
+        self.asking_status = false;
+        let old = std::mem::take(&mut self.ask_again);
+        if old {
+            self.poll_status();
+        }
+        old
     }
 
     fn scan(&mut self) {
         self.set_busy("Scanning disks…");
-        let w = self.wnd();
-        std::thread::spawn(move || match ipc::call(&Request::Scan) {
-            Ok(Response::Volumes(v)) => w.post(Msg::Volumes(v)),
-            Ok(Response::Error(e)) => w.post(Msg::Failed(e)),
-            // Without the service the list still works, for browsing and exporting.
-            _ => w.post(Msg::Volumes(volumes::scan_disks())),
+        let Host { call, scan_disks, .. } = self.host.clone();
+        self.wnd().work(Msg::Failed(CRASHED.into()), move |_| {
+            Some(match call(&Request::Scan) {
+                Ok(Response::Volumes(v)) => Msg::Volumes(v),
+                Ok(Response::Error(e)) => Msg::Failed(sentence(&e)),
+                // Without the service the list still works, for browsing and exporting.
+                _ => Msg::Volumes(scan_disks()),
+            })
         });
     }
 
-    /// Runs a service request off the UI thread, then refreshes.
-    fn request(&mut self, label: &str, req: Request, note: Option<String>) {
+    /// Runs a service request off the UI thread. `what` names the attempt if it fails, since
+    /// by then another volume may be on screen.
+    fn request(&mut self, label: &str, what: String, req: Request, done: Msg) {
         self.set_busy(label);
-        let w = self.wnd();
-        std::thread::spawn(move || match ipc::call(&req) {
-            Ok(Response::Error(e)) => w.post(Msg::Failed(e)),
-            Ok(Response::Mounted(m)) => {
-                let mut text = format!("Mounted at {}", m.mount_point);
-                if let Some(r) = m.ro_reasons.first() {
-                    text = format!("Mounted read-only at {}. {r}", m.mount_point);
+        let call = self.host.call.clone();
+        self.wnd().work(Msg::Failed(format!("{what}: {CRASHED}")), move |_| {
+            Some(match call(&req) {
+                Ok(Response::Ok) => done,
+                Ok(Response::Mounted(m)) => {
+                    let text = match m.ro_reasons.first() {
+                        Some(r) => format!("Mounted read-only at {}. {r}", m.mount_point),
+                        None if m.read_only => format!("Mounted read-only at {}", m.mount_point),
+                        None => format!("Mounted at {}", m.mount_point),
+                    };
+                    Msg::Done { note: Some(text) }
                 }
-                w.post(Msg::Done { note: Some(text) });
-            }
-            Ok(_) => w.post(Msg::Done { note }),
-            Err(e) => w.post(Msg::Failed(format!("The service didn't answer: {e}"))),
+                Ok(Response::Error(e)) => Msg::Failed(format!("{what}: {e}")),
+                Ok(_) => Msg::Failed(format!("{what}: {WRONG_ANSWER}")),
+                Err(e) => Msg::Failed(format!("{what}: the service didn't answer: {e}")),
+            })
         });
     }
 
     fn mount_request(&self, v: &Volume, c: &Choice) -> MountRequest {
         MountRequest {
             target: v.target.clone(),
+            // While locked all that is known is the header's UUID, not the filesystem's.
+            expected_uuid: (!v.locked && !v.uuid.is_empty()).then(|| v.uuid.clone()),
             mount_point: c.letter.map_or_else(String::new, |l| format!("{l}:")),
-            write: c.write,
+            write: c.write && !self.projected,
             hide_dotfiles: true,
             codepage: 0,
             uid: None,
@@ -512,24 +911,23 @@ impl App {
         }
     }
 
-    fn confirm(&self, title: &str, text: &str) -> bool {
-        let (t, b) = (wide(title), wide(text));
-        // SAFETY: strings are NUL-terminated.
-        let r = unsafe { MessageBoxW(self.hwnd, b.as_ptr(), t.as_ptr(), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) };
-        r == IDOK
+    fn confirm(&self, (title, text): (String, String)) -> bool {
+        (self.host.ask)(self.hwnd, &title, &text)
     }
 
     fn act(&mut self, a: Act) {
         // One action at a time, while still letting people look around.
-        if self.busy.is_some() && !matches!(a, Act::Select(_) | Act::Dismiss | Act::WinFspHome | Act::CancelUnlock) {
+        if self.busy.is_some() && !matches!(a, Act::Select(_) | Act::Dismiss | Act::CancelUnlock) {
             return;
         }
         match a {
             Act::Select(i) => {
+                if i >= self.volumes.len() {
+                    return;
+                }
                 self.selected = i;
-                self.browser = None;
+                self.close_browser();
                 self.banner = None;
-                self.scrub = None;
                 self.detail_scroll = 0;
                 self.focus_pass = self.volumes.get(i).is_some_and(|v| v.locked);
             }
@@ -545,8 +943,11 @@ impl App {
             Act::Mount => self.do_mount(),
             Act::Unmount => {
                 let Some(point) = self.mount_point() else { return };
+                let name = self.current_name();
+                let note = Some(format!("{name} is detached from {point} and safe to disconnect"));
                 let req = Request::Unmount { point };
-                self.request("Committing and detaching…", req, Some("Safe to disconnect".into()));
+                let label = if self.projected { "Detaching…" } else { "Committing and detaching…" };
+                self.request(label, format!("Couldn't detach {name} cleanly"), req, Msg::Done { note });
             }
             Act::OpenFolder => {
                 if let Some(point) = self.mount_point() {
@@ -558,51 +959,48 @@ impl App {
             }
             Act::PickLetter => self.pick_letter(),
             Act::ToggleWrite => {
-                if let Some(c) = self.choices.get_mut(self.selected) {
-                    c.write = !c.write;
-                }
+                let Some(c) = self.choices.get(self.selected).cloned().filter(|_| !self.projected) else { return };
+                self.choose(Choice { write: !c.write, ..c });
             }
             Act::ToggleAuto => self.toggle_auto(),
-            Act::Scrub => {
-                let Some(point) = self.mount_point() else { return };
-                let req = Request::Scrub { point };
-                self.request("Starting verification…", req, None);
-                self.scrub = Some(ScrubState { running: true, ..ScrubState::default() });
-                // SAFETY: the window is alive.
-                unsafe { SetTimer(self.hwnd, TIMER_STATUS, 500, None) };
-            }
+            Act::Scrub => self.start_scrub(),
             Act::Snapshot => {
-                let Some(point) = self.mount_point() else { return };
-                let t = fscore::Time::now().sec;
-                let name = format!("snapshot-{t}");
-                let note = format!("Created read-only snapshot {name}");
-                let req = Request::Snapshot { point, name, read_only: true };
-                self.request("Creating snapshot…", req, Some(note));
+                let name = self.current_name();
+                let Some(m) = self.mounted().filter(|m| !m.read_only) else { return };
+                let (point, scope) = (m.mount_point.clone(), snapshot_scope(&name, m));
+                if self.confirm(scope) {
+                    let snapshot = format!("snapshot-{}", fscore::Time::now().sec);
+                    let note = Some(format!("Created read-only snapshot {snapshot} on {name}"));
+                    let req = Request::Snapshot { point, name: snapshot, read_only: true };
+                    self.request("Creating snapshot…", format!("Couldn't snapshot {name}"), req, Msg::Done { note });
+                }
             }
             Act::DeleteSubvolume(name) => {
-                let Some(point) = self.mount_point() else { return };
-                let text = format!("Delete {name} and everything in it? This can't be undone.");
-                if self.confirm("Delete this subvolume?", &text) {
-                    let req = Request::DeleteSubvolume { point, name: name.clone() };
-                    let note = format!("Deleted {name}. Linux reclaims the space on its next read-write mount.");
-                    self.request("Deleting…", req, Some(note));
+                let volume = self.current_name();
+                let Some(m) = self.mounted().filter(|m| !m.read_only) else { return };
+                let (point, label) = (m.mount_point.clone(), shown(name.as_bytes()));
+                let text = format!("Delete {label} and everything in it from {volume} at {point}? This can't be undone.");
+                if self.confirm(("Delete this subvolume?".into(), text)) {
+                    let req = Request::DeleteSubvolume { point, name };
+                    let note = Some(format!("Deleted {label}. Linux reclaims the space on its next read-write mount."));
+                    self.request("Deleting…", format!("Couldn't delete {label}"), req, Msg::Done { note });
                 }
             }
             Act::Browse => self.open_browser(),
-            Act::CloseBrowser => self.browser = None,
+            Act::CloseBrowser => self.close_browser(),
             Act::BrowseUp => {
-                if let Some(b) = &mut self.browser {
-                    b.path.pop();
-                    list_into(b);
+                if self.browser.as_mut().is_some_and(|b| b.path.pop().is_some()) {
+                    self.list();
                 }
             }
             Act::BrowseRow(i) => self.browse_row(i),
             Act::Export => self.export(),
             Act::Install => self.install(),
-            Act::WinFspHome => {
-                let (verb, url) = (wide("open"), wide("https://github.com/winfsp/winfsp"));
+            Act::WindowsFeatures => {
+                // By its full path: this process has administrator rights.
+                let (verb, exe) = (wide("open"), wide(&system_dir().join("OptionalFeatures.exe").to_string_lossy()));
                 // SAFETY: strings are NUL-terminated.
-                unsafe { ShellExecuteW(self.hwnd, verb.as_ptr(), url.as_ptr(), null(), null(), SW_SHOW) };
+                unsafe { ShellExecuteW(self.hwnd, verb.as_ptr(), exe.as_ptr(), null(), null(), SW_SHOW) };
             }
             Act::Dismiss => self.banner = None,
         }
@@ -610,34 +1008,52 @@ impl App {
     }
 
     fn do_mount(&mut self) {
-        let Some(v) = self.current().cloned() else { return };
+        let Some(v) = self.current().cloned().filter(|v| self.letterable(v)) else { return };
         let c = self.choices.get(self.selected).cloned().unwrap_or_default();
-        if c.write
-            && !self.confirm(
-                "Allow writing to this volume?",
-                "Changes go straight to the volume.\n\nIf Linux is hibernated on this disk, or the volume is in use \
-                 anywhere else, writing can destroy data. Shut Linux down fully first, and keep a backup of anything \
-                 you can't lose.",
-            )
-        {
+        if c.write && !self.confirm(write_warning(v.name(), false)) {
             return;
         }
         let key = self.key_of(&v.target);
         let req = Request::Mount { mount: self.mount_request(&v, &c), key: key.as_ref().map(Secret::new) };
-        self.request("Mounting…", req, None);
+        self.request("Mounting…", format!("Couldn't mount {}", v.name()), req, Msg::Done { note: None });
+    }
+
+    /// Changes the selected volume's mount options. A volume that mounts automatically was
+    /// saved with the old ones, so it is saved again: what is on screen is what will happen.
+    fn choose(&mut self, c: Choice) {
+        let Some(v) = self.current().cloned() else { return };
+        if self.choices.get(self.selected).is_none_or(|old| *old == c) {
+            return;
+        }
+        if self.autos.contains(&v.uuid) {
+            self.save_auto(v, c);
+        } else {
+            self.choices[self.selected] = c;
+        }
     }
 
     fn toggle_auto(&mut self) {
-        let Some(v) = self.current().cloned() else { return };
-        let on = self.autos.contains(&v.uuid);
-        let c = self.choices.get(self.selected).cloned().unwrap_or_default();
-        let mount = (!on).then(|| self.mount_request(&v, &c));
-        self.request("Saving…", Request::SetAutomount { uuid: v.uuid.clone(), mount }, None);
-        if on {
-            self.autos.retain(|u| *u != v.uuid);
+        let Some(v) = self.current().cloned().filter(|v| !v.uuid.is_empty() && !v.encrypted) else { return };
+        if self.autos.contains(&v.uuid) {
+            let what = format!("Couldn't stop mounting {} automatically", v.name());
+            let req = Request::SetAutomount { uuid: v.uuid, mount: None };
+            self.request("Saving…", what, req, Msg::Done { note: None });
         } else {
-            self.autos.push(v.uuid);
+            let c = self.choices.get(self.selected).cloned().unwrap_or_default();
+            self.save_auto(v, c);
         }
+    }
+
+    /// Remembers to mount `v` whenever it appears, with the options in `c`. Nobody is there to
+    /// ask at that moment, so writing needs its consent now.
+    fn save_auto(&mut self, v: Volume, c: Choice) {
+        if c.write && !self.confirm(write_warning(v.name(), true)) {
+            return;
+        }
+        let req = Request::SetAutomount { uuid: v.uuid.clone(), mount: Some(self.mount_request(&v, &c)) };
+        let what = format!("Couldn't save the automatic mount of {}, so it stays as it was", v.name());
+        let choice = Choice { saved: true, ..c };
+        self.request("Saving…", what, req, Msg::AutoSaved { volume: Box::new(v), choice });
     }
 
     fn add_image(&mut self) {
@@ -655,17 +1071,21 @@ impl App {
         if unsafe { GetOpenFileNameW(&mut o) } == 0 {
             return;
         }
-        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
-        let path: PathBuf = String::from_utf16_lossy(&buf[..n]).into();
+        let path = from_buf(&buf);
         self.set_busy("Reading the image…");
-        let w = self.wnd();
-        std::thread::spawn(move || match ipc::call(&Request::Inspect { path: path.clone() }) {
-            Ok(Response::Volume(v)) => w.post(Msg::Added(v)),
-            _ => w.post(Msg::Added(Box::new(volumes::describe_image(&path)))),
+        let call = self.host.call.clone();
+        self.wnd().work(Msg::Failed(format!("Couldn't read the image: {CRASHED}")), move |_| {
+            let (volume, warning) = match call(&Request::Inspect { path: path.clone() }) {
+                Ok(Response::Volume(v)) => (v, None),
+                Ok(Response::Error(e)) => (Box::new(volumes::describe_image(&path)), Some(e)),
+                _ => (Box::new(volumes::describe_image(&path)), None),
+            };
+            Some(Msg::Added { volume, warning })
         });
     }
 
     fn pick_letter(&mut self) {
+        let Some(c) = self.choices.get(self.selected).cloned() else { return };
         // SAFETY: a fresh popup menu, destroyed below.
         let menu = unsafe { CreatePopupMenu() };
         let auto = wide("Next free letter");
@@ -680,12 +1100,10 @@ impl App {
             GetCursorPos(&mut p);
             let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, self.hwnd, null());
             DestroyMenu(menu);
-            if let Some(c) = self.choices.get_mut(self.selected) {
-                match id {
-                    0 => {}
-                    1 => c.letter = None,
-                    n => c.letter = Some((b'A' + (n - 2) as u8) as char),
-                }
+            match id {
+                0 => {}
+                1 => self.choose(Choice { letter: None, ..c }),
+                n => self.choose(Choice { letter: Some((b'A' + (n - 2) as u8) as char), ..c }),
             }
         }
     }
@@ -694,82 +1112,209 @@ impl App {
         let Some(v) = self.current().cloned() else { return };
         let key = self.key_of(&v.target);
         self.set_busy("Opening…");
-        let w = self.wnd();
-        std::thread::spawn(move || match volumes::open(&v.target, MountOpts::default(), key.as_ref()) {
-            Ok(fs) => {
-                let mut b = Browser { fs: Some(fs), target: v.target, path: vec![], rows: vec![], scroll: 0, selected: None };
-                list_into(&mut b);
-                w.post(Msg::Browser(Box::new(b)));
-            }
-            Err(e) => w.post(Msg::Failed(e.to_string())),
+        self.opening = Some(v.target.clone());
+        let job = self.browse_job.fetch_add(1, Relaxed) + 1;
+        self.wnd().work(Msg::Opened { job, result: Err(CRASHED.into()) }, move |_| {
+            let result = match volumes::open(&v.target, MountOpts::default(), key.as_ref()) {
+                // The disk may have been swapped since it was listed.
+                Ok(fs) if !v.uuid.is_empty() && fs.info().uuid != v.uuid => {
+                    Err("A different volume is there now. Refresh the list first".into())
+                }
+                Ok(fs) => Ok(Box::new(Browser::new(Some(fs), &v))),
+                Err(e) => Err(sentence(&e.to_string())),
+            };
+            Some(Msg::Opened { job, result })
         });
+    }
+
+    /// Leaves the browser, or gives up opening one. Whatever it was still reading is dropped.
+    fn close_browser(&mut self) {
+        self.browse_job.fetch_add(1, Relaxed);
+        self.browser = None;
+        if self.opening.take().is_some() {
+            self.busy = None;
+        }
+    }
+
+    /// Reads the browser's current folder in the background. Going elsewhere stops it.
+    fn list(&mut self) {
+        let job = self.browse_job.fetch_add(1, Relaxed) + 1;
+        let wanted = self.browse_job.clone();
+        let Some(b) = &mut self.browser else { return };
+        let Some(fs) = b.fs.clone() else { return };
+        let dir = b.path.last().map_or_else(|| fs.root(), |p| p.1);
+        b.rows.clear();
+        b.problem = None;
+        b.loading = true;
+        b.selected = None;
+        b.scroll = 0;
+        // The rows painted last belong to another folder.
+        self.regions.clear();
+        self.wnd().work(Msg::ListLost { job }, move |w| {
+            let still = || wanted.load(Relaxed) == job;
+            let (rows, problem) = read_folder(fs.as_ref(), dir, MAX_ROWS, &still)?;
+            let files: Vec<Option<Ino>> = rows.iter().map(|r| (r.kind != FileKind::Dir).then_some(r.ino)).collect();
+            w.post(Msg::Listed { job, rows, problem });
+            for (i, batch) in files.chunks(SIZE_BATCH).enumerate() {
+                let mut sizes = Vec::with_capacity(batch.len());
+                for ino in batch {
+                    if !still() {
+                        return None;
+                    }
+                    sizes.push(match ino.map(|i| fs.stat(i)) {
+                        None => Size::Pending,
+                        Some(Ok(s)) => Size::Known(s.size),
+                        Some(Err(_)) => Size::Unreadable,
+                    });
+                }
+                w.post(Msg::Sizes { job, from: i * SIZE_BATCH, sizes });
+            }
+            None
+        });
+    }
+
+    /// The browser, if what browse step `job` brought is still for it.
+    fn browsing(&mut self, job: u64) -> Option<&mut Browser> {
+        let wanted = job == self.browse_job.load(Relaxed);
+        self.browser.as_mut().filter(|_| wanted)
     }
 
     fn browse_row(&mut self, i: usize) {
         let Some(b) = &mut self.browser else { return };
-        if b.selected == Some(i) {
-            if let Some(r) = b.rows.get(i) {
-                if r.kind == FileKind::Dir {
-                    b.path.push(r.name.clone());
-                    list_into(b);
-                    return;
-                }
-            }
+        let Some(r) = b.rows.get(i) else { return };
+        if b.selected == Some(i) && r.kind == FileKind::Dir {
+            b.path.push((r.name.clone(), r.ino));
+            self.list();
+        } else {
+            b.selected = Some(i);
         }
-        b.selected = Some(i);
+    }
+
+    /// What Export would copy.
+    fn export_source(&self) -> Result<Source, String> {
+        let b = self.browser.as_ref().ok_or("No volume is open")?;
+        let fs = b.fs.clone().ok_or("No volume is open")?;
+        if let Some(r) = b.selected.and_then(|i| b.rows.get(i)) {
+            if !matches!(r.kind, FileKind::Dir | FileKind::File | FileKind::Unknown) {
+                return Err(format!("{} is a link or a device, so it has no contents to export", shown(&r.name)));
+            }
+            return Ok((fs, r.ino, r.name.clone()));
+        }
+        let (name, ino) = b.path.last().cloned().unwrap_or_else(|| (b"volume".to_vec(), fs.root()));
+        Ok((fs, ino, name))
     }
 
     /// Copies the selection, or the current folder, to a folder the user picks.
     fn export(&mut self) {
-        let Some(b) = &self.browser else { return };
-        let Some(fs) = b.fs.clone() else { return };
-        let mut path = b.path.clone();
-        let mut leaf = path.last().cloned().unwrap_or_else(|| "volume".into());
-        if let Some(r) = b.selected.and_then(|i| b.rows.get(i)) {
-            leaf = r.name.clone();
-            path.push(r.name.clone());
+        match self.export_source() {
+            Err(e) => self.banner = Some((true, e)),
+            Ok((fs, ino, name)) => {
+                if let Some(folder) = pick_folder(self.hwnd) {
+                    self.export_to(fs, ino, &name, &folder);
+                }
+            }
         }
-        let Some(dest) = pick_folder(self.hwnd) else { return };
-        let Some(safe) = crate::names::host_component(leaf.as_bytes()) else { return };
-        let dest = dest.join(safe);
-        let src = format!("/{}", path.join("/"));
+    }
+
+    /// Copies one entry into `folder` under its own name, made safe for Windows.
+    fn export_to(&mut self, fs: Arc<dyn Filesystem>, ino: Ino, name: &[u8], folder: &Path) {
+        let what = format!("Couldn't export {}", shown(name));
+        let Some(safe) = crate::names::host_component(name) else {
+            self.banner = Some((true, format!("{what}: that name can only mean somewhere else")));
+            return;
+        };
+        let dest = folder.join(safe);
         self.set_busy("Exporting…");
-        let w = self.wnd();
-        std::thread::spawn(move || match cli::export_path(fs.as_ref(), &src, &dest) {
-            Ok(n) => w.post(Msg::Done { note: Some(format!("{} to {}", cli::exported(n), dest.display())) }),
-            Err(e) => w.post(Msg::Failed(e)),
+        self.wnd().work(Msg::Failed(format!("{what}: {CRASHED}")), move |_| {
+            Some(match cli::export_inode(fs.as_ref(), ino, &dest) {
+                Ok(n) => Msg::Done { note: Some(format!("{} to {}", cli::exported(n), dest.display())) },
+                Err(e) => Msg::Failed(format!("{what}: {e}")),
+            })
         });
     }
 
     fn install(&mut self) {
         self.set_busy("Installing…");
-        let w = self.wnd();
-        std::thread::spawn(move || match crate::install::install() {
-            Ok(()) => w.post(Msg::Done { note: Some("NixMount is installed and ready".into()) }),
-            Err(e) => w.post(Msg::Failed(e)),
+        self.wnd().work(Msg::Failed(CRASHED.into()), |_| {
+            Some(match crate::install::install() {
+                Ok(()) => Msg::Done { note: Some("NixMount is installed and ready".into()) },
+                Err(e) => Msg::Failed(e),
+            })
+        });
+    }
+
+    fn start_scrub(&mut self) {
+        // The service checks one volume at a time.
+        if self.scrub.as_ref().is_some_and(Watch::running) {
+            return;
+        }
+        let (Some(v), Some(point)) = (self.current().cloned(), self.mount_point()) else { return };
+        self.scrub = None;
+        self.set_busy("Starting verification…");
+        let call = self.host.call.clone();
+        let what = format!("Couldn't verify {}", v.name());
+        self.wnd().work(Msg::Failed(format!("{what}: {CRASHED}")), move |_| {
+            Some(match call(&Request::Scrub { point: point.clone() }) {
+                Ok(Response::Scrub(state)) if state.point.eq_ignore_ascii_case(&point) => {
+                    let name = v.name().to_string();
+                    Msg::ScrubStarted(Box::new(Watch { target: v.target, name, point, state, lost: None }))
+                }
+                Ok(Response::Error(e)) => Msg::Failed(format!("{what}: {e}")),
+                Ok(_) => Msg::Failed(format!("{what}: {WRONG_ANSWER}")),
+                Err(e) => Msg::Failed(format!("{what}: the service didn't answer: {e}")),
+            })
+        });
+    }
+
+    /// Asks how the pass being watched is doing, unless that is already being asked.
+    fn poll_scrub(&mut self) {
+        let Some(job) = self.scrub.as_ref().filter(|w| w.running()).map(|w| w.state.job) else {
+            return self.timer(TIMER_STATUS, None);
+        };
+        if std::mem::replace(&mut self.asking_scrub, true) {
+            return;
+        }
+        let call = self.host.call.clone();
+        self.wnd().work(Msg::Scrub { job, result: Err(CRASHED.into()) }, move |_| {
+            let result = match call(&Request::ScrubProgress) {
+                Ok(Response::Scrub(s)) => Ok(s),
+                Ok(Response::Error(e)) => Err(e),
+                Ok(_) => Err(WRONG_ANSWER.into()),
+                Err(e) => Err(format!("the service didn't answer: {e}")),
+            };
+            Some(Msg::Scrub { job, result })
         });
     }
 
     fn receive(&mut self, m: Msg) {
+        if matches!(m, Msg::Status { .. } | Msg::NoService | Msg::StatusFailed(_)) && self.answer_is_old() {
+            return;
+        }
         match m {
-            Msg::Status { mounts, autos, winfsp } => {
+            Msg::Status { mounts, autos, host_available } => {
                 let changed = mounts != self.mounts
                     || autos != self.autos
-                    || winfsp != self.winfsp
+                    || host_available != self.host_available
                     || self.service != Service::Ready;
                 // Counters only move while something is mounted, so only then is it worth
                 // asking; an idle window with nothing mounted stays completely quiet.
-                // SAFETY: the window is alive.
-                unsafe {
-                    if mounts.is_empty() {
-                        KillTimer(self.hwnd, TIMER_POLL);
-                    } else {
-                        SetTimer(self.hwnd, TIMER_POLL, 2000, None);
-                    }
+                self.timer(TIMER_POLL, (!mounts.is_empty()).then_some(2000));
+                // A result belongs to the mount it was made on. That can go, and the volume or
+                // another come back at the same letter: then the counters have started over.
+                let same_mount = |w: &Watch| {
+                    let counts = |l: &[MountStatus]| l.iter().find(|m| w.on(m)).map(|m| (m.reads, m.writes));
+                    let before = counts(&self.mounts).unwrap_or((0, 0));
+                    counts(&mounts).is_some_and(|now| now.0 >= before.0 && now.1 >= before.1)
+                };
+                if self.scrub.as_ref().is_some_and(|w| !same_mount(w)) {
+                    self.scrub = None;
                 }
                 self.mounts = mounts;
                 self.autos = autos;
-                self.winfsp = winfsp;
+                for (v, c) in self.volumes.iter().zip(&mut self.choices) {
+                    c.saved &= self.autos.contains(&v.uuid);
+                }
+                self.host_available = host_available;
                 self.service = Service::Ready;
                 if !self.scanned {
                     self.scanned = true;
@@ -781,38 +1326,29 @@ impl App {
             }
             Msg::NoService => {
                 self.service = Service::Missing;
-                self.winfsp = crate::winfsp::available();
+                self.host_available = crate::host::available();
                 if !self.scanned {
                     self.scanned = true;
                     self.scan();
                 }
             }
-            Msg::Volumes(mut v) => {
+            Msg::StatusFailed(e) => {
+                // Said once, not again at every poll after somebody dismissed it.
+                let news = self.service != Service::Failing(e.clone());
+                self.service = Service::Failing(e.clone());
+                self.host_available = crate::host::available();
+                if !self.scanned {
+                    self.scanned = true;
+                    self.scan();
+                }
+                if !news {
+                    return;
+                }
+                self.banner = Some((true, e));
+            }
+            Msg::Volumes(v) => {
                 self.busy = None;
-                // The service remembers added images. Without it only this list does, so a
-                // scan of the disks must not drop them.
-                if self.service != Service::Ready {
-                    let is_image = |x: &&Volume| matches!(x.target, Target::Image { .. });
-                    let kept: Vec<Volume> =
-                        self.volumes.iter().filter(is_image).filter(|x| !v.iter().any(|n| n.target == x.target)).cloned().collect();
-                    v.extend(kept);
-                }
-                let old: Vec<(Target, Choice)> =
-                    self.volumes.iter().map(|x| x.target.clone()).zip(self.choices.iter().cloned()).collect();
-                self.choices = v
-                    .iter()
-                    .map(|x| old.iter().find(|o| o.0 == x.target).map_or_else(Choice::default, |o| o.1.clone()))
-                    .collect();
-                self.volumes = v;
-                // Keys of volumes that went away go with them; the rest stay unlocked.
-                let present = |u: &Unlocked| self.volumes.iter().any(|x| x.target == u.open.target);
-                self.unlocked.retain(present);
-                for x in self.volumes.iter_mut().filter(|x| x.locked) {
-                    if let Some(u) = self.unlocked.iter().find(|u| u.open.target == x.target) {
-                        *x = u.open.clone();
-                    }
-                }
-                self.selected = self.selected.min(self.volumes.len().saturating_sub(1));
+                self.take_volumes(v);
             }
             Msg::Unlocked { job, result } => {
                 if job != self.unlock_job.load(Relaxed) {
@@ -823,10 +1359,12 @@ impl App {
                 match result {
                     Ok((key, volume)) => {
                         if let Some(i) = self.volumes.iter().position(|x| x.target == volume.target) {
+                            let next = if self.projected { "Browse its files and export the ones you need" } else { "Mount it, or browse its files" };
                             let locked = std::mem::replace(&mut self.volumes[i], (*volume).clone());
                             self.unlocked.retain(|u| u.open.target != volume.target);
+                            self.banner = Some((false, format!("Unlocked {}. {next}", volume.name())));
                             self.unlocked.push(Unlocked { key, locked, open: *volume });
-                            self.banner = Some((false, "Unlocked. Mount it, or browse its files".into()));
+                            self.settle_choices();
                         }
                     }
                     Err(e) => {
@@ -835,14 +1373,20 @@ impl App {
                     }
                 }
             }
-            Msg::Added(v) => {
+            Msg::Added { volume: v, warning } => {
                 self.busy = None;
                 if let Some(e) = &v.error {
                     self.banner = Some((true, format!("Can't use this image: {e}")));
-                } else if !self.volumes.iter().any(|x| x.target == v.target) {
-                    self.volumes.push(*v);
-                    self.choices.push(Choice::default());
-                    self.selected = self.volumes.len() - 1;
+                } else {
+                    let known = self.volumes.iter().position(|x| x.target == v.target);
+                    self.close_browser();
+                    self.detail_scroll = 0;
+                    self.selected = known.unwrap_or(self.volumes.len());
+                    self.banner = warning.map(|e| (true, format!("{} won't be remembered: {e}", v.name())));
+                    if known.is_none() {
+                        self.volumes.push(*v);
+                        self.choices.push(Choice::default());
+                    }
                 }
             }
             Msg::Done { note } => {
@@ -850,41 +1394,128 @@ impl App {
                 self.banner = note.map(|n| (false, n));
                 self.refresh_status();
             }
+            Msg::AutoSaved { volume, choice } => {
+                self.busy = None;
+                if let Some(i) = self.volumes.iter().position(|x| same_id(x, &volume)) {
+                    self.choices[i] = choice;
+                }
+                self.refresh_status();
+            }
             Msg::Failed(e) => {
                 self.busy = None;
                 self.banner = Some((true, e));
                 self.refresh_status();
             }
-            Msg::Scrub(s) => {
-                if !s.running {
-                    // SAFETY: the window is alive.
-                    unsafe { KillTimer(self.hwnd, TIMER_STATUS) };
-                }
-                self.scrub = Some(s);
-            }
-            Msg::Browser(b) => {
+            Msg::ScrubStarted(w) => {
                 self.busy = None;
-                self.browser = Some(*b);
+                self.timer(TIMER_STATUS, w.running().then_some(500));
+                self.scrub = Some(*w);
+                // The volume may have been detached while this was on its way.
+                self.refresh_status();
+            }
+            Msg::Scrub { job, result } => {
+                self.asking_scrub = false;
+                // An answer to a question about an earlier pass says nothing about this one.
+                let Some(w) = self.scrub.as_mut().filter(|w| w.running() && w.state.job == job) else { return };
+                match result {
+                    Ok(s) if s.job == job && s.point.eq_ignore_ascii_case(&w.point) => w.state = s,
+                    Ok(_) => w.lost = Some("another verification took its place".into()),
+                    Err(e) => w.lost = Some(e),
+                }
+                if !w.running() {
+                    self.timer(TIMER_STATUS, None);
+                }
+            }
+            Msg::Opened { job, result } => {
+                if job != self.browse_job.load(Relaxed) {
+                    return;
+                }
+                self.opening = None;
+                self.busy = None;
+                match result {
+                    Ok(b) => {
+                        self.browser = Some(*b);
+                        self.list();
+                    }
+                    Err(e) => self.banner = Some((true, e)),
+                }
+            }
+            Msg::Listed { job, rows, problem } => {
+                let Some(b) = self.browsing(job) else { return };
+                b.loading = false;
+                b.rows = rows;
+                b.problem = problem;
+                self.focus = self.focus.take().filter(|a| !matches!(a, Act::BrowseRow(_)));
+            }
+            Msg::Sizes { job, from, sizes } => {
+                let Some(b) = self.browsing(job) else { return };
+                for (r, s) in b.rows.iter_mut().skip(from).zip(sizes) {
+                    r.size = s;
+                }
+            }
+            Msg::ListLost { job } => {
+                let Some(b) = self.browsing(job) else { return };
+                b.loading = false;
+                b.problem = Some(format!("{CRASHED}, so this may not be everything in the folder"));
             }
         }
         self.invalidate();
     }
 
-    fn poll_scrub(&self) {
-        let w = self.wnd();
-        std::thread::spawn(move || {
-            if let Ok(Response::Scrub(s)) = ipc::call(&Request::ScrubProgress) {
-                w.post(Msg::Scrub(s));
+    /// Puts a fresh scan in the list. Options, keys and the selection follow the volumes they
+    /// were made for, and go when those do.
+    fn take_volumes(&mut self, mut v: Vec<Volume>) {
+        // The service remembers added images. Without it only this list does, so a scan of the
+        // disks must not drop them.
+        if self.service != Service::Ready {
+            let is_image = |x: &&Volume| matches!(x.target, Target::Image { .. });
+            let kept: Vec<Volume> =
+                self.volumes.iter().filter(is_image).filter(|x| !v.iter().any(|n| n.target == x.target)).cloned().collect();
+            v.extend(kept);
+        }
+        let was = |new: &Volume| self.volumes.iter().position(|old| self.same_volume(old, new));
+        let choices: Vec<Choice> =
+            v.iter().map(|x| was(x).and_then(|i| self.choices.get(i)).cloned().unwrap_or_default()).collect();
+        let followed = v.iter().position(|x| was(x) == Some(self.selected));
+        let same_place = || v.iter().position(|x| self.current().is_some_and(|c| c.target == x.target));
+        let selected = followed.or_else(same_place).unwrap_or(self.selected).min(v.len().saturating_sub(1));
+        if followed.is_none() {
+            self.detail_scroll = 0;
+        }
+        self.choices = choices;
+        self.selected = selected;
+        self.volumes = v;
+        // Keys of volumes that went away go with them; the rest stay unlocked.
+        let present = |u: &Unlocked| self.volumes.iter().any(|x| same_id(x, if x.locked { &u.locked } else { &u.open }));
+        self.unlocked.retain(present);
+        for x in self.volumes.iter_mut().filter(|x| x.locked) {
+            if let Some(u) = self.unlocked.iter().find(|u| u.open.target == x.target) {
+                *x = u.open.clone();
             }
-        });
+        }
+        self.settle_choices();
+        // A volume a scan can't read may still answer the browser that already has it open.
+        let there = |b: &Browser| self.volumes.iter().any(|x| x.target == b.target && (x.uuid == b.uuid || x.uuid.is_empty()));
+        if self.browser.as_ref().is_some_and(|b| !there(b)) {
+            self.close_browser();
+            self.banner = Some((true, "The volume you were browsing isn't there any more".into()));
+        }
+        // What was painted last no longer says which volume is where.
+        self.regions.clear();
+        self.focus = self.focus.take().filter(|a| !matches!(a, Act::Select(_)));
     }
 
     fn button(&mut self, r: Rect, label: &str, act: Act, primary: bool) {
+        self.button_if(true, r, label, act, primary);
+    }
+
+    /// A button that can be out of reach: then it shows, but does nothing.
+    fn button_if(&mut self, enabled: bool, r: Rect, label: &str, act: Act, primary: bool) {
         let t = self.theme();
         let hot = self.hover.as_ref() == Some(&act);
         let radius = self.canvas.px(6.0);
         // One action at a time: a double click can't start a second mount.
-        if self.busy.is_some() && act != Act::CancelUnlock {
+        if !enabled || (self.busy.is_some() && act != Act::CancelUnlock) {
             self.canvas.card(r, radius, t.card, t.line);
             self.canvas.text(r, label, Font::Body, t.muted, true);
             return;
@@ -912,7 +1543,7 @@ impl App {
     }
 
     fn region(&mut self, rect: Rect, act: Act) {
-        let focused = self.focus == Some(self.regions.len());
+        let focused = self.focus.as_ref() == Some(&act);
         self.regions.push(Region { rect, act });
         if focused {
             let t = self.theme();
@@ -1007,7 +1638,7 @@ impl App {
         self.canvas.text(Rect::new(x, y, cw, p(&self.canvas, 24.0)), "Volumes", Font::Strong, t.text, false);
         y += p(&self.canvas, 32.0);
         let list_top = y;
-        let bottom = r.bottom() - p(&self.canvas, 136.0);
+        let bottom = r.bottom() - p(&self.canvas, 94.0);
         let list: Vec<(String, String, String, bool, bool)> = self
             .volumes
             .iter()
@@ -1066,28 +1697,24 @@ impl App {
         let bar_x = r.right() - p(&self.canvas, 6.0);
         let shown = list.len().min(fits) as i32;
         self.scrollbar(bar_x, list_top, shown * step, self.side_scroll as i32, shown, list.len() as i32);
-        let by = r.bottom() - p(&self.canvas, 128.0);
+        let by = r.bottom() - p(&self.canvas, 86.0);
         let bh = p(&self.canvas, 32.0);
         let half = (cw - p(&self.canvas, 8.0)) / 2;
         self.icon_button(Rect::new(x, by, half, bh), I_ADD, "Add image", Act::AddImage);
         self.icon_button(Rect::new(x + half + p(&self.canvas, 8.0), by, half, bh), I_REFRESH, "Refresh", Act::Refresh);
         let sy = by + bh + p(&self.canvas, 12.0);
-        let (dot, label) = match (&self.service, self.winfsp) {
+        let (dot, label) = match (&self.service, self.host_available) {
             (Service::Ready, true) => (t.ok, "Ready"),
+            (Service::Ready, false) if self.projected => (t.warn, "Windows feature needed"),
             (Service::Ready, false) => (t.warn, "Driver missing"),
             (Service::Missing, _) => (t.warn, "Not installed yet"),
+            (Service::Failing(_), _) => (t.bad, "Service not answering"),
             (Service::Unknown, _) => (t.muted, "Connecting…"),
         };
         let radius = p(&self.canvas, 4.0);
         self.canvas.circle(x + radius, sy + p(&self.canvas, 12.0), radius, dot);
         let tx = x + p(&self.canvas, 16.0);
         self.canvas.text(Rect::new(tx, sy, cw - p(&self.canvas, 16.0), p(&self.canvas, 24.0)), label, Font::Small, t.muted, false);
-        // The WinFsp license asks for this notice and a link in the interface.
-        let nr = Rect::new(x, sy + p(&self.canvas, 28.0), cw, p(&self.canvas, 34.0));
-        let notice = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
-        let hot = self.hover == Some(Act::WinFspHome);
-        self.canvas.paragraph(nr, notice, Font::Small, if hot { t.text } else { t.muted });
-        self.region(nr, Act::WinFspHome);
     }
 
     fn icon_button(&mut self, r: Rect, icon: &str, label: &str, act: Act) {
@@ -1106,25 +1733,46 @@ impl App {
     fn paint_setup(&mut self, r: Rect, y: i32) -> i32 {
         let t = self.theme();
         let radius = self.canvas.px(8.0);
-        if self.service == Service::Unknown || (self.service == Service::Ready && self.winfsp) {
+        if self.service != Service::Missing && (self.service != Service::Ready || self.host_available) {
             return y;
         }
-        let text = "One step sets up the driver and background service that give volumes a drive letter. Everything \
-                    is included, with nothing else to download.";
+        let (title, text, label, act) = match (self.projected, self.service == Service::Ready) {
+            (false, _) => (
+                "Install NixMount",
+                "Sets up the driver and background service that give volumes a drive letter.",
+                "Install",
+                Act::Install,
+            ),
+            (true, false) => (
+                "Install NixMount",
+                "Shows volumes in Explorer under a drive letter, as a read-only view and not a full drive. Changes there \
+                 never reach the volume, and opened files are cached on this PC. Needs the Windows Projected File \
+                 System, an optional Windows feature.",
+                "Install",
+                Act::Install,
+            ),
+            (true, true) => (
+                "Turn on the Windows Projected File System",
+                "The read-only view in Explorer needs this optional Windows feature. Turn it on in Windows Features, restart if Windows \
+                 asks, then refresh. Browsing and exporting work without it.",
+                "Turn on…",
+                Act::WindowsFeatures,
+            ),
+        };
         let inner = r.w - self.canvas.px(32.0);
         let tw = inner - self.canvas.px(170.0);
-        let h = self.canvas.px(88.0);
+        let text_h = self.canvas.wrapped_height(text, Font::Small, tw);
+        let h = (self.canvas.px(48.0) + text_h).max(self.canvas.px(88.0));
         let card = Rect::new(r.x, y, r.w, h);
         self.canvas.card(card, radius, t.card, t.line);
         let tx = r.x + self.canvas.px(16.0);
         let ty = y + self.canvas.px(12.0);
-        self.canvas.text(Rect::new(tx, ty, tw, self.canvas.px(20.0)), "Install NixMount", Font::Strong, t.text, false);
-        let pr = Rect::new(tx, ty + self.canvas.px(22.0), tw, self.canvas.px(44.0));
-        self.canvas.paragraph(pr, text, Font::Small, t.muted);
+        self.canvas.text(Rect::new(tx, ty, tw, self.canvas.px(20.0)), title, Font::Strong, t.text, false);
+        self.canvas.paragraph(Rect::new(tx, ty + self.canvas.px(22.0), tw, text_h), text, Font::Small, t.muted);
         let bw = self.canvas.px(136.0);
         let bh = self.canvas.px(34.0);
         let br = Rect::new(card.right() - bw - self.canvas.px(16.0), y + (h - bh) / 2, bw, bh);
-        self.button(br, "Install", Act::Install, true);
+        self.button(br, label, act, true);
         y + h + self.canvas.px(16.0)
     }
 
@@ -1205,7 +1853,8 @@ impl App {
         let name = v.name().to_string();
 
         let (status, dot) = match &mounted {
-            Some(m) if m.read_only => (format!("Read-only at {}", m.mount_point), t.warn),
+            // Only worth a warning where writing could have been expected.
+            Some(m) if m.read_only => (format!("Read-only at {}", m.mount_point), if self.projected { t.ok } else { t.warn }),
             Some(m) => (format!("Mounted at {}", m.mount_point), t.ok),
             None if v.locked => ("Locked".to_string(), t.muted),
             None => ("Not mounted".to_string(), t.muted),
@@ -1250,35 +1899,47 @@ impl App {
         let bh = self.canvas.px(36.0);
         let gap = self.canvas.px(8.0);
         let mut bx = r.x;
-        let usable = v.mountable && self.winfsp && self.service == Service::Ready;
-        let mut add = |me: &mut App, label: &str, act: Act, primary: bool, width: f32| {
+        let letterable = self.letterable(&v);
+        let usable = letterable && self.host_available && self.service == Service::Ready;
+        let verifying = self.scrub.as_ref().is_some_and(Watch::running);
+        let writable = mounted.as_ref().is_some_and(|m| !m.read_only);
+        let mut add = |me: &mut App, enabled: bool, label: &str, act: Act, primary: bool, width: f32| {
             let bw = me.canvas.px(width);
-            me.button(Rect::new(bx, y, bw, bh), label, act, primary);
+            me.button_if(enabled, Rect::new(bx, y, bw, bh), label, act, primary);
             bx += bw + gap;
         };
         if mounted.is_some() {
-            add(self, "Open", Act::OpenFolder, true, 96.0);
-            add(self, "Unmount", Act::Unmount, false, 104.0);
-            add(self, "Verify checksums", Act::Scrub, false, 148.0);
-            if v.kind == "btrfs" {
-                add(self, "Snapshot", Act::Snapshot, false, 104.0);
+            add(self, true, "Open", Act::OpenFolder, true, 96.0);
+            add(self, true, "Unmount", Act::Unmount, false, 104.0);
+            add(self, !verifying, "Verify checksums", Act::Scrub, false, 148.0);
+            if v.kind == "btrfs" && !self.projected {
+                add(self, writable, "Snapshot", Act::Snapshot, false, 104.0);
             }
         } else {
             if usable {
-                add(self, "Mount", Act::Mount, true, 104.0);
+                add(self, true, "Mount", Act::Mount, true, 104.0);
             }
             if v.mountable {
-                add(self, "Browse files", Act::Browse, false, 120.0);
+                add(self, true, "Browse files", Act::Browse, false, 120.0);
             }
             if self.key_of(&v.target).is_some() {
-                add(self, "Lock", Act::Lock, false, 88.0);
+                add(self, true, "Lock", Act::Lock, false, 88.0);
             }
         }
         y += bh + self.canvas.px(20.0);
 
         // Why the volume behaves the way it does comes first: it changes what is safe.
-        let reasons = mounted.as_ref().map_or_else(|| v.ro_reasons.clone(), |m| m.ro_reasons.clone());
-        let notes = mounted.as_ref().map_or_else(|| v.notes.clone(), |m| m.notes.clone());
+        let mut reasons = mounted.as_ref().map_or_else(|| v.ro_reasons.clone(), |m| m.ro_reasons.clone());
+        let mut notes = mounted.as_ref().map_or_else(|| v.notes.clone(), |m| m.notes.clone());
+        if self.projected && mounted.is_none() {
+            // Why this one volume couldn't be written to matters only where others can.
+            reasons.clear();
+            if v.encrypted {
+                let why = "Encrypted volumes don't get a drive letter, because Windows would keep decrypted copies of the \
+                           files you open on this PC's disk. Browse files and export the ones you need.";
+                notes.insert(0, why.into());
+            }
+        }
         let radius = self.canvas.px(8.0);
         for (line, warn) in reasons.iter().map(|l| (l, true)).chain(notes.iter().map(|l| (l, false))).take(3) {
             let tw = r.w - self.canvas.px(56.0);
@@ -1293,25 +1954,17 @@ impl App {
         }
         y += self.canvas.px(4.0);
 
-        // Live state of a verification pass.
-        if let Some(s) = self.scrub.clone() {
-            let text = if s.running {
-                let pct = (s.done * 100).checked_div(s.total).unwrap_or(0);
-                format!("Verifying… {pct}%")
-            } else if s.errors.is_empty() {
-                format!("All good: {} verified, {} repaired", human(s.scanned_bytes), s.repaired)
-            } else {
-                format!("{} problems found. {}", s.errors.len(), s.errors[0])
-            };
-            let color = if s.errors.is_empty() { t.ok } else { t.bad };
-            let tr = Rect::new(r.x, y, r.w, self.canvas.px(20.0));
-            self.canvas.text(tr, &text, Font::Body, color, false);
-            y += self.canvas.px(28.0);
+        if let Some(m) = &mounted {
+            if let Some((text, color)) = self.scrub_line(&v.kind, m) {
+                y += self.canvas.paragraph(Rect::new(r.x, y, r.w, 0), &text, Font::Body, color) + self.canvas.px(12.0);
+            }
         }
 
         // Two cards side by side: how it is mounted, and what it is. They stack when narrow.
         let gap = self.canvas.px(16.0);
-        let stacked = r.w < self.canvas.px(560.0);
+        // A volume that can't have a letter has no mount options, so its facts take the full width.
+        let options = letterable || mounted.is_some();
+        let stacked = r.w < self.canvas.px(560.0) || !options;
         let col = if stacked { r.w } else { (r.w - gap) / 2 };
         let pad = self.canvas.px(16.0);
         let inner = col - pad * 2;
@@ -1319,7 +1972,13 @@ impl App {
         let on_auto = self.autos.contains(&v.uuid);
         // Nothing could unlock an encrypted volume unattended: passphrases are never stored.
         let can_auto = self.service == Service::Ready && !v.uuid.is_empty() && !v.encrypted;
-        let auto_hint = if v.encrypted { "Not available for encrypted volumes" } else { "Whenever this volume is present" };
+        let auto_hint = match &c {
+            _ if v.encrypted => "Not available for encrypted volumes",
+            _ if self.projected => "Read-only, whenever present",
+            c if on_auto && !c.saved => "With the options it was saved with",
+            c if c.write => "With write access, whenever present",
+            _ => "Read-only, whenever present",
+        };
         let head = self.canvas.px(44.0);
         let row = self.canvas.px(26.0);
         let option = self.canvas.px(52.0);
@@ -1330,24 +1989,35 @@ impl App {
         let features_h = self.canvas.wrapped_height(&features, Font::Small, value_w);
         let fact_rows = 2 + !features.is_empty() as i32;
         let about_h = head + (fact_rows - 1) * row + features_h.max(row) + pad;
-        let left_h = if mounted.is_some() { head + 3 * row + option + pad / 2 } else { head + 3 * option + pad / 2 };
-        let left_h = if v.mountable { left_h } else { 0 };
+        // A drive letter that isn't a real drive says so where it is asked for.
+        let view = "Changes made there never reach the volume. Opened files are cached on this PC's disk.";
+        let view_h = if self.projected { self.canvas.wrapped_height(view, Font::Small, inner) - self.canvas.px(12.0) } else { 0 };
+        let left_h = if mounted.is_some() { head + 3 * row + option + pad / 2 } else { head + 3 * option + view_h + pad / 2 };
+        let left_h = if options { left_h } else { 0 };
         let h = if stacked { left_h } else { left_h.max(about_h) };
 
         let left = Rect::new(r.x, y, col, h);
-        if v.mountable {
+        if options {
             self.canvas.card(left, radius, t.card, t.line);
             let title = if mounted.is_some() { "This mount" } else { "Mount options" };
             let tr = Rect::new(left.x + pad, y + self.canvas.px(12.0), inner, self.canvas.px(22.0));
             self.canvas.text(tr, title, Font::Strong, t.text, false);
             let mut oy = y + head;
             if let Some(m) = &mounted {
-                let mode = if m.read_only { "Read-only" } else { "Read and write" };
+                let mode = match m.read_only {
+                    true if self.projected => "Read-only view",
+                    true => "Read-only",
+                    false => "Read and write",
+                };
                 self.fact(left.x + pad, oy, inner, "Access", mode);
                 oy += row;
                 self.fact(left.x + pad, oy, inner, "Read", &human(m.read_bytes));
                 oy += row;
-                self.fact(left.x + pad, oy, inner, "Written", &human(m.written_bytes));
+                if self.projected {
+                    self.fact(left.x + pad, oy, inner, "Cache", "Opened files, on this PC's disk");
+                } else {
+                    self.fact(left.x + pad, oy, inner, "Written", &human(m.written_bytes));
+                }
                 oy += row + self.canvas.px(6.0);
             } else {
                 let letter = c.letter.map_or_else(|| "Next free letter".to_string(), |l| format!("{l}:"));
@@ -1360,6 +2030,7 @@ impl App {
                 self.canvas.text(cr, I_CHEVRON, Font::Icon, t.muted, true);
                 self.region(lr, Act::PickLetter);
                 oy += option;
+                let sr = Rect::new(left.x + pad, oy, inner, self.canvas.px(42.0));
                 let hint = if !v.ro_reasons.is_empty() {
                     "Not available for this volume"
                 } else if c.write {
@@ -1367,8 +2038,15 @@ impl App {
                 } else {
                     "Read-only protects the volume"
                 };
-                let sr = Rect::new(left.x + pad, oy, inner, self.canvas.px(42.0));
-                self.switch(sr, "Allow writing", hint, c.write, v.ro_reasons.is_empty(), Act::ToggleWrite);
+                if self.projected {
+                    let top = Rect::new(sr.x, sr.y, sr.w, self.canvas.px(22.0));
+                    self.canvas.text(top, "Read-only view in Explorer", Font::Body, t.text, false);
+                    let under = Rect::new(sr.x, top.bottom(), sr.w, 0);
+                    self.canvas.paragraph(under, view, Font::Small, t.muted);
+                    oy += view_h;
+                } else {
+                    self.switch(sr, "Allow writing", hint, c.write, v.ro_reasons.is_empty(), Act::ToggleWrite);
+                }
                 oy += option;
             }
             let sr = Rect::new(left.x + pad, oy, inner, self.canvas.px(42.0));
@@ -1376,7 +2054,7 @@ impl App {
         }
 
         let about = if stacked {
-            Rect::new(r.x, y + h + gap, col, about_h)
+            Rect::new(r.x, if options { y + h + gap } else { y }, col, about_h)
         } else {
             Rect::new(r.x + col + gap, y, col, h.max(about_h))
         };
@@ -1388,15 +2066,35 @@ impl App {
         if let Some(subvols) = subvols {
             let names: Vec<String> = subvols.iter().map(|s| s.0.clone()).collect();
             let sy = end + gap;
-            let rows = self.chip_rows(&names, r.w - pad * 2);
+            let rows = self.chip_rows(&names, r.w - pad * 2, writable);
             let card = Rect::new(r.x, sy, r.w, head + rows * self.canvas.px(30.0) + pad / 2);
             self.canvas.card(card, radius, t.card, t.line);
             let tr = Rect::new(card.x + pad, sy + self.canvas.px(12.0), r.w - pad * 2, self.canvas.px(22.0));
-            self.canvas.text(tr, "Snapshots and subvolumes", Font::Strong, t.text, false);
-            self.chips(card.x + pad, sy + head, r.w - pad * 2, &names);
+            let title = if writable { "Snapshots and subvolumes" } else { "Snapshots and subvolumes (read-only here)" };
+            self.canvas.text(tr, title, Font::Strong, t.text, false);
+            self.chips(card.x + pad, sy + head, r.w - pad * 2, &names, writable);
             end = card.bottom();
         }
         end
+    }
+
+    /// What there is to say about verification for mount `m`: how its own pass went, or which
+    /// one it has to wait for.
+    fn scrub_line(&self, kind: &str, m: &MountStatus) -> Option<(String, Color)> {
+        let t = self.theme();
+        let w = self.scrub.as_ref()?;
+        Some(if !w.on(m) {
+            if !w.running() {
+                return None;
+            }
+            (format!("Verifying {} at {}. One volume is checked at a time", w.name, w.point), t.muted)
+        } else if let Some(e) = &w.lost {
+            (format!("Lost track of the verification, so its outcome is unknown: {e}"), t.warn)
+        } else {
+            let (text, bad) = scrub_report(kind, &w.state);
+            let color = if bad { t.bad } else if w.running() { t.muted } else { t.ok };
+            (text, color)
+        })
     }
 
     /// An encrypted volume before its passphrase is given: the way in, then what its
@@ -1465,15 +2163,15 @@ impl App {
         }
     }
 
-    fn chip_width(&self, s: &str) -> i32 {
-        self.canvas.measure(s, Font::Small).0 + self.canvas.px(38.0)
+    fn chip_width(&self, s: &str, deletable: bool) -> i32 {
+        self.canvas.measure(&shown(s.as_bytes()), Font::Small).0 + self.canvas.px(if deletable { 38.0 } else { 24.0 })
     }
 
     /// How many rows `chips` needs at this width.
-    fn chip_rows(&self, items: &[String], width: i32) -> i32 {
+    fn chip_rows(&self, items: &[String], width: i32, deletable: bool) -> i32 {
         let (mut x, mut rows) = (0, 1);
         for s in items {
-            let w = self.chip_width(s);
+            let w = self.chip_width(s, deletable);
             if x + w > width && x > 0 {
                 rows += 1;
                 x = 0;
@@ -1483,13 +2181,13 @@ impl App {
         rows
     }
 
-    /// Subvolumes as tags that wrap within `width`, each with its delete mark.
-    fn chips(&mut self, x0: i32, y0: i32, width: i32, items: &[String]) {
+    /// Subvolumes as tags that wrap within `width`, each with its delete mark if it can go.
+    fn chips(&mut self, x0: i32, y0: i32, width: i32, items: &[String], deletable: bool) {
         let t = self.theme();
         let (h, gap) = (self.canvas.px(24.0), self.canvas.px(6.0));
         let (mut x, mut y) = (x0, y0);
         for s in items {
-            let w = self.chip_width(s);
+            let w = self.chip_width(s, deletable);
             if x + w > x0 + width && x > x0 {
                 x = x0;
                 y += h + gap;
@@ -1498,11 +2196,13 @@ impl App {
             let act = Act::DeleteSubvolume(s.clone());
             let hot = self.hover.as_ref() == Some(&act);
             self.canvas.round(c, h / 2, if hot { t.hover } else { t.track });
-            let label = Rect::new(c.x + self.canvas.px(12.0), c.y, w - self.canvas.px(30.0), h);
-            self.canvas.text(label, s, Font::Small, t.text, false);
-            let mark = Rect::new(c.right() - self.canvas.px(24.0), c.y, self.canvas.px(18.0), h);
-            self.canvas.text(mark, I_CLOSE, Font::IconSmall, t.muted, true);
-            self.region(c, act);
+            let label = Rect::new(c.x + self.canvas.px(12.0), c.y, w - self.canvas.px(if deletable { 30.0 } else { 12.0 }), h);
+            self.canvas.text(label, &shown(s.as_bytes()), Font::Small, t.text, false);
+            if deletable {
+                let mark = Rect::new(c.right() - self.canvas.px(24.0), c.y, self.canvas.px(18.0), h);
+                self.canvas.text(mark, I_CLOSE, Font::IconSmall, t.muted, true);
+                self.region(c, act);
+            }
             x += w + gap;
         }
     }
@@ -1516,7 +2216,8 @@ impl App {
         let bh = self.canvas.px(34.0);
         let Some(b) = &self.browser else { return };
         let at_root = b.path.is_empty();
-        let crumb = format!("/{}", b.path.join("/"));
+        let crumb = format!("/{}", b.path.iter().map(|(name, _)| shown(name)).collect::<Vec<_>>().join("/"));
+        let problem = b.problem.clone();
         let label = if b.selected.is_some() { "Export selection" } else { "Export folder" };
 
         let up = Rect::new(r.x, y, self.canvas.px(40.0), bh);
@@ -1529,6 +2230,16 @@ impl App {
         self.button(cr, "Close", Act::CloseBrowser, false);
         self.button(er, label, Act::Export, true);
         y += bh + self.canvas.px(14.0);
+        if let Some(p) = problem {
+            let tw = r.w - self.canvas.px(56.0);
+            let h = self.canvas.wrapped_height(&p, Font::Body, tw) + self.canvas.px(16.0);
+            self.canvas.card(Rect::new(r.x, y, r.w, h), self.canvas.px(6.0), t.card, t.warn);
+            let ic = Rect::new(r.x + self.canvas.px(14.0), y, self.canvas.px(20.0), self.canvas.px(36.0));
+            self.canvas.text(ic, I_WARN, Font::Icon, t.warn, false);
+            let pr = Rect::new(r.x + self.canvas.px(42.0), y + self.canvas.px(8.0), tw, h);
+            self.canvas.paragraph(pr, &p, Font::Body, t.text);
+            y += h + self.canvas.px(12.0);
+        }
 
         let row_h = self.canvas.px(32.0);
         let hdr = self.canvas.px(24.0);
@@ -1542,17 +2253,24 @@ impl App {
         y += self.canvas.px(4.0);
         let list_top = y;
         let Some(b) = &self.browser else { return };
-        let (scroll, sel) = (b.scroll, b.selected);
-        let rows: Vec<(String, FileKind, u64)> = b.rows.iter().map(|x| (x.name.clone(), x.kind, x.size)).collect();
-        if rows.is_empty() {
+        let (sel, total) = (b.selected, b.rows.len());
+        if total == 0 {
+            let text = match &b.problem {
+                _ if b.loading => "Reading this folder…",
+                Some(_) => "Nothing could be read here",
+                None => "This folder is empty",
+            };
             let tr = Rect::new(r.x, y + self.canvas.px(8.0), r.w, self.canvas.px(24.0));
-            self.canvas.text(tr, "This folder is empty", Font::Body, t.muted, true);
+            self.canvas.text(tr, text, Font::Body, t.muted, true);
             return;
         }
         let bottom = r.bottom() - self.canvas.px(12.0);
         let fits = ((bottom - y) / row_h).max(1) as usize;
-        let first = scroll.max(0) as usize;
-        for (i, (name, kind, size)) in rows.iter().enumerate().skip(first).take(fits) {
+        let first = b.scroll.max(0) as usize;
+        // Only what fits on screen is copied: a folder can hold tens of thousands.
+        let rows: Vec<(usize, String, FileKind, Size)> =
+            b.rows.iter().enumerate().skip(first).take(fits).map(|(i, x)| (i, shown(&x.name), x.kind, x.size)).collect();
+        for (i, name, kind, size) in rows {
             let row = Rect::new(r.x - self.canvas.px(6.0), y, r.w + self.canvas.px(12.0), row_h);
             let radius = self.canvas.px(4.0);
             if sel == Some(i) {
@@ -1567,16 +2285,18 @@ impl App {
             };
             self.canvas.text(Rect::new(r.x + self.canvas.px(4.0), y, self.canvas.px(24.0), row_h), icon, Font::Icon, t.muted, false);
             let nw = r.w - size_w - self.canvas.px(56.0);
-            self.canvas.text(Rect::new(r.x + self.canvas.px(36.0), y, nw, row_h), name, Font::Body, t.text, false);
-            if *kind != FileKind::Dir {
-                let sr = Rect::new(size_r.x, y, size_w, row_h);
-                self.canvas.text_right(sr, &human(*size), Font::Small, t.muted);
+            self.canvas.text(Rect::new(r.x + self.canvas.px(36.0), y, nw, row_h), &name, Font::Body, t.text, false);
+            let sr = Rect::new(size_r.x, y, size_w, row_h);
+            match size {
+                Size::Pending => {}
+                Size::Known(n) => self.canvas.text_right(sr, &human(n), Font::Small, t.muted),
+                Size::Unreadable => self.canvas.text_right(sr, "Unreadable", Font::Small, t.bad),
             }
             self.region(row, Act::BrowseRow(i));
             y += row_h;
         }
         let x = area.right() - self.canvas.px(6.0);
-        self.scrollbar(x, list_top, bottom - list_top, first as i32, fits as i32, rows.len() as i32);
+        self.scrollbar(x, list_top, bottom - list_top, first as i32, fits as i32, total as i32);
     }
 
     /// A click at a point of the window.
@@ -1621,13 +2341,16 @@ impl App {
                 let back = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
                 let n = self.regions.len();
                 if n > 0 {
-                    let cur = self.focus.unwrap_or(if back { 0 } else { n - 1 });
-                    self.focus = Some(if back { (cur + n - 1) % n } else { (cur + 1) % n });
+                    let at = self.regions.iter().position(|r| self.focus.as_ref() == Some(&r.act));
+                    let cur = at.unwrap_or(if back { 0 } else { n - 1 });
+                    let next = if back { (cur + n - 1) % n } else { (cur + 1) % n };
+                    self.focus = Some(self.regions[next].act.clone());
                     self.invalidate();
                 }
             }
             VK_RETURN | VK_SPACE => {
-                if let Some(a) = self.focus.and_then(|i| self.regions.get(i)).map(|r| r.act.clone()) {
+                // Only what is still on screen can be pressed.
+                if let Some(a) = self.focus.clone().filter(|a| self.regions.iter().any(|r| r.act == *a)) {
                     self.act(a);
                 }
             }
@@ -1637,6 +2360,10 @@ impl App {
                 self.act(Act::Select(i));
             }
             VK_ESCAPE if self.unlocking.is_some() => self.act(Act::CancelUnlock),
+            VK_ESCAPE if self.opening.is_some() => {
+                self.close_browser();
+                self.invalidate();
+            }
             VK_ESCAPE if self.browser.is_some() => self.act(Act::CloseBrowser),
             _ => {}
         }
@@ -1660,24 +2387,40 @@ fn try_unlock(v: &Volume, passphrase: &[u8], job: u64, wanted: &AtomicU64) -> Op
     }))
 }
 
-/// Reads the browser's current directory: folders first, then by name.
-fn list_into(b: &mut Browser) {
-    b.selected = None;
-    b.scroll = 0;
-    b.rows.clear();
-    let Some(fs) = b.fs.clone() else { return };
-    let path = format!("/{}", b.path.join("/"));
-    let Ok(dir) = resolve(fs.as_ref(), &path) else { return };
-    let mut ents: Vec<DirEntry> = vec![];
-    let _ = fs.read_dir(dir, 0, &mut |_, e| {
-        ents.push(e);
-        true
+/// Whether two list entries are one volume: the same place holding the same thing.
+fn same_id(a: &Volume, b: &Volume) -> bool {
+    a.target == b.target && a.uuid == b.uuid
+}
+
+/// The rows of a folder, folders first and then by name, and why they may not be all of it.
+/// None once `wanted` says nobody is waiting any more.
+fn read_folder(fs: &dyn Filesystem, dir: Ino, max: usize, wanted: &dyn Fn() -> bool) -> Option<(Vec<Row>, Option<String>)> {
+    let (mut ents, mut more): (Vec<DirEntry>, bool) = (vec![], false);
+    let read = fs.read_dir(dir, 0, &mut |_, e| {
+        more = ents.len() == max;
+        if !more {
+            ents.push(e);
+        }
+        !more && wanted()
     });
-    for e in ents {
-        let (kind, size) = fs.stat(e.ino).map_or((e.kind, 0), |s| (s.kind, s.size));
-        b.rows.push(Row { name: String::from_utf8_lossy(&e.name).into_owned(), kind, size });
+    let problem = match read {
+        Err(e) if ents.is_empty() => Some(format!("This folder can't be read: {e}")),
+        Err(e) => Some(format!("Only part of this folder could be read, so items are missing: {e}")),
+        Ok(()) if more => Some(format!("Only {max} of the items here are shown. Exporting the folder includes the rest")),
+        Ok(()) => None,
+    };
+    let mut rows = Vec::with_capacity(ents.len());
+    for DirEntry { name, ino, mut kind } in ents {
+        if !wanted() {
+            return None;
+        }
+        if kind == FileKind::Unknown {
+            kind = fs.stat(ino).map_or(kind, |s| s.kind);
+        }
+        rows.push(Row { name, ino, kind, size: Size::Pending });
     }
-    b.rows.sort_by(|x, y| (x.kind != FileKind::Dir, &x.name).cmp(&(y.kind != FileKind::Dir, &y.name)));
+    rows.sort_by(|x, y| (x.kind != FileKind::Dir, &x.name).cmp(&(y.kind != FileKind::Dir, &y.name)));
+    wanted().then_some((rows, problem))
 }
 
 fn pick_folder(owner: HWND) -> Option<PathBuf> {
@@ -1696,8 +2439,7 @@ fn pick_folder(owner: HWND) -> Option<PathBuf> {
         let mut buf = [0u16; 1024];
         let ok = SHGetPathFromIDListW(list, buf.as_mut_ptr());
         windows_sys::Win32::System::Com::CoTaskMemFree(list as *const _);
-        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
-        (ok != 0).then(|| String::from_utf16_lossy(&buf[..n]).into())
+        (ok != 0).then(|| from_buf(&buf))
     }
 }
 
@@ -1825,7 +2567,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             if wp == TIMER_POLL {
-                a.refresh_status();
+                a.poll_status();
             } else {
                 a.poll_scrub();
             }
@@ -1940,39 +2682,8 @@ pub fn run() {
         let mut rc = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let pass = passphrase_field(hwnd, inst);
-        let app = Box::into_raw(Box::new(App {
-            hwnd,
-            canvas: Canvas::new(rc.right, rc.bottom, scale),
-            dark: system_dark(),
-            volumes: vec![],
-            mounts: vec![],
-            autos: vec![],
-            choices: vec![],
-            winfsp: true,
-            service: Service::Unknown,
-            selected: 0,
-            regions: vec![],
-            hover: None,
-            focus: None,
-            busy: Some("Starting…".into()),
-            banner: None,
-            browser: None,
-            scrub: None,
-            scanned: false,
-            side_scroll: 0,
-            side_max: 0,
-            detail_scroll: 0,
-            detail_max: 0,
-            unlocked: vec![],
-            unlocking: None,
-            unlock_job: Arc::default(),
-            unlock_began: None,
-            pass,
-            pass_rect: None,
-            pass_at: None,
-            pass_brush: None,
-            focus_pass: false,
-        }));
+        let canvas = Canvas::new(rc.right, rc.bottom, scale);
+        let app = Box::into_raw(Box::new(App::new(hwnd, canvas, system_dark(), pass, Host::real())));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         (*app).apply_title_bar();
         (*app).refresh_status();
@@ -2026,21 +2737,26 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     if scene == "empty" {
         volumes.clear();
     }
-    if scene == "locked" || scene == "unlocking" {
+    if matches!(scene, "locked" | "unlocking" | "unlocked") {
         let mut v = sample("", "LUKS2", 464 * GB, 0, false, &["LUKS2", "aes-xts-plain64", "512-bit key", "Argon2id"]);
         v.title = "Disk 0 · Partition 2".into();
         v.location = "Samsung SSD 970 EVO Plus".into();
         v.used = None;
         v.encrypted = true;
-        v.locked = true;
+        v.locked = scene != "unlocked";
+        if !v.locked {
+            (v.kind, v.label, v.used) = ("btrfs".into(), "omarchy".into(), Some(191 * GB));
+            v.features = vec!["free_space_tree".into(), "no_holes".into()];
+        }
         volumes.insert(0, v);
     }
-    let hwnd = null_mut();
-    let mounts = if scene == "mounted" {
+    // Every scene about a mount shows the same one, in different states.
+    let verify = matches!(scene, "verifying" | "verified" | "problems" | "lost");
+    let mounts = if verify || matches!(scene, "mounted" | "mounted-readonly") {
         vec![MountStatus {
             target: volumes[1].target.clone(),
             mount_point: "L:".into(),
-            read_only: false,
+            read_only: scene == "mounted-readonly" || !crate::host::SUPPORTS_WRITES,
             ro_reasons: vec![],
             notes: vec!["Journal recovered: 212 blocks replayed".into()],
             total_bytes: 238 * GB,
@@ -2054,70 +2770,82 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     } else {
         vec![]
     };
-    let browser = (scene == "browser").then(|| {
-        let row = |name: &str, kind, size| Row { name: name.into(), kind, size };
-        Browser {
-            fs: None,
-            target: volumes[0].target.clone(),
-            path: vec!["home".into(), "maya".into()],
-            rows: vec![
-                row("Documents", FileKind::Dir, 0),
-                row("Music", FileKind::Dir, 0),
-                row("Pictures", FileKind::Dir, 0),
-                row("projects", FileKind::Dir, 0),
-                row("backup-2026.tar.zst", FileKind::File, 8_400_000_000),
-                row("current-notes", FileKind::Symlink, 24),
-                row("notes.md", FileKind::File, 18_300),
-                row("thesis-final-v3.pdf", FileKind::File, 4_180_000),
-                row("vacation.mp4", FileKind::File, 2_210_000_000),
-            ],
-            scroll: 0,
-            selected: Some(7),
+    let browser = matches!(scene, "browser" | "partial" | "reading").then(|| {
+        let row = |name: &[u8], kind, size: u64| {
+            let size = if kind == FileKind::Dir { Size::Pending } else { Size::Known(size) };
+            Row { name: name.to_vec(), ino: Ino { tree: 0, id: 0 }, kind, size }
+        };
+        let mut b = Browser::new(None, &volumes[0]);
+        b.path = [b"home", b"maya"].map(|n| (n.to_vec(), Ino { tree: 0, id: 0 })).to_vec();
+        b.loading = scene == "reading";
+        if b.loading {
+            return b;
         }
+        b.rows = vec![
+            row(b"Documents", FileKind::Dir, 0),
+            row(b"Music", FileKind::Dir, 0),
+            row(b"Pictures", FileKind::Dir, 0),
+            row(b"projects", FileKind::Dir, 0),
+            row(b"backup-2026.tar.zst", FileKind::File, 8_400_000_000),
+            row(b"current-notes", FileKind::Symlink, 24),
+            row(b"notes.md", FileKind::File, 18_300),
+            row(b"thesis-final-v3.pdf", FileKind::File, 4_180_000),
+            row(b"vacation.mp4", FileKind::File, 2_210_000_000),
+        ];
+        if scene == "partial" {
+            b.rows.push(row(b"r\xE9sum\xE9.txt", FileKind::File, 9_120));
+            b.rows[4].size = Size::Unreadable;
+            b.problem = Some("Only part of this folder could be read, so items are missing: I/O error: device not ready".into());
+        } else {
+            b.selected = Some(7);
+        }
+        b
+    });
+    let scrub = verify.then(|| Watch {
+        target: volumes[1].target.clone(),
+        name: "fedora-root".into(),
+        point: "L:".into(),
+        lost: (scene == "lost").then(|| "the service didn't answer: the pipe has been ended".into()),
+        state: ScrubState {
+            job: 1,
+            running: scene == "verifying",
+            point: "L:".into(),
+            done: 31 * GB,
+            total: 82 * GB,
+            scanned_bytes: 164 * GB,
+            repaired: 2,
+            error_count: if scene == "problems" { 1204 } else { 0 },
+            errors: if scene == "problems" {
+                (0..6).map(|i| format!("data at {}: the checksum doesn't match on any copy", 1_048_576 * (i + 9))).collect()
+            } else {
+                vec![]
+            },
+        },
     });
     let n = volumes.len();
     let unlocking = (scene == "unlocking").then(|| volumes[0].target.clone());
-    App {
-        hwnd,
-        canvas: Canvas::new((width as f32 * scale) as i32, (height as f32 * scale) as i32, scale),
-        dark,
-        volumes,
-        mounts,
-        autos: vec![],
-        choices: vec![Choice::default(); n],
-        winfsp: scene != "setup",
-        service: if scene == "setup" { Service::Missing } else { Service::Ready },
-        selected: match scene {
-            "mounted" => 1,
-            "readonly" => 2,
-            _ => 0,
-        },
-        regions: vec![],
-        hover: None,
-        focus: None,
-        busy: match scene {
-            "busy" => Some("Mounting…".to_string()),
-            "unlocking" => Some("Unlocking… this takes a few seconds".to_string()),
-            _ => None,
-        },
-        banner: None,
-        browser,
-        scrub: None,
-        scanned: true,
-        side_scroll: 0,
-        side_max: 0,
-        detail_scroll: 0,
-        detail_max: 0,
-        unlocked: vec![],
-        unlocking,
-        unlock_job: Arc::default(),
-        unlock_began: None,
-        pass: null_mut(),
-        pass_rect: None,
-        pass_at: None,
-        pass_brush: None,
-        focus_pass: false,
-    }
+    let canvas = Canvas::new((width as f32 * scale) as i32, (height as f32 * scale) as i32, scale);
+    let mut a = App::new(null_mut(), canvas, dark, null_mut(), Host::none());
+    a.selected = match scene {
+        "readonly" => 2,
+        _ if !mounts.is_empty() => 1,
+        _ => 0,
+    };
+    a.volumes = volumes;
+    a.mounts = mounts;
+    a.choices = vec![Choice::default(); n];
+    a.host_available = !matches!(scene, "setup" | "feature");
+    a.service = if scene == "setup" { Service::Missing } else { Service::Ready };
+    a.busy = match scene {
+        "busy" => Some("Mounting…".to_string()),
+        "unlocking" => Some("Unlocking… this takes a few seconds".to_string()),
+        _ => None,
+    };
+    a.browser = browser;
+    a.scrub = scrub;
+    a.scanned = true;
+    a.unlocking = unlocking;
+    a
 }
 
 #[cfg(test)]
@@ -2207,12 +2935,7 @@ mod tests {
     /// The whole way from a passphrase to an open volume in the list, on an image cryptsetup made.
     #[test]
     fn a_real_volume_unlocks_only_for_the_attempt_still_wanted() {
-        use std::io::Read;
-        let packed = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/luks2-btrfs.img.gz")).unwrap();
-        let mut image = vec![];
-        flate2::read::GzDecoder::new(packed).read_to_end(&mut image).unwrap();
-        let path = std::env::temp_dir().join(format!("nixmount-gui-{}.img", std::process::id()));
-        std::fs::write(&path, image).unwrap();
+        let path = unpack("luks2-btrfs.img.gz", "unlock.img");
         let locked = volumes::describe_image(&path);
         assert!(locked.locked && locked.error.is_none());
 
@@ -2227,5 +2950,642 @@ mod tests {
         a.receive(Msg::Unlocked { job: 2, result });
         assert!(!a.volumes[0].locked && a.volumes[0].kind == "btrfs" && a.key_of(&locked.target).is_some());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The window with a host that can write, whatever this build has.
+    fn writable(scene: &str) -> App {
+        let mut a = staged(true, scene, 1000, 900, 1.0);
+        a.projected = false;
+        for m in &mut a.mounts {
+            m.read_only = scene == "mounted-readonly";
+        }
+        a
+    }
+
+    /// The window with a host that only projects volumes, whatever this build has.
+    fn projected(scene: &str) -> App {
+        let mut a = staged(true, scene, 1000, 900, 1.0);
+        a.projected = true;
+        for m in &mut a.mounts {
+            m.read_only = true;
+        }
+        a
+    }
+
+    #[test]
+    fn projected_volumes_never_ask_to_write() {
+        let mut a = projected("default");
+        let log = connect(&mut a, |_| Response::Ok);
+        a.host.ask = |_, _, _| panic!("asked about writing, which it can't do");
+        a.choices[0].write = true;
+        a.paint();
+        assert!(offers(&a, Act::Mount) && !offers(&a, Act::ToggleWrite));
+        // Not even a choice left over from somewhere asks the service to write.
+        a.act(Act::ToggleWrite);
+        assert!(!a.mount_request(&a.volumes[0], &a.choices[0]).write);
+        let seen = a.volumes.clone();
+        a.receive(Msg::Volumes(seen));
+        assert!(!a.choices[0].write);
+        a.act(Act::ToggleAuto);
+        pump(&mut a);
+        assert_eq!(log.lock().unwrap()[0]["SetAutomount"]["mount"]["write"], false);
+
+        let mut a = projected("mounted");
+        a.paint();
+        assert!(offers(&a, Act::Unmount) && offers(&a, Act::Scrub) && !offers(&a, Act::Snapshot));
+
+        let mut a = writable("default");
+        a.paint();
+        assert!(offers(&a, Act::ToggleWrite));
+    }
+
+    #[test]
+    fn projected_encrypted_volumes_are_browsed_and_never_mounted() {
+        let mut a = projected("unlocked");
+        let log = connect(&mut a, |_| Response::Ok);
+        a.paint();
+        assert!(offers(&a, Act::Browse) && !offers(&a, Act::Mount) && !offers(&a, Act::ToggleAuto) && !offers(&a, Act::PickLetter));
+        a.act(Act::Mount);
+        a.act(Act::ToggleAuto);
+        assert!(a.busy.is_none() && log.lock().unwrap().is_empty());
+        let mut a = writable("unlocked");
+        a.paint();
+        assert!(offers(&a, Act::Mount));
+    }
+
+    #[test]
+    fn a_missing_windows_feature_is_named_and_not_reinstalled() {
+        let mut a = projected("feature");
+        a.paint();
+        assert!(offers(&a, Act::WindowsFeatures) && !offers(&a, Act::Install) && !offers(&a, Act::Mount) && offers(&a, Act::Browse));
+        let mut a = writable("feature");
+        a.paint();
+        assert!(offers(&a, Act::Install) && !offers(&a, Act::WindowsFeatures));
+        let mut a = projected("setup");
+        a.paint();
+        assert!(offers(&a, Act::Install));
+    }
+
+    type Log = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    /// Gives `a` a service that notes what it is asked, and a user who says yes to everything.
+    fn connect(a: &mut App, reply: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Log {
+        let log = Log::default();
+        let notes = log.clone();
+        let call = move |r: &Request| {
+            notes.lock().unwrap().push(serde_json::to_value(r).unwrap());
+            Ok(reply(r))
+        };
+        a.host = Host { call: Arc::new(call), scan_disks: Vec::new, ask: |_, _, _| true };
+        log
+    }
+
+    /// Hands the window the next message from its workers. The limit only ends a hung test.
+    fn pump(a: &mut App) {
+        let m = a.inbox.1.recv_timeout(Duration::from_secs(60)).expect("a worker never answered");
+        a.receive(m);
+    }
+
+    /// Waits for the action under way. Status answers can come in between.
+    fn finish(a: &mut App) {
+        while a.busy.is_some() {
+            pump(a);
+        }
+    }
+
+    fn settle(a: &mut App) {
+        while a.browser.as_ref().is_none_or(|b| b.loading || b.rows.iter().any(|r| r.kind == FileKind::File && r.size == Size::Pending)) {
+            pump(a);
+        }
+    }
+
+    fn status(a: &App) -> Msg {
+        Msg::Status { mounts: a.mounts.clone(), autos: a.autos.clone(), host_available: true }
+    }
+
+    /// What the window says about verification for the volume on screen.
+    fn verdict(a: &App) -> Option<String> {
+        let v = a.current()?;
+        a.scrub_line(&v.kind, a.mount_of(v)?).map(|l| l.0)
+    }
+
+    /// Two mounted volumes, the second being verified as job 1.
+    fn verifying() -> App {
+        let mut a = staged(true, "verifying", 1000, 640, 1.0);
+        let mut other = a.mounts[0].clone();
+        other.target = a.volumes[0].target.clone();
+        other.mount_point = "M:".into();
+        a.mounts.push(other);
+        a
+    }
+
+    fn finished(job: u64, point: &str) -> ScrubState {
+        ScrubState { job, point: point.into(), scanned_bytes: 1 << 30, ..ScrubState::default() }
+    }
+
+    #[test]
+    fn a_verification_result_stays_with_its_volume() {
+        let mut a = verifying();
+        a.act(Act::Select(0));
+        // Another volume says what it waits for, and can't start a second pass meanwhile.
+        assert!(verdict(&a).unwrap().contains("fedora-root at L:"));
+        a.paint();
+        assert!(!offers(&a, Act::Scrub));
+        a.receive(Msg::Scrub { job: 1, result: Ok(finished(1, "L:")) });
+        assert_eq!(verdict(&a), None, "one volume's result showed for another");
+        a.paint();
+        assert!(offers(&a, Act::Scrub));
+        a.act(Act::Select(1));
+        assert!(verdict(&a).unwrap().starts_with("No checksum errors"));
+    }
+
+    #[test]
+    fn answers_about_other_passes_are_not_taken_for_this_one() {
+        // Late, about the pass before this one.
+        let mut a = verifying();
+        a.scrub.as_mut().unwrap().state.job = 2;
+        a.receive(Msg::Scrub { job: 1, result: Ok(finished(1, "L:")) });
+        assert!(a.scrub.as_ref().unwrap().running());
+        // Another pass replaced this one, the connection broke, or it names another letter.
+        for wrong in [Ok(finished(3, "L:")), Ok(finished(2, "M:")), Err("gone".into())] {
+            let mut a = verifying();
+            a.scrub.as_mut().unwrap().state.job = 2;
+            a.receive(Msg::Scrub { job: 2, result: wrong });
+            assert!(verdict(&a).unwrap().contains("outcome is unknown"));
+        }
+    }
+
+    #[test]
+    fn a_verification_result_goes_with_its_mount() {
+        // Detached, and something else mounted at the same letter.
+        let mut a = verifying();
+        a.receive(Msg::Scrub { job: 1, result: Ok(finished(1, "L:")) });
+        a.mounts.remove(0);
+        a.mounts[0].mount_point = "L:".into();
+        let now = status(&a);
+        a.receive(now);
+        assert!(a.scrub.is_none());
+        // The same volume mounted again between two looks: its counters started over.
+        let mut a = verifying();
+        a.receive(Msg::Scrub { job: 1, result: Ok(finished(1, "L:")) });
+        let now = status(&a);
+        a.receive(now);
+        assert!(a.scrub.is_some());
+        let mut mounts = a.mounts.clone();
+        mounts[0].reads = 3;
+        a.receive(Msg::Status { mounts, autos: vec![], host_available: true });
+        assert!(a.scrub.is_none());
+    }
+
+    #[test]
+    fn a_pass_that_never_started_leaves_nothing_running() {
+        let mut a = verifying();
+        a.scrub = None;
+        connect(&mut a, |_| Response::Error("a scrub is already running".into()));
+        a.act(Act::Scrub);
+        pump(&mut a);
+        assert!(a.scrub.is_none() && a.busy.is_none());
+        assert!(a.banner.as_ref().unwrap().1.contains("fedora-root: a scrub is already running"));
+
+        // Selecting another volume while it starts doesn't hand the pass to that one.
+        let mut a = verifying();
+        a.scrub = None;
+        connect(&mut a, |_| Response::Scrub(ScrubState { job: 7, running: true, point: "L:".into(), ..ScrubState::default() }));
+        a.act(Act::Scrub);
+        a.act(Act::Select(0));
+        pump(&mut a);
+        let w = a.scrub.as_ref().unwrap();
+        assert!(w.state.job == 7 && w.target == a.volumes[1].target && w.running());
+    }
+
+    #[test]
+    fn polls_never_pile_up_behind_a_slow_service() {
+        let mut a = verifying();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let log = connect(&mut a, move |r| {
+            let _ = gate.lock().unwrap().recv();
+            match r {
+                Request::Status => Response::Status { mounts: vec![], host_available: true, automount_uuids: vec![] },
+                _ => Response::Scrub(ScrubState { job: 1, running: true, point: "L:".into(), ..ScrubState::default() }),
+            }
+        });
+        for _ in 0..5 {
+            a.poll_scrub();
+            a.poll_status();
+        }
+        drop(release);
+        pump(&mut a);
+        pump(&mut a);
+        assert_eq!(log.lock().unwrap().len(), 2, "one question of each kind at a time");
+        // Answered, so it can be asked again.
+        assert!(!a.asking_scrub && !a.asking_status);
+    }
+
+    #[test]
+    fn a_status_from_before_the_last_change_is_asked_for_again() {
+        let mut a = staged(true, "mounted", 1000, 640, 1.0);
+        let old = status(&a);
+        connect(&mut a, |_| Response::Status { mounts: vec![], host_available: true, automount_uuids: vec![] });
+        // A poll is on its way when the unmount finishes.
+        a.asking_status = true;
+        a.receive(Msg::Done { note: None });
+        a.mounts.clear();
+        a.receive(old);
+        assert!(a.mounts.is_empty() && a.asking_status, "the old answer was believed");
+        pump(&mut a);
+        assert!(a.mounts.is_empty() && !a.asking_status);
+    }
+
+    #[test]
+    fn a_service_in_trouble_is_not_called_missing() {
+        let mut a = staged(true, "mounted", 1000, 640, 1.0);
+        a.receive(Msg::StatusFailed("The settings can't be read".into()));
+        a.paint();
+        assert!(!offers(&a, Act::Install) && a.banner.is_some() && a.mounts.len() == 1);
+        a.act(Act::Dismiss);
+        a.receive(Msg::StatusFailed("The settings can't be read".into()));
+        assert!(a.banner.is_none(), "dismissed, and the next poll brought it back");
+    }
+
+    #[test]
+    fn automatic_writing_needs_its_own_consent() {
+        let saved = |log: &Log| log.lock().unwrap().iter().find_map(|r| r.get("SetAutomount").cloned());
+        let write = Choice { write: true, ..Choice::default() };
+
+        let mut a = writable("default");
+        let log = connect(&mut a, |_| Response::Ok);
+        a.choices[0] = write.clone();
+        a.host.ask = |_, title, text| {
+            assert!(title.contains("Always") && title.contains("home") && text.contains("hibernated") && text.contains("without asking"));
+            false
+        };
+        a.act(Act::ToggleAuto);
+        assert!(a.busy.is_none() && saved(&log).is_none(), "saved without consent");
+
+        a.host.ask = |_, _, _| true;
+        a.act(Act::ToggleAuto);
+        finish(&mut a);
+        let mount = saved(&log).unwrap()["mount"].clone();
+        assert_eq!((&mount["write"], &mount["expected_uuid"]), (&true.into(), &a.volumes[0].uuid.clone().into()));
+
+        // Read-only needs no question.
+        a.host.ask = |_, _, _| panic!("asked about a read-only mount");
+        a.choices[0] = Choice::default();
+        a.act(Act::ToggleAuto);
+        finish(&mut a);
+        assert!(a.choices[0].saved && !a.choices[0].write);
+    }
+
+    /// With automatic mounting on, the options on screen and the saved ones can't drift apart.
+    #[test]
+    fn changing_options_updates_the_saved_mount_or_nothing() {
+        let mut a = writable("default");
+        a.autos = vec![a.volumes[0].uuid.clone()];
+        a.choices[0] = Choice { write: true, saved: true, letter: None };
+        connect(&mut a, |_| Response::Error("the disk is full".into()));
+        a.act(Act::ToggleWrite);
+        pump(&mut a);
+        assert!(a.choices[0].write && a.banner.as_ref().unwrap().1.contains("stays as it was"));
+
+        let log = connect(&mut a, |_| Response::Ok);
+        a.act(Act::ToggleWrite);
+        finish(&mut a);
+        assert!(!a.choices[0].write && a.choices[0].saved);
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|r| r["SetAutomount"]["mount"]["write"] == false));
+    }
+
+    #[test]
+    fn options_and_selection_follow_the_volume_and_not_its_place() {
+        let mut a = writable("default");
+        for (i, v) in a.volumes.iter_mut().enumerate() {
+            v.uuid = format!("uuid-{i}");
+        }
+        a.choices[1] = Choice { write: true, letter: Some('Q'), saved: false };
+        a.selected = 1;
+        // The same disks in another order.
+        let mut next = a.volumes.clone();
+        next.reverse();
+        next.swap(0, 1);
+        a.receive(Msg::Volumes(next.clone()));
+        assert_eq!((a.selected, a.volumes[a.selected].uuid.as_str()), (0, "uuid-1"));
+        assert!(a.choices[0].write && a.choices[0].letter == Some('Q'));
+        // Another disk took that number. It gets neither the write consent nor the letter.
+        next[0].uuid = "somebody-else".into();
+        a.receive(Msg::Volumes(next));
+        assert_eq!(a.choices[0], Choice::default());
+    }
+
+    #[test]
+    fn a_key_is_dropped_when_another_disk_takes_the_place() {
+        let mut a = unlocking();
+        a.projected = false;
+        a.volumes[0].uuid = "header".into();
+        let locked = a.volumes[0].clone();
+        let done = {
+            let mut open = locked.clone();
+            (open.locked, open.uuid) = (false, "inside".into());
+            Msg::Unlocked { job: 0, result: Ok((luks::Key::from_bytes(vec![7; 64]), Box::new(open))) }
+        };
+        a.receive(done);
+        a.choices[0].write = true;
+        assert_eq!(a.mount_request(&a.volumes[0], &a.choices[0]).expected_uuid.as_deref(), Some("inside"));
+        assert_eq!(a.mount_request(&locked, &a.choices[0]).expected_uuid, None);
+        // A scan sees the header again, and that is still the volume unlocked here.
+        a.receive(Msg::Volumes(vec![locked.clone()]));
+        assert!(!a.volumes[0].locked && a.choices[0].write && a.unlocked.len() == 1);
+        let other = Volume { uuid: "another header".into(), ..locked };
+        a.receive(Msg::Volumes(vec![other]));
+        assert!(a.volumes[0].locked && !a.choices[0].write && a.unlocked.is_empty());
+    }
+
+    #[test]
+    fn a_read_only_mount_offers_no_snapshots() {
+        let delete = || Act::DeleteSubvolume("@home".into());
+        let mut a = writable("mounted");
+        a.paint();
+        assert!(offers(&a, Act::Snapshot) && offers(&a, delete()));
+
+        let mut a = writable("mounted-readonly");
+        let log = connect(&mut a, |_| Response::Ok);
+        a.paint();
+        assert!(offers(&a, Act::Unmount) && !offers(&a, Act::Snapshot) && !offers(&a, delete()));
+        a.act(Act::Snapshot);
+        a.act(delete());
+        assert!(a.busy.is_none() && log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_says_what_it_leaves_out() {
+        let a = staged(true, "mounted", 1000, 640, 1.0);
+        let (_, text) = snapshot_scope("fedora-root", &a.mounts[0]);
+        for part in ["fedora-root", "L:", "@home", "isn't a backup"] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_verification_report_counts_errors_it_has_no_text_for() {
+        let mut s = finished(1, "L:");
+        assert!(!scrub_report("btrfs", &s).1);
+        // ext checks its own structures, so it must not claim to have verified file contents.
+        assert!(!scrub_report("ext4", &s).0.contains("1.0 GB"));
+        s.error_count = 1204;
+        let (text, bad) = scrub_report("btrfs", &s);
+        assert!(bad && text.starts_with("1204 problems"), "{text}");
+        s.errors = vec!["tree block 5".into()];
+        assert!(scrub_report("btrfs", &s).0.ends_with("tree block 5\n…and 1203 more"));
+        // A service that only sends messages is still believed.
+        s.error_count = 0;
+        assert!(scrub_report("btrfs", &s).1);
+        s = ScrubState { running: true, done: 150, total: 100, ..ScrubState::default() };
+        assert_eq!(scrub_report("btrfs", &s).0, "Verifying… 99%");
+    }
+
+    #[test]
+    fn names_that_differ_look_different() {
+        assert_eq!(shown("ünï çödé 👩‍💻.txt".as_bytes()), "ünï çödé 👩‍💻.txt");
+        let names: [&[u8]; 8] = [
+            b"caf\xE9", b"caf\xEA", "caf\u{FFFD}".as_bytes(), "\u{FFFD}[E9]".as_bytes(), b"\xE9",
+            "a\u{202E}b".as_bytes(), "a\u{200B}b".as_bytes(), b"a\nb",
+        ];
+        for (i, a) in names.iter().enumerate() {
+            assert!(names[..i].iter().all(|b| shown(a) != shown(b)));
+            assert!(!shown(a).contains(['\u{202E}', '\u{200B}', '\n']));
+        }
+    }
+
+    /// A folder of `files` whose listing can fail part way, and nothing else.
+    struct Folder {
+        files: Vec<(&'static [u8], FileKind)>,
+        fails: bool,
+    }
+
+    impl Filesystem for Folder {
+        fn info(&self) -> fscore::VolumeInfo {
+            fscore::VolumeInfo::default()
+        }
+        fn root(&self) -> Ino {
+            Ino { tree: 0, id: 0 }
+        }
+        fn read_dir(&self, dir: Ino, _: u64, out: &mut dyn FnMut(u64, DirEntry) -> bool) -> fscore::Result<()> {
+            assert!(dir.id < 100, "a crash inside the engine");
+            for (i, (name, kind)) in self.files.iter().enumerate() {
+                let e = DirEntry { name: name.to_vec(), ino: Ino { tree: 0, id: i as u64 + 1 }, kind: *kind };
+                if !out(i as u64 + 1, e) {
+                    return Ok(());
+                }
+            }
+            if self.fails { Err(fscore::FsError::Corrupt("bad block".into())) } else { Ok(()) }
+        }
+        fn stat(&self, _: Ino) -> fscore::Result<fscore::Stat> {
+            Err(fscore::FsError::Corrupt("bad inode".into()))
+        }
+        fn lookup(&self, _: Ino, _: &[u8]) -> fscore::Result<Ino> {
+            unreachable!("the browser goes by inode")
+        }
+        fn read(&self, _: Ino, _: u64, _: &mut [u8]) -> fscore::Result<usize> {
+            unreachable!()
+        }
+        fn read_link(&self, _: Ino) -> fscore::Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn list_xattrs(&self, _: Ino) -> fscore::Result<Vec<Vec<u8>>> {
+            unreachable!()
+        }
+        fn get_xattr(&self, _: Ino, _: &[u8]) -> fscore::Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn create(&self, _: Ino, _: &[u8], _: fscore::NewNode, _: fscore::Owner) -> fscore::Result<Ino> {
+            unreachable!()
+        }
+        fn link(&self, _: Ino, _: Ino, _: &[u8]) -> fscore::Result<()> {
+            unreachable!()
+        }
+        fn unlink(&self, _: Ino, _: &[u8]) -> fscore::Result<()> {
+            unreachable!()
+        }
+        fn rmdir(&self, _: Ino, _: &[u8]) -> fscore::Result<()> {
+            unreachable!()
+        }
+        fn rename(&self, _: Ino, _: &[u8], _: Ino, _: &[u8], _: bool) -> fscore::Result<()> {
+            unreachable!()
+        }
+        fn write(&self, _: Ino, _: u64, _: &[u8]) -> fscore::Result<usize> {
+            unreachable!()
+        }
+        fn set_attr(&self, _: Ino, _: &fscore::SetAttr) -> fscore::Result<fscore::Stat> {
+            unreachable!()
+        }
+        fn sync(&self) -> fscore::Result<()> {
+            unreachable!()
+        }
+        fn unmount(&self) -> fscore::Result<()> {
+            unreachable!()
+        }
+    }
+
+    /// The window with `f` open in its browser and the root being read.
+    fn browsing(f: Folder) -> App {
+        let mut a = staged(true, "default", 1000, 640, 1.0);
+        let b = Browser::new(Some(Arc::new(f)), &a.volumes[0]);
+        let job = a.browse_job.load(Relaxed);
+        a.receive(Msg::Opened { job, result: Ok(Box::new(b)) });
+        a
+    }
+
+    #[test]
+    fn a_folder_that_fails_to_read_is_not_an_empty_one() {
+        let mut a = browsing(Folder { files: vec![], fails: true });
+        assert!(a.browser.as_ref().unwrap().loading);
+        settle(&mut a);
+        assert!(a.browser.as_ref().unwrap().problem.as_ref().unwrap().contains("can't be read"));
+
+        let mut a = browsing(Folder { files: vec![(b"b", FileKind::File), (b"a", FileKind::File), (b"z", FileKind::Dir)], fails: true });
+        settle(&mut a);
+        let b = a.browser.as_ref().unwrap();
+        assert!(b.problem.as_ref().unwrap().contains("Only part"));
+        assert_eq!(b.rows.iter().map(|r| r.name.as_slice()).collect::<Vec<_>>(), [b"z", b"a", b"b"]);
+        assert_eq!(b.rows[1].size, Size::Unreadable);
+
+        let mut a = browsing(Folder { files: vec![], fails: false });
+        settle(&mut a);
+        assert!(a.browser.as_ref().unwrap().problem.is_none());
+    }
+
+    #[test]
+    fn a_huge_folder_is_cut_short_and_says_so() {
+        let f = Folder { files: vec![(b"a", FileKind::File), (b"b", FileKind::File), (b"c", FileKind::File)], fails: false };
+        let (rows, problem) = read_folder(&f, f.root(), 2, &|| true).unwrap();
+        assert!(rows.len() == 2 && problem.unwrap().contains("Only 2"));
+        let (rows, problem) = read_folder(&f, f.root(), 3, &|| true).unwrap();
+        assert!(rows.len() == 3 && problem.is_none());
+        assert!(read_folder(&f, f.root(), 3, &|| false).is_none(), "read on for nobody");
+    }
+
+    #[test]
+    fn a_crash_while_reading_a_folder_ends_the_wait() {
+        let mut a = browsing(Folder { files: vec![], fails: false });
+        settle(&mut a);
+        a.browser.as_mut().unwrap().path.push((b"bad".to_vec(), Ino { tree: 0, id: 100 }));
+        a.list();
+        settle(&mut a);
+        assert!(a.browser.as_ref().unwrap().problem.as_ref().unwrap().contains(CRASHED));
+        // And there is a way back out.
+        a.act(Act::BrowseUp);
+        settle(&mut a);
+        assert!(a.browser.as_ref().unwrap().problem.is_none());
+    }
+
+    #[test]
+    fn late_folders_do_not_land_in_the_wrong_place() {
+        let dir = |n: &[u8]| Row { name: n.to_vec(), ino: Ino { tree: 0, id: 1 }, kind: FileKind::Dir, size: Size::Pending };
+        let mut a = browsing(Folder { files: vec![(b"sub", FileKind::Dir)], fails: false });
+        let old = a.browse_job.load(Relaxed);
+        settle(&mut a);
+        a.act(Act::BrowseRow(0));
+        a.act(Act::BrowseRow(0));
+        assert_eq!(a.browser.as_ref().unwrap().path.len(), 1);
+        a.receive(Msg::Listed { job: old, rows: vec![dir(b"late")], problem: None });
+        let b = a.browser.as_ref().unwrap();
+        assert!(b.loading && b.rows.is_empty());
+        // Nor does a volume that took too long to open replace the one chosen since.
+        a.act(Act::CloseBrowser);
+        a.busy = Some("Opening…".into());
+        a.opening = Some(a.volumes[0].target.clone());
+        let job = a.browse_job.load(Relaxed);
+        a.act(Act::Select(1));
+        assert!(a.busy.is_none() && a.opening.is_none());
+        a.busy = Some("Mounting…".into());
+        let b = Browser::new(None, &a.volumes[0]);
+        a.receive(Msg::Opened { job, result: Ok(Box::new(b)) });
+        assert!(a.browser.is_none() && a.busy.is_some());
+    }
+
+    #[test]
+    fn links_are_refused_before_asking_where_to_put_them() {
+        let mut a = browsing(Folder { files: vec![(b"link", FileKind::Symlink)], fails: false });
+        while a.browser.as_ref().unwrap().loading {
+            pump(&mut a);
+        }
+        a.act(Act::BrowseRow(0));
+        assert!(a.export_source().is_err_and(|e| e.contains("link")));
+    }
+
+    /// Unpacks a fixture image to a file of its own.
+    fn unpack(fixture: &str, name: &str) -> PathBuf {
+        use std::io::Read;
+        let packed = std::fs::File::open(format!("{}/../tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut image = vec![];
+        flate2::read::GzDecoder::new(packed).read_to_end(&mut image).unwrap();
+        let path = std::env::temp_dir().join(format!("nixmount-gui-{}-{name}", std::process::id()));
+        std::fs::write(&path, image).unwrap();
+        path
+    }
+
+    /// Two folders whose names are different bytes but the same text once made into a string.
+    #[test]
+    fn folders_that_read_the_same_open_and_export_apart() {
+        let path = unpack("ext4-default.img.gz", "names.img");
+        let target = Target::Image { path: path.clone(), partition: None };
+        let names: [&[u8]; 2] = [b"caf\xE9", b"caf\xEA"];
+        let fs = volumes::open(&target, MountOpts { write: true, cache_bytes: 0 }, None).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let own = |mode| fscore::Owner { mode, uid: 0, gid: 0 };
+            let dir = fs.create(fs.root(), name, fscore::NewNode::Dir, own(0o755)).unwrap();
+            let file = fs.create(dir, b"who", fscore::NewNode::File, own(0o644)).unwrap();
+            fs.write(file, 0, &vec![b'0' + i as u8; i + 1]).unwrap();
+        }
+        fs.unmount().unwrap();
+        drop(fs);
+
+        let mut a = staged(true, "default", 1000, 640, 1.0);
+        a.volumes[0] = volumes::describe_image(&path);
+        let out = std::env::temp_dir().join(format!("nixmount-gui-{}-out", std::process::id()));
+        std::fs::create_dir(&out).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            a.act(Act::Browse);
+            settle(&mut a);
+            let at = a.browser.as_ref().unwrap().rows.iter().position(|r| r.name == *name).unwrap();
+            a.act(Act::BrowseRow(at));
+            let (fs, ino, leaf) = a.export_source().unwrap();
+            a.act(Act::BrowseRow(at));
+            settle(&mut a);
+            assert_eq!(a.browser.as_ref().unwrap().rows[0].size, Size::Known(i as u64 + 1));
+            a.export_to(fs, ino, &leaf, &out);
+            finish(&mut a);
+            assert!(a.banner.as_ref().is_some_and(|b| !b.0), "{:?}", a.banner);
+            a.act(Act::CloseBrowser);
+        }
+        let mut got: Vec<Vec<u8>> =
+            std::fs::read_dir(&out).unwrap().map(|d| std::fs::read(d.unwrap().path().join("who")).unwrap()).collect();
+        got.sort();
+        assert_eq!(got, [b"0".to_vec(), b"11".to_vec()]);
+
+        // A different volume in the same place is refused, not opened.
+        a.volumes[0].uuid = "what was there before".into();
+        a.act(Act::Browse);
+        finish(&mut a);
+        assert!(a.browser.is_none() && a.banner.as_ref().unwrap().1.contains("different volume"));
+        drop(a);
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Something arriving in the background must not change what Enter is about to do.
+    #[test]
+    fn the_keyboard_stays_on_what_it_was_put_on() {
+        let mut a = staged(true, "default", 1000, 640, 1.0);
+        a.paint();
+        a.focus = Some(Act::Mount);
+        // Mounted from elsewhere: where Mount was there are other buttons now.
+        let log = connect(&mut a, |_| Response::Ok);
+        let mounts = staged(true, "mounted", 1000, 640, 1.0).mounts;
+        a.mounts = mounts;
+        a.mounts[0].target = a.volumes[0].target.clone();
+        a.paint();
+        a.key(VK_RETURN);
+        assert!(a.busy.is_none() && log.lock().unwrap().is_empty());
     }
 }

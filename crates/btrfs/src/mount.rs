@@ -9,6 +9,7 @@ use sha2::Sha256;
 pub const SB_OFFSETS: [u64; 3] = [0x1_0000, 0x400_0000, 0x40_0000_0000];
 pub const SB_SIZE: usize = 4096;
 const MAGIC: &[u8; 8] = b"_BHRfS_M";
+const SB_ERROR: u64 = 1 << 2;
 
 pub const IN_MIXED_BACKREF: u64 = 1 << 0;
 pub const IN_DEFAULT_SUBVOL: u64 = 1 << 1;
@@ -111,6 +112,7 @@ pub fn group_devices(dev: &dyn BlockDev) -> Result<([u8; 16], u64, u64)> {
 
 pub struct Btrfs {
     pub(crate) fs: Shared,
+    pub(crate) gate: fscore::ScrubGate,
 }
 
 fn feature_names(incompat: u64, ro: u64) -> Vec<String> {
@@ -181,6 +183,7 @@ impl Btrfs {
             reasons.push(format!("Degraded: {} of {} devices are present", devs.len(), sb.u64_at(0x88)));
         }
         let cache_bytes = if opts.cache_bytes == 0 { 32 << 20 } else { opts.cache_bytes };
+        let (root_tree, chunk_tree) = Root::from_super(&sb);
         let mut fs = Fs {
             devs,
             cache: BlockCache::new(cache_bytes, nodesize),
@@ -190,8 +193,8 @@ impl Btrfs {
             csum_size,
             fsid: tree_id,
             chunks: BTreeMap::new(),
-            root_tree: Root { bytenr: sb.u64_at(0x50), level: sb.u8_at(0xC6) },
-            chunk_tree: Root { bytenr: sb.u64_at(0x58), level: sb.u8_at(0xC7) },
+            root_tree,
+            chunk_tree,
             default_subvol: FS_TREE,
             read_only: true,
             ro_reasons: vec![],
@@ -229,8 +232,13 @@ impl Btrfs {
         if fs.chunks.values().any(|c| c.ty & (RAID5 | RAID6) != 0) {
             reasons.push("RAID5 and RAID6 stay read-only here, because a crash during a write can lose data".into());
         }
-        if fs.root_item(QUOTA_TREE).is_ok() {
-            reasons.push("Quotas are on, and writing would leave them out of date".into());
+        match fs.has_tree(QUOTA_TREE) {
+            Ok(true) => reasons.push("Quotas are on, and writing would leave them out of date".into()),
+            Ok(false) => {}
+            Err(e) => reasons.push(format!("The list of trees can't be read in full: {e}")),
+        }
+        if let Err(e) = fs.unfinished_work(&mut reasons) {
+            reasons.push(format!("Pending maintenance can't be ruled out: {e}"));
         }
         if opts.write && fs.devs.values().any(|d| !d.writable()) {
             reasons.push("A device was opened read-only".into());
@@ -240,11 +248,37 @@ impl Btrfs {
         if !fs.read_only {
             fs.begin_writes()?;
         }
-        Ok(Btrfs { fs: RwLock::new(fs) })
+        Ok(Btrfs { fs: RwLock::new(fs), gate: Default::default() })
     }
 }
 
 impl Fs {
+    /// Finds jobs Linux left half done. Each one adds rules about where blocks may go that
+    /// this engine doesn't follow, so writing has to wait until Linux finishes or cancels it.
+    fn unfinished_work(&self, reasons: &mut Vec<String>) -> Result<()> {
+        // Bit 0 only says the superblock was written. The others mark recorded errors, seed
+        // devices, metadata dumps and interrupted conversions.
+        let flags = self.sb.u64_at(0x38) & !1;
+        if flags & SB_ERROR != 0 {
+            reasons.push("The filesystem has recorded errors. Run btrfs check in Linux first".into());
+        }
+        if flags & !SB_ERROR != 0 {
+            reasons.push(format!("The superblock is marked as a special state ({:#x})", flags & !SB_ERROR));
+        }
+        let balance = Key::new(BALANCE_OBJECTID, K_BALANCE, 0);
+        if self.get(self.root_tree, balance)?.is_some() || self.has_tree(RELOC_TREE)? {
+            reasons.push("A balance is unfinished. Finish or cancel it in Linux first".into());
+        }
+        let replace = self.get(self.tree(DEV_TREE)?, Key::new(0, K_DEV_REPLACE, 0))?;
+        if let Some(item) = replace {
+            // Never started, finished and cancelled are the states that leave nothing to do.
+            if item.len() < 40 || !matches!(item.u64_at(32), 0 | 2 | 3) {
+                reasons.push("A device replace is unfinished. Finish or cancel it in Linux first".into());
+            }
+        }
+        Ok(())
+    }
+
     fn load_sys_chunks(&mut self) -> Result<()> {
         let size = (self.sb.u32_at(0xA0) as usize).min(2048);
         let array = self.sb[0x32B..0x32B + size].to_vec();
@@ -333,4 +367,60 @@ impl Fs {
 /// CRC-32C of a little-endian u64, the building block of extent ref hashes.
 pub fn crc_le(seed: u32, v: u64) -> u32 {
     crc32c_raw(seed, &v.to_le_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fscore::{Filesystem, LeMut, MemDev};
+    use std::io::Read;
+
+    #[test]
+    fn unfinished_linux_jobs_block_writing_but_not_reading() -> Result<()> {
+        let mut image = vec![];
+        flate2::read::GzDecoder::new(
+            include_bytes!("../../../tests/fixtures/btrfs-default.img.gz").as_slice(),
+        )
+        .read_to_end(&mut image)?;
+        let replace = |state: u64| {
+            let mut item = vec![0; 80];
+            item.put_u64(32, state);
+            (DEV_TREE, Key::new(0, K_DEV_REPLACE, 0), item)
+        };
+        let balance = (ROOT_TREE, Key::new(BALANCE_OBJECTID, K_BALANCE, 0), vec![0; 448]);
+        let reloc = (ROOT_TREE, Key::new(RELOC_TREE, K_ROOT_ITEM, FS_TREE), vec![0; 439]);
+        for (item, flags, why) in [
+            (replace(2), 1, ""),
+            (replace(3), 1, ""),
+            (replace(1), 1, "device replace"),
+            (replace(4), 1, "device replace"),
+            (balance, 1, "balance"),
+            (reloc, 1, "balance"),
+            (replace(0), 1 | SB_ERROR, "recorded errors"),
+            (replace(0), 1 | 1 << 32, "special state"),
+        ] {
+            let dev = Arc::new(MemDev::new(image.clone()));
+            let open = || Btrfs::open(vec![dev.clone()], MountOpts { write: true, cache_bytes: 0 });
+            let fs = open()?;
+            {
+                let mut f = fs.fs.write().unwrap();
+                assert!(!f.read_only, "{:?}", f.ro_reasons);
+                f.put_item(item.0, item.1, &item.2)?;
+                f.sb.put_u64(0x38, flags);
+                f.commit()?;
+            }
+            drop(fs);
+            let before = dev.snapshot();
+            let fs = open()?;
+            let info = fs.info();
+            assert_eq!(info.read_only, !why.is_empty(), "{:?}", info.ro_reasons);
+            if !why.is_empty() {
+                assert!(matches!(&info.ro_reasons[..], [r] if r.contains(why)), "{:?}", info.ro_reasons);
+                fscore::testkit::walk(&fs)?;
+                fs.unmount()?;
+                assert!(dev.snapshot() == before);
+            }
+        }
+        Ok(())
+    }
 }

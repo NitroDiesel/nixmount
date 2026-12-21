@@ -10,13 +10,18 @@ mod config;
 #[cfg(windows)]
 mod disk;
 #[cfg(windows)]
+mod driver;
+#[cfg(windows)]
 mod gui;
 #[cfg(windows)]
 mod install;
+#[cfg(any(windows, test))]
+mod import;
 #[cfg(windows)]
 mod ipc;
 #[cfg(windows)]
 mod mounts;
+#[cfg(any(windows, test))]
 mod names;
 #[cfg(all(windows, test))]
 mod rehearse;
@@ -25,7 +30,8 @@ mod service;
 #[cfg(windows)]
 mod volumes;
 #[cfg(windows)]
-mod winfsp;
+#[path = "projected.rs"]
+mod host;
 
 /// A string as NUL-terminated UTF-16, the form Windows takes.
 #[cfg(windows)]

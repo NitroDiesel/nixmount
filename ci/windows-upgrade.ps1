@@ -1,6 +1,9 @@
-# Installs the last release, gives it a remembered read-write mount, then installs the new
-# build over it while that mount is open. Settings, the mount and the files must come through.
+# Read-only service upgrade or reinstall on a fresh CI VM with ProjFS enabled.
 param([string]$Old, [string]$New, [string]$Out)
+if (Get-Service NixMount -ErrorAction SilentlyContinue) { throw 'NixMount already installed' }
+if (Test-Path 'J:\') { throw 'Drive J is occupied' }
+if (Test-Path "$env:ProgramFiles\NixMount") { throw 'Existing program directory' }
+if (Test-Path "$env:ProgramData\NixMount") { throw 'Existing settings' }
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -40,10 +43,11 @@ $dst.Close(); $gz.Close(); $src.Close()
 try {
     Run $Old install
     "upgrading from " + (Get-ItemProperty $arp).DisplayVersion + " to $version"
-    Run $Old automount on $image 'J:' --rw
-    Run $Old mount $image 'J:' --rw
-    Check 'the last release serves the image' (Wait-For { Test-Path 'J:\hello.txt' })
-    Set-Content 'J:\before-upgrade.txt' 'written before the upgrade'
+    $sourceHash = (Get-FileHash $image).Hash
+    Run $Old mount $image 'J:'
+    Run $Old automount on $image 'J:'
+    Check 'the initial install serves the image' (Wait-For { Test-Path 'J:\hello.txt' })
+    $hello = Get-Content 'J:\hello.txt' -Raw
     $before = Get-Content (@($settings, $oldSettings) | Where-Object { Test-Path $_ } | Select-Object -First 1) -Raw
 
     Run $New install
@@ -54,15 +58,13 @@ try {
     Check 'the service is running' ((Get-Service NixMount).Status -eq 'Running')
     Check 'the installed program is the new one' ((Get-FileHash "$env:ProgramFiles\NixMount\nixmount.exe").Hash -eq (Get-FileHash $New).Hash)
     Check 'the remembered volume came back by itself' (Wait-For { Test-Path 'J:\hello.txt' })
-    Check 'a file written before the upgrade survived it' ((Get-Content 'J:\before-upgrade.txt') -eq 'written before the upgrade')
-    Set-Content 'J:\after-upgrade.txt' 'written by the new version'
-    Check 'the new version can write' ((Get-Content 'J:\after-upgrade.txt') -eq 'written by the new version')
+    Check 'file reads match after upgrade' ((Get-Content 'J:\hello.txt' -Raw) -eq $hello)
     Run $New unmount 'J:'
     Run $New automount off $image
+    Check 'reinstallation left the image unchanged' ((Get-FileHash $image).Hash -eq $sourceHash)
 } finally {
     $ErrorActionPreference = 'Continue'
     & $New uninstall 2>&1 | Out-Host
 }
 Check 'uninstall removed the program' (-not (Test-Path "$env:ProgramFiles\NixMount"))
-Check 'uninstall removed the driver' (-not (Test-Path "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll"))
 if ($failed) { throw "$failed checks failed" }

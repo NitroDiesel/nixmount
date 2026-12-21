@@ -4,23 +4,41 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    runs-on: windows-2022
-    timeout-minutes: 30
+  checks:
+    uses: ./.github/workflows/ci.yml
+  audit:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p nixmount
-      - name: Publish
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+      - run: cargo audit --file driver/Cargo.lock
+  publish:
+    needs: [checks, audit]
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nixmount-native-x64
+          path: native
+      - name: Publish the tested binaries
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Copy-Item target/release/nixmount.exe NixMount-Setup.exe
-          # A Unix line ending, or sha256sum -c rejects the file.
-          (Get-FileHash NixMount-Setup.exe -Algorithm SHA256).Hash.ToLower() + "  NixMount-Setup.exe`n" |
-              Set-Content -NoNewline NixMount-Setup.exe.sha256
-          gh release create $env:GITHUB_REF_NAME NixMount-Setup.exe NixMount-Setup.exe.sha256 --generate-notes
+          Copy-Item native/nixmount.exe NixMount-Setup.exe
+          Copy-Item native/nixmount-image.exe nixmount-image.exe
+          $version = (Get-Item NixMount-Setup.exe).VersionInfo.ProductVersion
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Installer version does not match the tag" }
+          $files = @("NixMount-Setup.exe", "nixmount-image.exe")
+          foreach ($file in $files) {
+            (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() + "  $file`n" |
+              Set-Content -NoNewline "$file.sha256"
+          }
+          $assets = $files + @($files | ForEach-Object { "$_.sha256" })
+          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY @assets --verify-tag --title "NixMount $version" --generate-notes

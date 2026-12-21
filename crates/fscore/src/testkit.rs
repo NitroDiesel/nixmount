@@ -1,5 +1,8 @@
 //! Test tools shared by the engines: a reference model driven by random operations, and
 //! a device that simulates power loss. Built only with the `testkit` feature.
+#[cfg(windows)]
+pub mod large;
+
 use crate::dev::BlockDev;
 use crate::vfs::*;
 use std::collections::BTreeMap;
