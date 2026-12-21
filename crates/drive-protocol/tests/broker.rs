@@ -224,3 +224,100 @@ fn reject_bad_names_kinds_truncated_pages_and_unusable_handles() {
         assert!(Expected::for_request(&req).unwrap().decode(&bad).is_none());
     }
 }
+
+#[test]
+fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
+    use nixmount_protocol::reply::MAX_WRITE;
+    let mut q = Broker::new();
+    let session = connect(&mut q, 7);
+    let data = vec![0x55; MAX_WRITE + 1];
+    let write = Request {
+        session,
+        sequence: 1,
+        handle: 2,
+        op: Op::Write,
+        offset: 8192,
+        length: MAX_WRITE as u32,
+        data: &data[..MAX_WRITE],
+    };
+    let mut frame = [0; FRAME];
+    assert_eq!(write.encode(&mut frame), Some(FRAME));
+    assert_eq!(q.control(7, LAB_POST, &frame, 0), Err(Unsupported));
+    assert_eq!(q.post_view(&write, false).unwrap_err(), Unsupported);
+    for bad in [
+        Request {
+            handle: ROOT,
+            ..write
+        },
+        Request {
+            data: &data,
+            length: data.len() as u32,
+            ..write
+        },
+        Request {
+            offset: i64::MAX as u64,
+            ..write
+        },
+        Request {
+            session: session + 1,
+            ..write
+        },
+        Request {
+            sequence: 2,
+            ..write
+        },
+    ] {
+        assert!(q.post_view(&bad, true).is_err());
+    }
+    let expected = q.post_view(&write, true).unwrap();
+    assert_eq!(
+        q.control(7, FETCH, &session.to_le_bytes(), FRAME).unwrap(),
+        frame
+    );
+    let mut answer = [0; HEADER + 1];
+    for (status, value, len) in [
+        (Status::Ok, 0, HEADER),
+        (Status::Ok, MAX_WRITE as u64 + 1, HEADER),
+        (Status::Ok, 1, HEADER + 1),
+        (Status::Io, 1, HEADER),
+    ] {
+        expected.header(&mut answer, status, value).unwrap();
+        assert_eq!(q.control(7, ANSWER, &answer[..len], 0), Err(Invalid));
+    }
+    expected
+        .header(&mut answer, Status::Ok, MAX_WRITE as u64)
+        .unwrap();
+    q.control(7, ANSWER, &answer[..HEADER], 0).unwrap();
+    assert_eq!(
+        expected
+            .decode(q.take(session, 1, FRAME).unwrap())
+            .unwrap()
+            .value,
+        MAX_WRITE as u64
+    );
+    assert_eq!(q.post_view(&write, true).unwrap_err(), Stale);
+    q.cleanup(7);
+    assert_eq!(q.post_view(&write, true).unwrap_err(), Denied);
+}
+
+#[test]
+fn view_metadata_is_exact_and_rejects_unusable_identity() {
+    use nixmount_protocol::reply::{FileInfo, FILE};
+    let info = FileInfo {
+        kind: FILE,
+        links: 2,
+        object: 3,
+        allocated: 4096,
+        times: [4, 5, 6, 7],
+    };
+    let good = info.encode();
+    assert_eq!(FileInfo::decode(&good), Some(info));
+    for i in 0..good.len() {
+        assert!(FileInfo::decode(&good[..i]).is_none());
+    }
+    for i in [0, 1, 8, 23, 31, 39, 47, 55] {
+        let mut bad = good;
+        bad[i] = if i == 8 { 0 } else { 0xff };
+        assert!(FileInfo::decode(&bad).is_none());
+    }
+}

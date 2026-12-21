@@ -1,4 +1,4 @@
-//! One synchronous, nonblocking read-only exchange at a time. The driver
+//! One bounded exchange at a time. The driver
 //! serializes access. No kernel pointers are ever serialized into these frames.
 use crate::{
     reply::{Expected, FRAME},
@@ -21,6 +21,10 @@ pub const LAB_TAKE: u32 = ioctl(0x806);
 /// Connect the isolated lab view to a read-only service. The driver supplies
 /// requests in this mode, so LAB_POST and LAB_TAKE are unavailable.
 pub const LAB_BIND: u32 = ioctl(0x807);
+/// Distinct opt-in on the isolated device. Never inferred from handle access.
+pub const LAB_BIND_WRITE: u32 = ioctl(0x808);
+/// Wait for and fetch a bound view request, with a short idle timeout.
+pub const LAB_WAIT: u32 = ioctl(0x809);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -103,6 +107,26 @@ impl Broker {
         self.sequence = req.sequence;
         self.phase = Phase::Queued(expected);
         Ok(())
+    }
+
+    /// Kernel producer only. Encode directly into nonpaged storage instead
+    /// of placing a full write frame on the kernel stack. LAB_POST remains
+    /// read-only, even on a broker that also serves writable views.
+    pub fn post_view(&mut self, req: &Request<'_>, writable: bool) -> Result<Expected> {
+        if self.owner == 0 {
+            return Err(Error::Denied);
+        }
+        if !matches!(self.phase, Phase::Idle) {
+            return Err(Error::Busy);
+        }
+        if self.session != req.session || self.sequence.checked_add(1) != Some(req.sequence) {
+            return Err(Error::Stale);
+        }
+        let expected = Expected::for_view(req, writable).ok_or(Error::Unsupported)?;
+        self.len = req.encode(&mut self.buffer).ok_or(Error::Invalid)?;
+        self.sequence = req.sequence;
+        self.phase = Phase::Queued(expected);
+        Ok(expected)
     }
 
     pub fn take(&mut self, session: u64, sequence: u64, capacity: usize) -> Result<&[u8]> {

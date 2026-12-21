@@ -12,10 +12,11 @@ on Windows and Linux. The desktop executable currently uses Windows ProjFS.
   refuses writable and encrypted projections before opening the volume. It removes
   the exact drive mapping and stops callbacks before removing the cache.
 * The [independent driver](../driver/README.md) builds separately. Its control
-  device owns one bounded read-only request queue. The lab build routes Windows
-  file requests from a temporary DOS drive letter through this queue to a
-  user-mode worker serving embedded images. Only the lab build exposes this
-  file namespace. The desktop application continues to use ProjFS.
+  device owns a bounded queue. Only the lab build exposes a file namespace.
+  A temporary DOS drive letter routes Windows requests to a user-mode worker
+  serving embedded images. Writable sessions require a separate lab binding,
+  explicit worker permission and an engine that accepted a writable mount.
+  The desktop application continues to use ProjFS.
 
 ## Setup
 

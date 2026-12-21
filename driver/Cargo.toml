@@ -17,7 +17,7 @@ lab = []
 nixmount-protocol = { path = "../crates/drive-protocol" }
 windows-sys = { version = "=0.61.2", features = [
     "Wdk_Foundation", "Wdk_System_SystemServices", "Wdk_Storage_FileSystem",
-    "Win32_Foundation", "Win32_Security", "Win32_System_IO",
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO",
     "Win32_System_Kernel", "Win32_System_Power",
 ] }
 

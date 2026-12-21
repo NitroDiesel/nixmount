@@ -1,34 +1,66 @@
 //! Serial, per-volume service dispatcher. It owns the engine for the lifetime
-//! of the session. The development transport accepts only read-only operations.
+//! of the session. Only an explicitly writable lab binding accepts write frames.
 #![forbid(unsafe_code)]
 mod transport;
-use fscore::{FileKind, Filesystem, FsError, Ino, NewNode, Owner, Result, SetAttr, Stat};
+use fscore::{FileKind, Filesystem, FsError, Ino, NewNode, Owner, Result, SetAttr, Stat, Time};
 use nixmount_protocol::request::{Op, Request, ROOT};
 use std::{collections::HashMap, num::NonZeroU64};
 
 const MAX_HANDLES: usize = 4096;
+const MAX_OBJECTS: usize = 65536;
 const BAD_HANDLE: FsError = FsError::Invalid("invalid file handle");
 
 #[derive(Debug)]
 pub enum Reply {
     Done,
     Handle(u64),
-    /// For reads only the first Count bytes in the caller's output are valid.
+    /// Bytes actually read or written. Only reads return payload bytes.
     Count(usize),
     Metadata(Stat),
+    Capacity {
+        total: u64,
+        free: u64,
+    },
     Directory {
         entries: Vec<(Vec<u8>, FileKind)>,
         next: Option<u64>,
     },
 }
 
+#[derive(Clone, Copy)]
+struct OpenFile {
+    ino: Ino,
+    object: u64,
+}
+
+fn from_filetime(bytes: &[u8]) -> Result<Option<Time>> {
+    let ticks = i64::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| FsError::Invalid("bad timestamp"))?,
+    );
+    // Control values for automatic updates carry no timestamp to store.
+    match ticks {
+        -2..=0 => Ok(None),
+        1.. => Ok(Some(Time {
+            sec: ticks / 10_000_000 - 11_644_473_600,
+            nsec: ((ticks % 10_000_000) * 100) as u32,
+        })),
+        _ => Err(FsError::Invalid("negative timestamp")),
+    }
+}
+
 pub struct Session {
     fs: Box<dyn Filesystem>,
     id: NonZeroU64,
     sequence: u64,
-    handles: HashMap<u64, Ino>,
+    handles: HashMap<u64, OpenFile>,
+    // Stable across directory queries and close/reopen, scoped to this mount.
+    // Ino includes the subvolume, so equal Btrfs inode numbers cannot collide.
+    objects: HashMap<Ino, u64>,
     last_handle: u64,
     writable: bool,
+    failed: bool,
 }
 
 impl Session {
@@ -36,19 +68,28 @@ impl Session {
     /// comes from service policy and the opened engine, never a request flag.
     pub fn new(fs: Box<dyn Filesystem>, id: NonZeroU64, allow_write: bool) -> Self {
         let writable = allow_write && !fs.info().read_only;
-        let handles = HashMap::from([(ROOT, fs.root())]);
+        let handles = HashMap::from([(
+            ROOT,
+            OpenFile {
+                ino: fs.root(),
+                object: ROOT,
+            },
+        )]);
+        let objects = HashMap::from([(fs.root(), ROOT)]);
         Self {
             fs,
             id,
             sequence: 0,
             handles,
+            objects,
             last_handle: ROOT,
             writable,
+            failed: false,
         }
     }
 
     fn get(&self, handle: u64) -> Result<Ino> {
-        self.handles.get(&handle).copied().ok_or(BAD_HANDLE)
+        self.handles.get(&handle).map(|f| f.ino).ok_or(BAD_HANDLE)
     }
 
     fn directory(&self, ino: Ino) -> Result<Stat> {
@@ -76,11 +117,38 @@ impl Session {
     }
 
     fn execute(&mut self, r: Request<'_>, output: &mut [u8]) -> Result<Reply> {
-        let ino = self.get(r.handle)?;
-        use Op::*;
-        if matches!(r.op, Create | Mkdir | Write | Truncate | Remove | Rename) && !self.writable {
+        let mutation = matches!(
+            r.op,
+            Op::Create
+                | Op::Mkdir
+                | Op::Write
+                | Op::Truncate
+                | Op::Remove
+                | Op::Rename
+                | Op::SetTimes
+        );
+        if mutation && !self.writable {
             return Err(FsError::ReadOnly);
         }
+        if self.failed && (mutation || r.op == Op::Flush) {
+            return Err(FsError::Io(std::io::Error::other(
+                "prior write or flush failed",
+            )));
+        }
+        let result = self.perform(r, output);
+        // A late flush must never turn an earlier media failure into a
+        // successful durability acknowledgement.
+        if (r.op == Op::Flush && result.is_err())
+            || (mutation && matches!(&result, Err(FsError::Io(_) | FsError::Corrupt(_))))
+        {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn perform(&mut self, r: Request<'_>, output: &mut [u8]) -> Result<Reply> {
+        let ino = self.get(r.handle)?;
+        use Op::*;
         match r.op {
             Open | Create | Mkdir => {
                 let dir = self.directory(ino)?;
@@ -88,8 +156,17 @@ impl Session {
                     return Err(FsError::Invalid("handle limit reached"));
                 }
                 self.handles.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                if self.objects.len() < MAX_OBJECTS {
+                    self.objects.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                } else if r.op != Open {
+                    // Check capacity before creating a persistent directory entry.
+                    return Err(FsError::NoSpace);
+                }
                 let child = if r.op == Open {
                     let child = self.fs.lookup(ino, r.data)?;
+                    if self.objects.len() >= MAX_OBJECTS && !self.objects.contains_key(&child) {
+                        return Err(FsError::NoSpace);
+                    }
                     if !matches!(self.fs.stat(child)?.kind, FileKind::File | FileKind::Dir) {
                         return Err(FsError::Invalid("unsupported file type"));
                     }
@@ -112,7 +189,9 @@ impl Session {
                     )?
                 };
                 self.last_handle += 1;
-                self.handles.insert(self.last_handle, child);
+                let object = *self.objects.entry(child).or_insert(self.last_handle);
+                self.handles
+                    .insert(self.last_handle, OpenFile { ino: child, object });
                 return Ok(Reply::Handle(self.last_handle));
             }
             Read | Write | Truncate => {
@@ -126,7 +205,13 @@ impl Session {
                             .ok_or(FsError::Invalid("short read buffer"))?;
                         return self.fs.read(ino, r.offset, out).map(Reply::Count);
                     }
-                    Write => return self.fs.write(ino, r.offset, r.data).map(Reply::Count),
+                    Write => {
+                        let count = self.fs.write(ino, r.offset, r.data)?;
+                        if count == 0 || count > r.data.len() {
+                            return Err(FsError::Io(std::io::Error::other("invalid write count")));
+                        }
+                        return Ok(Reply::Count(count));
+                    }
                     _ => {
                         self.fs.set_attr(
                             ino,
@@ -167,30 +252,45 @@ impl Session {
                     next: more.then_some(cookie),
                 });
             }
-            Stat => return self.fs.stat(ino).map(Reply::Metadata),
+            Stat | Info => return self.fs.stat(ino).map(Reply::Metadata),
+            Volume => {
+                let info = self.fs.info();
+                return Ok(Reply::Capacity {
+                    total: info.total_bytes,
+                    free: info.free_bytes,
+                });
+            }
+            SetTimes => {
+                let attr = SetAttr {
+                    crtime: from_filetime(&r.data[..8])?,
+                    atime: from_filetime(&r.data[8..16])?,
+                    mtime: from_filetime(&r.data[16..])?,
+                    ..Default::default()
+                };
+                self.fs.set_attr(ino, &attr)?;
+            }
             Close => {
                 if r.handle == ROOT {
                     return Err(BAD_HANDLE);
                 }
                 self.handles.remove(&r.handle);
             }
-            Flush => {
-                if let Err(e) = self.fs.sync() {
-                    self.writable = false;
-                    return Err(e);
-                }
-            }
+            Flush => self.fs.sync()?,
             Remove => {
                 self.directory(ino)?;
                 let target = self.fs.lookup(ino, r.data)?;
                 // No delete sharing until the engine can pin unlinked inodes.
-                if self.handles.values().any(|&v| v == target) {
+                if self.handles.values().any(|v| v.ino == target) {
                     return Err(FsError::Invalid("entry still open"));
                 }
-                match self.fs.stat(target)?.kind {
+                let st = self.fs.stat(target)?;
+                match st.kind {
                     FileKind::Dir => self.fs.rmdir(ino, r.data)?,
                     FileKind::File => self.fs.unlink(ino, r.data)?,
                     _ => return Err(FsError::Invalid("unsupported file type")),
+                }
+                if st.kind == FileKind::Dir || st.nlink == 1 {
+                    self.objects.remove(&target);
                 }
             }
             Rename => {
@@ -205,6 +305,12 @@ impl Session {
     }
 
     pub fn detach(self) -> Result<()> {
-        self.fs.unmount()
+        self.fs.unmount()?;
+        if self.failed {
+            return Err(FsError::Io(std::io::Error::other(
+                "prior write or flush failed",
+            )));
+        }
+        Ok(())
     }
 }

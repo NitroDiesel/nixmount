@@ -20,6 +20,10 @@ pub enum Op {
     Rename = 10,
     Stat = 11,
     List = 12,
+    /// Lab namespace only. Rich metadata, volume size, and three FILETIMEs.
+    Info = 13,
+    Volume = 14,
+    SetTimes = 15,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +53,47 @@ pub fn component(name: &[u8]) -> bool {
     true
 }
 
+/// Exact ASCII subset that round-trips through a normal Win32 drive path.
+/// Device aliases remain reserved with extensions and before a space + dot.
+pub fn view_component(name: &[u8]) -> bool {
+    if !component(name) || matches!(name.last(), Some(b' ' | b'.')) {
+        return false;
+    }
+    let mut stem = [0; 7];
+    let mut used = 0;
+    let mut significant = 0;
+    let mut before_dot = true;
+    for &b in name {
+        if !(32..=126).contains(&b) || matches!(b, b'?' | b'*' | b'<' | b'>' | b'|' | b'"') {
+            return false;
+        }
+        if b == b'.' {
+            before_dot = false;
+        } else if before_dot {
+            if used < stem.len() {
+                stem[used] = b.to_ascii_uppercase();
+            }
+            used += 1;
+            if b != b' ' {
+                significant = used;
+            }
+        }
+    }
+    !matches!(
+        stem.get(..significant),
+        Some(
+            b"NUL"
+                | b"AUX"
+                | b"CON"
+                | b"PRN"
+                | b"CONIN$"
+                | b"CONOUT$"
+                | [b'C', b'O', b'M', b'0'..=b'9']
+                | [b'L', b'P', b'T', b'0'..=b'9']
+        )
+    )
+}
+
 impl<'a> Request<'a> {
     fn valid(&self) -> bool {
         use Op::*;
@@ -70,7 +115,9 @@ impl<'a> Request<'a> {
                     && self.offset <= i64::MAX as u64 - u64::from(self.length)
             }
             Truncate => self.data.is_empty() && self.offset <= i64::MAX as u64,
-            Close | Flush | Stat => self.offset == 0 && self.data.is_empty(),
+            Close | Flush | Stat | Info => self.offset == 0 && self.data.is_empty(),
+            Volume => self.handle == ROOT && self.offset == 0 && self.data.is_empty(),
+            SetTimes => self.offset == 0 && self.data.len() == 24,
         }
     }
 
@@ -122,6 +169,9 @@ impl<'a> Request<'a> {
             10 => Op::Rename,
             11 => Op::Stat,
             12 => Op::List,
+            13 => Op::Info,
+            14 => Op::Volume,
+            15 => Op::SetTimes,
             _ => return None,
         };
         let r = Self {
@@ -140,6 +190,36 @@ impl<'a> Request<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn view_excludes_device_aliases_and_lossy_windows_paths() {
+        for name in [
+            "AUX",
+            "Prn.txt",
+            "nul .log",
+            "lpt1",
+            "Com9.dat",
+            "CONIN$",
+            "ConOut$.log",
+            "..",
+            "a.",
+            "a ",
+            "c:d",
+            "a*b",
+            "å",
+        ] {
+            assert!(!view_component(name.as_bytes()), "{name}");
+        }
+        for name in [
+            ".hidden",
+            "a b.txt",
+            "company",
+            "COM10",
+            "conifer",
+            "normal-123456.txt",
+        ] {
+            assert!(view_component(name.as_bytes()), "{name}");
+        }
+    }
     #[test]
     fn framing_rejects_truncation_trailing_data_and_bad_names() {
         let mut buf = [0; HEADER + 32];

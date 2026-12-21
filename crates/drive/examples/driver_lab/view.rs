@@ -4,11 +4,12 @@
 //! The source is always a read-only fixture in memory. The only write-access opens are
 //! OPEN_EXISTING on the mapped letter, made only after the letter is confirmed
 //! to name the lab view. The copy target is a new delete-on-close temp file.
+//! The bind, worker and mapping here are shared with the writable checks.
 use super::{fixture, LabDevice, Link, Refusal, FIXTURES};
 use fscore::Filesystem;
 use nixmount_drive::Session;
 use nixmount_protocol::{
-    broker::{ANSWER, CANCEL, FETCH, LAB_BIND},
+    broker::{ANSWER, CANCEL, FETCH, LAB_BIND, LAB_BIND_WRITE, LAB_WAIT},
     reply::FRAME,
     VERSION,
 };
@@ -35,14 +36,14 @@ use windows_sys::Win32::{
 };
 
 /// The NT path of the lab view: one leading backslash, one separator.
-const TARGET: &str = r"\Device\NixMountLabView";
-const HELLO: &[u8] = b"hello from linux\n";
-const LARGE: usize = 200_000;
+pub(super) const TARGET: &str = r"\Device\NixMountLabView";
+pub(super) const HELLO: &[u8] = b"hello from linux\n";
+pub(super) const LARGE: usize = 200_000;
 
 pub fn run() -> io::Result<()> {
     for (name, compressed) in FIXTURES {
         let fs = fixture(name, compressed)?;
-        let served = check(fs)?;
+        let served = check(fs, false, paths)?;
         println!("{name} view passed, {served} requests served");
     }
     disconnect_checks()
@@ -142,11 +143,27 @@ impl Drop for Stop<'_> {
     }
 }
 
-fn check(fs: Box<dyn Filesystem>) -> io::Result<usize> {
+/// Serves `fs` on the lab view, read-only or through the writable lab bind,
+/// runs `checks` against a fresh drive letter, then stops the worker. When
+/// this returns the session is cancelled and detached: the engine unmounted.
+pub(super) fn check(
+    fs: Box<dyn Filesystem>,
+    writable: bool,
+    checks: impl FnOnce(&Mapping) -> io::Result<()>,
+) -> io::Result<usize> {
+    check_with(fs, writable, |_| {}, checks)
+}
+
+pub(super) fn check_with(
+    fs: Box<dyn Filesystem>,
+    writable: bool,
+    before_reply: impl FnMut(&[u8]) + Send,
+    checks: impl FnOnce(&Mapping) -> io::Result<()>,
+) -> io::Result<usize> {
     let stop = AtomicBool::new(false);
     let (bound, session) = mpsc::channel();
     thread::scope(|scope| {
-        let worker = scope.spawn(|| serve(fs, &stop, bound));
+        let worker = scope.spawn(|| serve(fs, writable, &stop, bound, before_reply));
         let checks = (|| {
             let _stop = Stop(&stop);
             let session = session
@@ -156,7 +173,7 @@ fn check(fs: Box<dyn Filesystem>) -> io::Result<usize> {
             // Dropped before _stop: the letter goes before the service does.
             let drive = Mapping::new()?;
             println!("mapped {} to {TARGET}", drive.root().display());
-            paths(&drive)
+            checks(&drive)
         })();
         let served = worker.join().expect("view worker panicked");
         checks?;
@@ -165,17 +182,26 @@ fn check(fs: Box<dyn Filesystem>) -> io::Result<usize> {
 }
 
 /// Binds the view, then answers every request the driver supplies until
-/// stopped. A protocol error ends the service. The session is cancelled on
-/// every exit after a successful bind.
+/// stopped. A protocol error ends the service. The session is cancelled, then
+/// detached, on every exit after a successful bind. A writable engine takes
+/// only the writable bind and a read-only engine only the read-only one.
 fn serve(
     fs: Box<dyn Filesystem>,
+    writable: bool,
     stop: &AtomicBool,
     bound: mpsc::Sender<io::Result<u64>>,
+    mut before_reply: impl FnMut(&[u8]),
 ) -> io::Result<usize> {
-    assert!(fs.info().read_only);
     let bind = || -> io::Result<_> {
+        if fs.info().read_only == writable {
+            return Err(io::Error::other(format!(
+                "an engine with read_only={} cannot take a writable={writable} bind",
+                fs.info().read_only
+            )));
+        }
         let mut link = LabDevice::open()?;
-        let id = link.call(LAB_BIND, &VERSION.to_le_bytes())?;
+        let code = if writable { LAB_BIND_WRITE } else { LAB_BIND };
+        let id = link.call(code, &VERSION.to_le_bytes())?;
         let session = u64::from_le_bytes(
             id.as_slice()
                 .try_into()
@@ -194,31 +220,54 @@ fn serve(
     let mut service = Session::new(
         fs,
         NonZeroU64::new(session).ok_or(io::Error::other("session 0"))?,
-        false,
+        writable,
     );
     let _ = bound.send(Ok(session));
     let mut response = [0; FRAME];
     let mut served = 0;
+    // LAB_WAIT idles in the driver for a short bounded time. Busy means
+    // nothing arrived, so the stop flag is due for a look.
     let result = loop {
-        match link.call(FETCH, &id) {
+        match link.call(LAB_WAIT, &id) {
             Ok(frame) => {
-                let reply = match service.serve_read_only(&frame, &mut response) {
-                    Ok(reply) => reply,
-                    Err(e) => break Err(io::Error::other(format!("serve: {e:?}"))),
+                let reply = if writable {
+                    service.serve_lab_write(&frame, &mut response)
+                } else {
+                    service.serve_read_only(&frame, &mut response)
                 };
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        break Err(io::Error::other(format!(
+                            "serve request {}: {e:?}",
+                            served + 1
+                        )))
+                    }
+                };
+                before_reply(&frame);
                 if let Err(e) = link.call(ANSWER, reply) {
-                    break Err(e.into());
+                    break Err(io::Error::other(format!(
+                        "answer request {}: {e:?}",
+                        served + 1
+                    )));
                 }
                 served += 1;
             }
             Err(Refusal::Busy) if stop.load(Ordering::Acquire) => break Ok(served),
-            Err(Refusal::Busy) => thread::sleep(Duration::from_millis(1)),
-            Err(e) => break Err(e.into()),
+            Err(Refusal::Busy) => {}
+            Err(e) => break Err(io::Error::other(format!("LAB_WAIT: {e:?}"))),
         }
     };
-    let cancelled = link.call(CANCEL, &id).map_err(io::Error::from);
+    let cancelled = link
+        .call(CANCEL, &id)
+        .map_err(|e| io::Error::other(format!("cancel session {session}: {e:?}")));
+    // The final unmount, and a writable engine's last write.
+    let detached = service
+        .detach()
+        .map_err(|e| io::Error::other(format!("detach session {session}: {e:?}")));
     let served = result?;
     cancelled?;
+    detached?;
     Ok(served)
 }
 
@@ -248,7 +297,7 @@ fn targets(name: &str) -> io::Result<Vec<String>> {
 
 /// A drive letter defined for the lab view alone. Dropping it removes exactly
 /// this definition.
-struct Mapping {
+pub(super) struct Mapping {
     letter: char,
 }
 
@@ -286,16 +335,16 @@ impl Mapping {
         format!("{}:", self.letter)
     }
 
-    fn root(&self) -> PathBuf {
+    pub(super) fn root(&self) -> PathBuf {
         PathBuf::from(format!(r"{}:\", self.letter))
     }
 
-    fn path(&self, rest: &str) -> PathBuf {
+    pub(super) fn path(&self, rest: &str) -> PathBuf {
         self.root().join(rest)
     }
 
     /// The letter names the lab view and nothing else.
-    fn verify(&self) -> io::Result<()> {
+    pub(super) fn verify(&self) -> io::Result<()> {
         let found = targets(&self.name())?;
         if found != [TARGET] {
             return Err(io::Error::other(format!(
@@ -484,13 +533,18 @@ fn refusals(drive: &Mapping) -> io::Result<()> {
             .kind(),
         io::ErrorKind::NotFound
     );
+    for rest in [r"hello.txt\child", r"missing\hello.txt"] {
+        assert_eq!(
+            fs::File::open(drive.path(rest)).unwrap_err().raw_os_error(),
+            Some(windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND as i32),
+            "{rest}"
+        );
+    }
     for rest in [
         "HELLO.TXT",
         "Hello.txt",
         "h\u{e9}llo.txt",
         "hello.txt:stream",
-        r"hello.txt\child",
-        r"missing\hello.txt",
     ] {
         match fs::File::open(drive.path(rest)) {
             Ok(_) => panic!("unsupported path {rest} opened"),

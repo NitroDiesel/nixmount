@@ -1,19 +1,31 @@
-//! Lab-only, bounded read-only namespace. The service owns the filesystem.
+//! Lab-only, bounded fixture namespace. The service owns the filesystem.
 //! Never accept a disk path or a user pointer as a transport buffer.
 #![allow(non_upper_case_globals)]
-use crate::queue::{files, rpc, serialized};
+mod open;
+mod write;
+
+use crate::queue::{files, rpc, serialized, writable};
 use core::{mem::offset_of, ptr, slice};
 use nixmount_protocol::{
-    reply::{DIRECTORY, FILE, MAX_READ},
-    request::{component, Op, ROOT},
+    reply::{FileInfo, DIRECTORY, FILE, MAX_READ},
+    request::{view_component as safe_name, Op, ROOT},
 };
+use open::{open, Access, CreateArgs};
 use windows_sys::{
     Wdk::{
         Foundation::{FILE_OBJECT, IO_STACK_LOCATION, IRP},
         Storage::FileSystem::*,
         System::SystemServices::*,
     },
-    Win32::Foundation::*,
+    Win32::{
+        Foundation::*,
+        Storage::FileSystem::{
+            DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_EXECUTE, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+            FILE_WRITE_DATA, FILE_WRITE_EA,
+        },
+    },
 };
 
 pub const TYPE: u32 = 0x8338;
@@ -26,6 +38,10 @@ pub struct File {
     handle: u64,
     size: u64,
     dir: bool,
+    info: FileInfo,
+    access: Access,
+    editable: bool,
+    dirty: bool,
     cookie: Option<u64>,
 }
 // Avoid iterator adapters that emit C++ EH personality references under MSVC CFG.
@@ -47,12 +63,49 @@ fn smaller(x: usize, y: usize) -> usize {
     }
 }
 impl File {
+    // Windows can reuse a FILE_OBJECT address immediately after close. Keep
+    // only the remote handle in its slot until a passive dispatch can reap it.
+    // An aligned non-null FILE_OBJECT can never have this key.
+    const CLOSING: usize = usize::MAX;
+
+    fn defer_close(key: usize) -> Option<u64> {
+        files(|_, table| {
+            let f = slot(table, key)?;
+            f.key = Self::CLOSING;
+            Some(f.session)
+        })
+    }
+
+    fn drain(session: u64) -> Result<()> {
+        loop {
+            let pending = files(|id, table| {
+                if id != session {
+                    return None;
+                }
+                slot(table, Self::CLOSING).map(|f| core::mem::replace(f, Self::EMPTY))
+            });
+            let Some(f) = pending else { return Ok(()) };
+            let result = if f.dirty { f.flush() } else { Ok(0) };
+            f.close();
+            result?;
+        }
+    }
     pub const EMPTY: Self = Self {
         key: 0,
         session: 0,
         handle: 0,
         size: 0,
         dir: false,
+        info: FileInfo {
+            kind: DIRECTORY,
+            object: ROOT,
+            allocated: 0,
+            links: 1,
+            times: [0; 4],
+        },
+        access: Access::EMPTY,
+        editable: false,
+        dirty: false,
         cookie: None,
     };
     fn close(self) {
@@ -64,124 +117,59 @@ impl File {
         files(|_, table| slot(table, key).copied().ok_or(STATUS_FILE_CLOSED))
     }
     fn attrs(self) -> u32 {
-        if self.dir {
-            0x11
+        let attr = if self.dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else if self.editable {
+            FILE_ATTRIBUTE_NORMAL
         } else {
-            1
+            0
+        };
+        if self.editable {
+            attr
+        } else {
+            attr | FILE_ATTRIBUTE_READONLY
         }
     }
-    fn child(self, name: &[u8]) -> Result<Self> {
+    fn refresh(&mut self) -> Result<()> {
+        if self.handle == ROOT {
+            return Ok(());
+        }
+        let mut buf = [0; FileInfo::SIZE];
+        let (len, _) = rpc(self.session, Op::Info, self.handle, 0, &[], &mut buf)?;
+        let info = FileInfo::decode(&buf).ok_or(STATUS_DATA_ERROR)?;
+        if info.object == ROOT || (self.info.object != ROOT && self.info.object != info.object) {
+            return Err(STATUS_DATA_ERROR);
+        }
+        self.info = info;
+        self.dir = info.kind == DIRECTORY;
+        self.size = if self.dir { 0 } else { len };
+        Ok(())
+    }
+    fn child(self, name: &[u8], op: Op) -> Result<Self> {
         if !self.dir {
             return Err(STATUS_NOT_A_DIRECTORY);
         }
         if !safe_name(name) {
             return Err(STATUS_OBJECT_NAME_INVALID);
         }
-        let (handle, _) = rpc(self.session, Op::Open, self.handle, 0, name, &mut [])?;
-        let mut child = Self { handle, ..self };
-        let mut kind = [0];
-        match rpc(self.session, Op::Stat, handle, 0, &[], &mut kind) {
-            Ok((len, _)) => {
-                child.dir = kind[0] == DIRECTORY;
-                child.size = if child.dir { 0 } else { len };
-                Ok(child)
-            }
-            Err(e) => {
-                child.close();
-                Err(e)
-            }
+        let (handle, _) = rpc(self.session, op, self.handle, 0, name, &mut [])?;
+        let mut child = Self {
+            handle,
+            info: Self::EMPTY.info,
+            ..self
+        };
+        if let Err(e) = child.refresh() {
+            child.close();
+            return Err(e);
         }
+        Ok(child)
     }
-}
-
-// Start with exact, representable single-byte names. No aliases, alternate
-// streams, lossy conversion or traversal through symlinks.
-fn safe_name(name: &[u8]) -> bool {
-    for &b in name {
-        if !(32..=126).contains(&b) || matches!(b, b'?' | b'*' | b'<' | b'>' | b'|' | b'"') {
-            return false;
-        }
-    }
-    component(name) && !matches!(name.last(), Some(b' ' | b'.'))
-}
-fn open(session: u64, key: usize, path: &[u16], options: u32, access: u32) -> Result<usize> {
-    // Reject write, append, delete, owner/ACL changes and non-open dispositions.
-    if options >> 24 != FILE_OPEN
-        || options & (FILE_DELETE_ON_CLOSE | FILE_OPEN_BY_FILE_ID) != 0
-        || access & (0x0000_0156 | 0x000d_0000 | 0x5000_0000) != 0
-    {
-        return Err(STATUS_MEDIA_WRITE_PROTECTED);
-    }
-    if session == 0 {
-        return Err(STATUS_DEVICE_NOT_CONNECTED);
-    }
-    let mut file = File {
-        key,
-        session,
-        handle: ROOT,
-        dir: true,
-        cookie: Some(0),
-        size: 0,
-    };
-    let path = path.strip_prefix(&[92]).unwrap_or(path);
-    let path = path.strip_suffix(&[92]).unwrap_or(path);
-    if !path.is_empty() {
-        let mut remaining = path;
-        for _ in 0..16 {
-            let mut name = [0; 255];
-            let mut n = 0;
-            while let Some((&unit, tail)) = remaining.split_first() {
-                if unit == 92 {
-                    break;
-                }
-                if unit > 127 || n >= name.len() {
-                    file.close();
-                    return Err(STATUS_OBJECT_NAME_INVALID);
-                }
-                name[n] = unit as u8;
-                n += 1;
-                remaining = tail;
-            }
-            let child = file.child(&name[..n]);
-            file.close();
-            file = child?;
-            if remaining.is_empty() {
-                break;
-            }
-            remaining = &remaining[1..];
-            if remaining.is_empty() {
-                file.close();
-                return Err(STATUS_OBJECT_NAME_INVALID);
-            }
-        }
-        if !remaining.is_empty() {
-            file.close();
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
-    }
-    if file.dir && options & FILE_NON_DIRECTORY_FILE != 0 {
-        file.close();
-        return Err(STATUS_FILE_IS_A_DIRECTORY);
-    }
-    if !file.dir && options & FILE_DIRECTORY_FILE != 0 {
-        file.close();
-        return Err(STATUS_NOT_A_DIRECTORY);
-    }
-    let result = files(|active, table| {
-        if active != session {
-            return Err(STATUS_DEVICE_NOT_CONNECTED);
-        }
-        let entry = slot(table, 0).ok_or(STATUS_TOO_MANY_OPENED_FILES)?;
-        *entry = file;
-        Ok(1) // FILE_OPENED
-    });
-    if result.is_err() {
-        file.close()
-    }
-    result
 }
 
 fn read(f: File, offset: i64, dst: &mut [u8]) -> Result<usize> {
+    if f.access.rights & FILE_READ_DATA == 0 {
+        return Err(STATUS_ACCESS_DENIED);
+    }
     if f.dir {
         return Err(STATUS_FILE_IS_A_DIRECTORY);
     }
@@ -229,20 +217,34 @@ fn utf16(dst: &mut [u8], name: &[u8]) {
         }
     }
 }
-fn query(f: File, class: i32, dst: &mut [u8], pos: i64) -> Result<usize> {
+fn times(dst: &mut [u8], f: &File) {
+    let mut chunks = dst.as_chunks_mut::<8>().0.iter_mut();
+    for &time in &f.info.times {
+        if let Some(chunk) = chunks.next() {
+            *chunk = time.to_le_bytes();
+        }
+    }
+}
+fn query(mut f: File, class: i32, dst: &mut [u8], pos: i64) -> Result<usize> {
+    if f.editable {
+        f.refresh()?;
+    }
     let len = f.size.to_le_bytes();
+    let alloc = f.info.allocated.to_le_bytes();
     let attr = f.attrs().to_le_bytes();
     let standard = |b: &mut [u8]| -> Result<()> {
         let b = fit(b, 24)?;
-        b[..8].copy_from_slice(&len);
+        b[..8].copy_from_slice(&alloc);
         b[8..16].copy_from_slice(&len);
-        b[16] = 1;
+        b[16..20].copy_from_slice(&f.info.links.to_le_bytes());
         b[21] = f.dir as u8;
         Ok(())
     };
     match class {
         FileBasicInformation => {
-            fit(dst, 40)?[32..36].copy_from_slice(&attr);
+            let b = fit(dst, 40)?;
+            times(b, &f);
+            b[32..36].copy_from_slice(&attr);
             Ok(40)
         }
         FileStandardInformation => {
@@ -253,19 +255,31 @@ fn query(f: File, class: i32, dst: &mut [u8], pos: i64) -> Result<usize> {
             fit(dst, 8)?[..4].copy_from_slice(&attr);
             Ok(8)
         }
+        FileInternalInformation => {
+            fit(dst, 8)?.copy_from_slice(&f.info.object.to_le_bytes());
+            Ok(8)
+        }
+        FileEaInformation => {
+            fit(dst, 4)?;
+            Ok(4)
+        }
         FilePositionInformation => {
             fit(dst, 8)?.copy_from_slice(&pos.to_le_bytes());
             Ok(8)
         }
         FileNetworkOpenInformation => {
             let b = fit(dst, 56)?;
-            b[32..40].copy_from_slice(&len);
+            times(b, &f);
+            b[32..40].copy_from_slice(&alloc);
             b[40..48].copy_from_slice(&len);
             b[48..52].copy_from_slice(&attr);
             Ok(56)
         }
         FileAllInformation => {
             let b = fit(dst, 100)?;
+            times(b, &f);
+            b[64..72].copy_from_slice(&f.info.object.to_le_bytes());
+            b[76..80].copy_from_slice(&f.access.rights.to_le_bytes());
             b[32..36].copy_from_slice(&attr);
             b[80..88].copy_from_slice(&pos.to_le_bytes());
             standard(&mut b[40..64])?;
@@ -274,22 +288,46 @@ fn query(f: File, class: i32, dst: &mut [u8], pos: i64) -> Result<usize> {
         _ => Err(STATUS_INVALID_INFO_CLASS),
     }
 }
-fn volume(class: i32, dst: &mut [u8]) -> Result<usize> {
+fn volume(f: File, class: i32, dst: &mut [u8]) -> Result<usize> {
     let label = b"NixMount";
     match class {
         FileFsDeviceInformation => {
             let b = fit(dst, 8)?;
             b[0] = 7; // FILE_DEVICE_DISK
-            b[4] = 2; // FILE_READ_ONLY_DEVICE
+            if !f.editable {
+                b[4] = 2;
+            } // FILE_READ_ONLY_DEVICE
             Ok(8)
         }
         FileFsAttributeInformation => {
             let b = fit(dst, 12 + label.len() * 2)?;
-            b[..4].copy_from_slice(&0x0008_0003u32.to_le_bytes());
+            let flags = if f.editable { 3u32 } else { 0x0008_0003u32 };
+            b[..4].copy_from_slice(&flags.to_le_bytes());
             b[4] = 255;
             b[8] = (2 * label.len()) as u8;
             utf16(&mut b[12..], label);
             Ok(b.len())
+        }
+        FileFsSizeInformation | FileFsFullSizeInformation => {
+            let mut bytes = [0; 8];
+            let (total, _) = rpc(f.session, Op::Volume, ROOT, 0, &[], &mut bytes)?;
+            let available = (u64::from_le_bytes(bytes) / 4096).to_le_bytes();
+            let b = fit(dst, 24)?;
+            b[..8].copy_from_slice(&(total / 4096).to_le_bytes());
+            b[8..16].copy_from_slice(&available);
+            let units = if class == FileFsFullSizeInformation {
+                b[16..24].copy_from_slice(&available);
+                &mut fit(dst, 32)?[24..32]
+            } else {
+                &mut b[16..24]
+            };
+            units[..4].copy_from_slice(&8u32.to_le_bytes());
+            units[4..].copy_from_slice(&512u32.to_le_bytes());
+            Ok(if class == FileFsFullSizeInformation {
+                32
+            } else {
+                24
+            })
         }
         FileFsVolumeInformation => {
             // The service exports no volume label. The fixed header includes
@@ -338,10 +376,16 @@ fn list(f: File, class: i32, restart: bool, dst: &mut [u8]) -> Result<usize> {
         if class == FileNamesInformation {
             b[8..12].copy_from_slice(&len.to_le_bytes());
         } else {
+            let child = f.child(name, Op::Open)?;
+            if class == FileIdBothDirectoryInformation {
+                fit(b, 104)?[96..104].copy_from_slice(&child.info.object.to_le_bytes());
+            } else if class == FileIdFullDirectoryInformation {
+                fit(b, 80)?[72..80].copy_from_slice(&child.info.object.to_le_bytes());
+            }
             let b = fit(b, 64)?;
-            let child = f.child(name)?;
+            times(&mut b[8..40], &child);
             b[40..48].copy_from_slice(&child.size.to_le_bytes());
-            b[48..56].copy_from_slice(&child.size.to_le_bytes());
+            b[48..56].copy_from_slice(&child.info.allocated.to_le_bytes());
             b[56..60].copy_from_slice(&child.attrs().to_le_bytes());
             b[60..64].copy_from_slice(&len.to_le_bytes());
             child.close();
@@ -370,6 +414,16 @@ struct ReadArgs {
     offset: i64,
 }
 #[repr(C)]
+struct SetArgs {
+    len: u32,
+    pad: u32,
+    class: i32,
+    pad2: u32,
+    object: usize,
+    replace: u8,
+    advance_only: u8,
+}
+#[repr(C)]
 struct QueryArgs {
     len: u32,
     pad: u32,
@@ -378,6 +432,7 @@ struct QueryArgs {
 const _: () = {
     assert!(offset_of!(ReadArgs, offset) == 16);
     assert!(offset_of!(QueryArgs, class) == 8);
+    assert!(offset_of!(SetArgs, advance_only) == 25);
     assert!(offset_of!(FILE_OBJECT, FileName) == 0x58);
     assert!(offset_of!(FILE_OBJECT, CurrentByteOffset) == 0x68);
 };
@@ -394,21 +449,35 @@ pub unsafe fn request(irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Result<usize
         // Capture identity before queuing. A reconnect during the wait must
         // never redirect an old open to the replacement filesystem.
         let session = if cleanup {
-            match File::find(key) {
-                Ok(f) => f.session,
-                Err(_) => return Ok(0),
+            match File::defer_close(key) {
+                Some(id) => id,
+                None => return Ok(0),
             }
         } else {
             files(|id, _| id)
         };
         if KeGetCurrentIrql() != 0 || (*irp).Flags & IRP_PAGING_IO != 0 {
             return if cleanup {
-                process(session, irp, sp)
+                Ok(0)
             } else {
                 Err(STATUS_INVALID_DEVICE_REQUEST)
             };
         }
-        serialized(session, cleanup, || process(session, irp, sp))
+        let result = serialized(|| {
+            File::drain(session)?;
+            if cleanup {
+                Ok(0)
+            } else {
+                process(session, irp, sp)
+            }
+        });
+        // A busy gate leaves the slot for the next passive request. Never
+        // disconnect unrelated files just because one close couldn't wait.
+        if cleanup && result == Err(STATUS_DEVICE_BUSY) {
+            Ok(0)
+        } else {
+            result
+        }
     }
 }
 
@@ -422,17 +491,19 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
             return Err(STATUS_INVALID_PARAMETER);
         }
         let key = fo as usize;
-        if major == IRP_MJ_CLOSE || major == IRP_MJ_CLEANUP {
-            let old = files(|_, t| slot(t, key).map(|e| core::mem::replace(e, File::EMPTY)));
-            if let Some(f) = old {
-                if KeGetCurrentIrql() == 0 {
-                    f.close()
-                }
-            }
-            return Ok(0);
-        }
         if major == IRP_MJ_CREATE {
-            let opts = (*sp).Parameters.Create.Options;
+            let args = (&raw const (*sp).Parameters).cast::<CreateArgs>();
+            let opts = (*args).options;
+            if (*args).ea_len != 0 {
+                return Err(STATUS_EAS_NOT_SUPPORTED);
+            }
+            if opts >> 24 != FILE_OPEN
+                && (*args).attributes as u32
+                    & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_DIRECTORY)
+                    != 0
+            {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
             let sc = (*sp).Parameters.Create.SecurityContext;
             if sc.is_null() || !(*fo).RelatedFileObject.is_null() {
                 return Err(STATUS_NOT_SUPPORTED);
@@ -449,7 +520,19 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
                 }
                 slice::from_raw_parts(s.Buffer, s.Length as usize / 2)
             };
-            return open(session, key, path, opts, (*sc).DesiredAccess);
+            let access = Access {
+                rights: (*sc).DesiredAccess,
+                share: (*args).share as u32,
+            };
+            let n = open(session, key, path, opts, access)?;
+            let used = access.uses();
+            (*fo).ReadAccess = used & FILE_SHARE_READ != 0;
+            (*fo).WriteAccess = used & FILE_SHARE_WRITE != 0;
+            (*fo).DeleteAccess = used & FILE_SHARE_DELETE != 0;
+            (*fo).SharedRead = access.share & FILE_SHARE_READ != 0;
+            (*fo).SharedWrite = access.share & FILE_SHARE_WRITE != 0;
+            (*fo).SharedDelete = access.share & FILE_SHARE_DELETE != 0;
+            return Ok(n);
         }
         let f = File::find(key)?;
         if f.session != session {
@@ -460,15 +543,17 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
             IRP_MJ_DIRECTORY_CONTROL if (*sp).MinorFunction as u32 == IRP_MN_QUERY_DIRECTORY => {
                 (*sp).Parameters.QueryDirectory.Length
             }
-            IRP_MJ_READ => (*sp).Parameters.Read.Length,
-            IRP_MJ_QUERY_INFORMATION | IRP_MJ_QUERY_VOLUME_INFORMATION => {
+            IRP_MJ_SET_SECURITY => return Err(STATUS_ACCESS_DENIED),
+            IRP_MJ_FLUSH_BUFFERS => return f.flush(),
+            IRP_MJ_WRITE | IRP_MJ_READ => (*params.cast::<ReadArgs>()).len,
+            IRP_MJ_QUERY_INFORMATION | IRP_MJ_QUERY_VOLUME_INFORMATION | IRP_MJ_SET_INFORMATION => {
                 (*params.cast::<QueryArgs>()).len
             }
-            IRP_MJ_WRITE | IRP_MJ_SET_INFORMATION => return Err(STATUS_MEDIA_WRITE_PROTECTED),
+
             _ => return Err(STATUS_INVALID_DEVICE_REQUEST),
         } as usize;
         if len == 0 {
-            return if major == IRP_MJ_READ {
+            return if matches!(major, IRP_MJ_READ | IRP_MJ_WRITE) {
                 Ok(0)
             } else {
                 Err(STATUS_BUFFER_TOO_SMALL)
@@ -478,10 +563,37 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
         if buf.is_null() || (*irp).Flags & IRP_BUFFERED_IO == 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        // These buffers are inputs. Never clear them or read beyond the
+        // initialized prefix supplied by the I/O manager.
+        if major == IRP_MJ_WRITE {
+            let offset = (*params.cast::<ReadArgs>()).offset;
+            let through =
+                (*fo).Flags & FO_WRITE_THROUGH != 0 || (*sp).Flags as u32 & SL_WRITE_THROUGH != 0;
+            // Bound work per dispatch before making any change. A successful
+            // disk WriteFile must cover the entire buffer, even across frames.
+            if len > 16 * 1024 * 1024 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let (n, pos) = f.write(offset, slice::from_raw_parts(buf, len), through)?;
+            if (*fo).Flags & FO_SYNCHRONOUS_IO != 0 {
+                (*fo).CurrentByteOffset = pos;
+            }
+            return Ok(n);
+        }
+        if major == IRP_MJ_SET_INFORMATION {
+            let args = params.cast::<SetArgs>();
+            let class = (*args).class;
+            let advance_only = class == FileEndOfFileInformation && (*args).advance_only != 0;
+            return f.set(
+                class,
+                slice::from_raw_parts(buf, smaller(len, 40)),
+                advance_only,
+            );
+        }
         // Kernel-owned buffered output. Initialize before borrowing, including
         // all padding; report only the bytes actually filled.
         let cap = if major == IRP_MJ_READ {
-            smaller(len, 65536)
+            smaller(len, nixmount_protocol::MAX_TRANSFER)
         } else {
             smaller(len, 1024)
         };
@@ -503,7 +615,7 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
                 dst,
                 (*fo).CurrentByteOffset,
             ),
-            IRP_MJ_QUERY_VOLUME_INFORMATION => volume((*params.cast::<QueryArgs>()).class, dst),
+            IRP_MJ_QUERY_VOLUME_INFORMATION => volume(f, (*params.cast::<QueryArgs>()).class, dst),
             _ => {
                 let q = &(*sp).Parameters.QueryDirectory;
                 if !q.FileName.is_null() {

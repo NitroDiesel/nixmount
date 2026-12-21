@@ -6,8 +6,9 @@ keys. Neither WinFsp nor WinBtrfs participates in this design.
 
 **Development only.** The normal driver creates a restricted control device and
 reports zero mount and write capabilities. The separate lab build also exposes
-a read-only file namespace for testing Windows requests against a service.
-Neither driver opens physical disks. Both are excluded from installation and release.
+a file namespace for testing Windows requests against a service. It is read-only
+unless the service binds with a distinct write opt-in. Neither driver opens
+physical disks. Both are excluded from installation and release.
 
 ## Build and inspect
 
@@ -29,9 +30,10 @@ inaccessible driver never enables a mount. The command does not load the driver.
   kernel memory. Requests complete synchronously. The driver releases the spin
   lock before completing the IRP. An empty or occupied queue returns immediately.
 - [Protocol](../crates/drive-protocol/src/request.rs) uses explicit little-endian
-  fields, session and request numbers and opaque handles. The development queue
-  accepts open, read, stat, list and close. Each read returns at most 4,064 bytes
-  and each page has at most 15 names. Mutating operations fail before dispatch.
+  fields, session and request numbers and opaque handles. Each frame carries at
+  most 4 KiB of file data or 15 names. The manual queue accepts only open, read,
+  stat, list and close. Mutating operations reach the service only through a
+  write-bound lab view.
 - [User-mode sessions](../crates/drive/src/lib.rs) serialize operations per volume,
   limit open handles, reject stale requests and require both engine and service
   permission for writes. The separate [read-only adapter](../crates/drive/src/transport.rs)
@@ -68,6 +70,7 @@ Run as administrator with no other lab clients.
 ```powershell
 .\driver_lab.exe --device-checks
 .\driver_lab.exe --view-checks
+.\driver_lab.exe --write-checks   # also --copy-checks, --semantics-checks, --pressure-checks, --disk-checks
 ```
 
 The first command probes the kernel control interface, session ownership, stale
@@ -79,29 +82,46 @@ cleanup. The control device accepts only the bound service's replies and blocks
 manual queue injection while the view is active. Closing the service or missing
 a one-second reply deadline invalidates its session and open files.
 
+The [write checks](../crates/drive/examples/driver_lab/write.rs) refuse to run
+without the guest marker `C:\NixMount-Lab\lab-sign.id`. Each binds a writable
+copy of a fixture with `LAB_BIND_WRITE`, changes it through the temporary letter,
+detaches, then remounts the result and compares every file with the original
+tree plus the expected additions. `--disk-checks` keeps the copy in a new
+exclusive delete-on-close file on the guest's virtual disk instead of in memory.
+If `C:\NixMount-Lab\capture` exists, the final images are saved there for Linux.
+A writable view can create files and folders, write, truncate, flush and set
+timestamps. Rename, delete, security changes and alternate streams are refused.
+
 **Verified in a Windows 11 VM on 2026-12-21.** Both embedded filesystems passed
 300-entry enumeration, nested reads, seeks and EOF, byte comparisons of 17-byte
 and 200,000-byte copies, eight concurrent readers and write-open refusal. The
 harness also checked the 64-open limit, worker loss, timeout, stale handles after
-reconnect and removal of the temporary letter. Copies use delete-on-close files
-on the guest's temporary volume. The driver unloaded after the run.
+reconnect and removal of the temporary letter. Writable runs on both filesystems
+passed overwrite, truncate, sparse extension past 4 GiB, append, nested folders,
+a 4,195,541-byte transfer, `CopyFileW` in both directions, sharing conflicts,
+four concurrent appenders and a write-through flush delayed during another close.
+The ext4 image returned disk full with every stored byte intact. Linux
+`e2fsck -fn` and `btrfs check --check-data-csum` found no errors in the written
+images, and read-only kernel mounts matched the [expected hashes](lab-files.sha256).
+The driver unloaded after each run.
 
-This proves a Windows file API path through a temporary device alias. The
-lab supports exact-case ASCII components, up to 16 levels, one directory entry
-per query and at most 64 KiB per read. A single worker polls the queue and view
-requests are serialized. Explorer, performance on large transfers, real volumes,
-paging, persistent drive letters and Driver Verifier remain untested.
+This proves a Windows file API path through a temporary device alias. The lab
+supports exact-case ASCII components, up to 16 levels, one directory entry per
+query, 1 MiB per read and 16 MiB per write. Requests are serialized through one
+worker in 4 KiB frames. A 32 MiB Btrfs transfer to the disk-backed image ran at
+about 36 MiB/s. Explorer, real volumes, paging, persistent drive letters and
+Driver Verifier remain untested.
 
 ## Before enabling everyday drive letters
 
-1. Add managed volume creation and dismount, per-user authorization, Windows
-   name and sharing rules, complete metadata, cancellable I/O and a worker that
-   waits for requests without polling.
-2. Test Explorer and normal application copies, service failure and teardown
-   under Driver Verifier on disposable images. Compare data with Linux.
-3. Add write, paging and cache coherence, flush, rename/replace, byte-range locking
-   and safe dismount semantics. Test service death, interrupted commits and surprise
-   removal. Remount images with Linux and check both content and metadata.
+1. Add managed volume creation and dismount, per-user authorization, complete
+   Windows name rules and metadata, cancellable I/O, larger frames and
+   concurrent workers.
+2. Add rename/replace, delete, paging and cache coherence, byte-range locking
+   and safe dismount semantics.
+3. Test Explorer and normal applications, service death, interrupted commits,
+   surprise removal and teardown under Driver Verifier on disposable images.
+   Remount images with Linux and check both content and metadata.
 4. Package and submit the tested driver through the applicable
    [Microsoft driver signing process](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs).
    Validate installation and rollback with Secure Boot enabled before distribution.

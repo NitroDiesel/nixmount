@@ -37,6 +37,7 @@ struct View {
     owner: usize,
     session: u64,
     sequence: u64,
+    writable: bool,
 }
 
 // SAFETY: static nonpaged storage. DriverEntry initializes the lock before
@@ -52,6 +53,7 @@ static QUEUE: Queue = Queue {
             owner: 0,
             session: 0,
             sequence: 0,
+            writable: false,
         },
         #[cfg(feature = "lab")]
         files: [crate::view::File::EMPTY; 64],
@@ -64,6 +66,7 @@ pub unsafe fn init() {
     #[cfg(feature = "lab")]
     unsafe {
         KeInitializeEvent(event(), 0, false);
+        KeInitializeEvent(posted(), 0, false);
         KeInitializeEvent(gate(), 1, true);
     }
 }
@@ -71,21 +74,23 @@ pub unsafe fn init() {
 #[cfg(feature = "lab")]
 use exchange::*;
 #[cfg(feature = "lab")]
-pub(crate) use exchange::{files, rpc, serialized};
+pub(crate) use exchange::{files, rpc, serialized, writable};
 
 #[cfg(feature = "lab")]
 mod exchange {
     use super::*;
     use core::mem::MaybeUninit;
     use nixmount_protocol::{
-        reply::{Expected, Status},
+        reply::Status,
         request::{Op, Request},
     };
     pub(super) use windows_sys::Wdk::System::SystemServices::KeInitializeEvent;
     use windows_sys::{
         Wdk::{
             Foundation::KEVENT,
-            System::SystemServices::{KeClearEvent, KeSetEvent, KeWaitForSingleObject},
+            System::SystemServices::{
+                KeClearEvent, KeGetCurrentIrql, KeSetEvent, KeWaitForSingleObject,
+            },
         },
         Win32::Foundation::*,
     };
@@ -98,8 +103,6 @@ mod exchange {
         (&raw mut GATE).cast()
     }
     pub(crate) fn serialized(
-        session: u64,
-        cleanup: bool,
         operation: impl FnOnce() -> Result<usize, NTSTATUS>,
     ) -> Result<usize, NTSTATUS> {
         let timeout = -20_000_000i64;
@@ -107,15 +110,6 @@ mod exchange {
         // events remain resident for the entire lifetime of the driver.
         let status = unsafe { KeWaitForSingleObject(gate().cast(), 0, 0, false, &timeout) };
         if status != STATUS_SUCCESS {
-            if cleanup {
-                // Never leave a file-object key behind for reuse by Windows.
-                locked(|q| {
-                    if session != 0 && q.view.session == session {
-                        q.disconnect();
-                    }
-                });
-                return Ok(0);
-            }
             return Err(STATUS_DEVICE_BUSY);
         }
         let result = operation();
@@ -125,7 +119,51 @@ mod exchange {
         result
     }
 
-    // One nonpaged notification event for the single outstanding exchange.
+    // Separate notification events for request availability and completion.
+    // Reset POSTED only on a successful fetch so a short output buffer can retry.
+    static mut POSTED: MaybeUninit<KEVENT> = MaybeUninit::uninit();
+    pub(super) fn posted() -> *mut KEVENT {
+        (&raw mut POSTED).cast()
+    }
+    pub(super) fn clear_posted() {
+        // SAFETY: called under the queue lock on initialized resident storage.
+        unsafe { KeClearEvent(posted()) };
+    }
+    fn wake_worker() {
+        // SAFETY: the service may be blocked but does not own the queue lock.
+        unsafe {
+            KeSetEvent(posted(), 0, false);
+        }
+    }
+    pub(super) fn wait_for_request(file: usize, id: &[u8]) -> NTSTATUS {
+        let status = locked(|q| {
+            if q.view.owner != file || file == 0 {
+                STATUS_ACCESS_DENIED
+            } else if id != q.view.session.to_le_bytes() {
+                STATUS_INVALID_PARAMETER
+            } else {
+                STATUS_SUCCESS
+            }
+        });
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+        // SAFETY: non-alertable wait at PASSIVE_LEVEL, outside the spin lock.
+        // The subsequent FETCH rechecks both owner and session. A bounded wait
+        // permits worker shutdown even when no requests are arriving.
+        unsafe {
+            if KeGetCurrentIrql() != 0 {
+                return STATUS_INVALID_DEVICE_REQUEST;
+            }
+            let timeout = -500_000i64;
+            if KeWaitForSingleObject(posted().cast(), 0, 0, false, &timeout) == STATUS_SUCCESS {
+                STATUS_SUCCESS
+            } else {
+                STATUS_DEVICE_BUSY
+            }
+        }
+    }
+
     static mut READY: MaybeUninit<KEVENT> = MaybeUninit::uninit();
     pub(super) fn event() -> *mut KEVENT {
         (&raw mut READY).cast()
@@ -146,11 +184,16 @@ mod exchange {
                 *entry = crate::view::File::EMPTY;
             }
             signal();
+            wake_worker();
         }
     }
 
     pub(crate) fn files<T>(f: impl FnOnce(u64, &mut [crate::view::File]) -> T) -> T {
         locked(|q| f(q.view.session, &mut q.files))
+    }
+
+    pub(crate) fn writable(session: u64) -> bool {
+        locked(|q| q.view.session == session && q.view.writable)
     }
 
     /// Called at PASSIVE_LEVEL. No spin lock, kernel pointer or IRP is handed
@@ -160,7 +203,7 @@ mod exchange {
         op: Op,
         handle: u64,
         offset: u64,
-        name: &[u8],
+        data: &[u8],
         out: &mut [u8],
     ) -> Result<(u64, usize), NTSTATUS> {
         let (sequence, expected) = locked(|q| {
@@ -175,30 +218,38 @@ mod exchange {
             let length = match op {
                 Op::Read => out.len(),
                 Op::List => 1,
-                _ => name.len(),
+                _ => data.len(),
             } as u32;
             let req = Request {
                 op,
                 handle,
                 offset,
-                data: name,
+                data,
                 session,
                 sequence,
                 length,
             };
-            let expected = Expected::for_request(&req).ok_or(STATUS_INVALID_PARAMETER)?;
-            let mut frame = [0u8; nixmount_protocol::request::HEADER + 255];
-            let n = req.encode(&mut frame).ok_or(STATUS_INVALID_PARAMETER)?;
-            q.broker
-                .post(frame.get(..n).ok_or(STATUS_INVALID_PARAMETER)?)
-                .map_err(|_| STATUS_DEVICE_BUSY)?;
+            let expected = q
+                .broker
+                .post_view(&req, q.view.writable)
+                .map_err(|e| match e {
+                    Error::Busy => STATUS_DEVICE_BUSY,
+                    Error::Unsupported => STATUS_MEDIA_WRITE_PROTECTED,
+                    _ => STATUS_INVALID_PARAMETER,
+                })?;
             q.view.sequence = sequence;
             // SAFETY: a successful post is the only transition that resets
             // the event. Other callers get Busy until take() or disconnect.
             unsafe { KeClearEvent(event()) };
+            wake_worker();
             Ok((sequence, expected))
         })?;
-        let timeout = -10_000_000i64;
+        // Flush can commit a whole filesystem transaction and wait for media.
+        let timeout = if op == Op::Flush {
+            -100_000_000i64
+        } else {
+            -10_000_000i64
+        };
         // SAFETY: bounded, non-alertable kernel wait on resident storage,
         // after releasing the queue spin lock. Driver dispatch owns the IRP.
         let wait = unsafe { KeWaitForSingleObject(event().cast(), 0, 0, false, &timeout) };
@@ -221,6 +272,11 @@ mod exchange {
                 Status::Invalid => return Err(STATUS_INVALID_PARAMETER),
                 Status::Unsupported => return Err(STATUS_NOT_SUPPORTED),
                 Status::Io => return Err(STATUS_IO_DEVICE_ERROR),
+                Status::Exists => return Err(STATUS_OBJECT_NAME_COLLISION),
+                Status::NoSpace => return Err(STATUS_DISK_FULL),
+                Status::ReadOnly => return Err(STATUS_MEDIA_WRITE_PROTECTED),
+                Status::NotDir => return Err(STATUS_NOT_A_DIRECTORY),
+                Status::IsDir => return Err(STATUS_FILE_IS_A_DIRECTORY),
             }
             let n = reply.payload.len();
             out.get_mut(..n)
@@ -257,7 +313,14 @@ pub fn supported(code: u32) -> bool {
         code,
         broker::CONNECT | broker::FETCH | broker::ANSWER | broker::CANCEL
     ) || (cfg!(feature = "lab")
-        && matches!(code, broker::LAB_POST | broker::LAB_TAKE | broker::LAB_BIND))
+        && matches!(
+            code,
+            broker::LAB_POST
+                | broker::LAB_TAKE
+                | broker::LAB_BIND
+                | broker::LAB_BIND_WRITE
+                | broker::LAB_WAIT
+        ))
 }
 
 pub unsafe fn control(
@@ -270,6 +333,14 @@ pub unsafe fn control(
     if buf.is_null() || input == 0 || input > FRAME || output > FRAME {
         return (STATUS_INVALID_PARAMETER, 0);
     }
+    #[cfg(feature = "lab")]
+    if code == broker::LAB_WAIT {
+        // SAFETY: exact METHOD_BUFFERED code. Never retain an IRP buffer in the queue.
+        let status = wait_for_request(file, unsafe { core::slice::from_raw_parts(buf, input) });
+        if status != STATUS_SUCCESS {
+            return (status, 0);
+        }
+    }
     locked(|q| {
         // SAFETY: these exact METHOD_BUFFERED codes provide one resident buffer
         // of max(input, output) bytes. Only its input prefix is initialized.
@@ -280,10 +351,12 @@ pub unsafe fn control(
         if q.view.owner != 0 && matches!(code, broker::LAB_POST | broker::LAB_TAKE) {
             return (STATUS_ACCESS_DENIED, 0);
         }
-        let operation = if cfg!(feature = "lab") && code == broker::LAB_BIND {
-            broker::CONNECT
-        } else {
-            code
+        let operation = match code {
+            #[cfg(feature = "lab")]
+            broker::LAB_BIND | broker::LAB_BIND_WRITE => broker::CONNECT,
+            #[cfg(feature = "lab")]
+            broker::LAB_WAIT => broker::FETCH,
+            _ => code,
         };
         match q.broker.control(file, operation, bytes, output) {
             Ok(data) if data.len() <= output => {
@@ -292,10 +365,13 @@ pub unsafe fn control(
                 let n = data.len();
                 #[cfg(feature = "lab")]
                 match code {
-                    broker::LAB_BIND => {
+                    broker::LAB_BIND | broker::LAB_BIND_WRITE => {
+                        clear_posted();
                         q.view.owner = file;
+                        q.view.writable = code == broker::LAB_BIND_WRITE;
                         q.view.session = unsafe { ptr::read_unaligned(buf.cast::<u64>()) };
                     }
+                    broker::LAB_WAIT | broker::FETCH if q.view.owner == file => clear_posted(),
                     broker::ANSWER if q.view.owner == file => signal(),
                     broker::CANCEL if q.view.owner == file => q.disconnect(),
                     _ => {}

@@ -9,6 +9,11 @@
 //! the lab device meanwhile.
 //! `--view-checks`: each fixture bound to the lab view with LAB_BIND and read
 //! through a temporary drive letter, removed afterwards.
+//! `--write-checks`, `--copy-checks`, `--semantics-checks`, `--pressure-checks`:
+//! disposable in-memory fixtures bound with LAB_BIND_WRITE, written through
+//! a temporary drive letter and verified after detach. `--disk-checks` uses
+//! fresh delete-on-close fixture files on the guest's virtual disk instead.
+//! All writable checks require the guest marker. See driver_lab/write.rs.
 use fscore::{BlockDev, Filesystem, FsError, MountOpts};
 use nixmount_drive::Session;
 use nixmount_protocol::{
@@ -158,6 +163,13 @@ impl Drop for SharedFile {
 #[cfg(windows)]
 #[path = "driver_lab/view.rs"]
 mod view;
+
+#[cfg(windows)]
+#[path = "driver_lab/semantics.rs"]
+mod semantics;
+#[cfg(windows)]
+#[path = "driver_lab/write.rs"]
+mod write;
 
 #[cfg(windows)]
 struct LabDevice(std::fs::File);
@@ -359,19 +371,28 @@ const FIXTURES: [(&str, &[u8]); 2] = [
     ),
 ];
 
-fn fixture(name: &str, compressed: &[u8]) -> io::Result<Box<dyn Filesystem>> {
+fn decompress(compressed: &[u8]) -> io::Result<Vec<u8>> {
     let mut bytes = vec![];
     flate2::read::GzDecoder::new(compressed).read_to_end(&mut bytes)?;
-    let dev = Arc::new(Fixture(bytes));
+    Ok(bytes)
+}
+
+/// Opens a fixture's engine on `dev`. `write` only asks: the engine decides.
+fn mount(name: &str, dev: Arc<dyn BlockDev>, write: bool) -> io::Result<Box<dyn Filesystem>> {
     let opts = MountOpts {
-        write: false,
+        write,
         cache_bytes: 0,
     };
-    Ok(if name == "ext4" {
-        Box::new(ext4::Ext4::open(dev, opts).unwrap())
+    let fs: fscore::Result<Box<dyn Filesystem>> = if name == "ext4" {
+        ext4::Ext4::open(dev, opts).map(|fs| Box::new(fs) as _)
     } else {
-        Box::new(btrfs::Btrfs::open(vec![dev], opts).unwrap())
-    })
+        btrfs::Btrfs::open(vec![dev], opts).map(|fs| Box::new(fs) as _)
+    };
+    fs.map_err(|e| io::Error::other(format!("open {name} (write={write}): {e}")))
+}
+
+fn fixture(name: &str, compressed: &[u8]) -> io::Result<Box<dyn Filesystem>> {
+    mount(name, Arc::new(Fixture(decompress(compressed)?)), false)
 }
 
 fn run(link: &mut dyn Link) -> io::Result<()> {
@@ -676,8 +697,29 @@ fn main() -> io::Result<()> {
     if args == ["--view-checks"] {
         return view::run();
     }
+    #[cfg(windows)]
+    if args == ["--write-checks"] {
+        return write::run(write::Mode::Write);
+    }
+    #[cfg(windows)]
+    if args == ["--semantics-checks"] {
+        return write::run(write::Mode::Semantics);
+    }
+    #[cfg(windows)]
+    if args == ["--pressure-checks"] {
+        return write::run(write::Mode::Pressure);
+    }
+    #[cfg(windows)]
+    if args == ["--disk-checks"] {
+        return write::run(write::Mode::Disk);
+    }
+    #[cfg(windows)]
+    if args == ["--copy-checks"] {
+        return write::run(write::Mode::Copy);
+    }
     Err(io::Error::other(
-        "expected no arguments, --device, --device-checks or --view-checks on a Windows test VM",
+        "expected no arguments, --device, --device-checks, --view-checks, --write-checks, --pressure-checks, --semantics-checks or \
+         --copy-checks or --disk-checks on a Windows test VM",
     ))
 }
 

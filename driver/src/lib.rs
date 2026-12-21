@@ -1,4 +1,4 @@
-//! NixMount's x64 WDM control device and lab-only read-only file view.
+//! NixMount's x64 WDM control device and lab-only file view.
 //! Build separately from the userspace workspace with driver/build.ps1.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -8,6 +8,7 @@ compile_error!("Only the x64 Windows MSVC driver layout has been checked.");
 mod queue;
 #[cfg(feature = "lab")]
 mod view;
+
 use core::{mem::offset_of, ptr};
 use nixmount_protocol::{CONTROL_ONLY, DEVICE_TYPE, GET_CAPABILITIES, HELLO_SIZE};
 use windows_sys::{
@@ -221,11 +222,13 @@ pub unsafe extern "system" fn DriverEntry(
                 IRP_MJ_CLOSE,
                 IRP_MJ_READ,
                 IRP_MJ_WRITE,
+                IRP_MJ_FLUSH_BUFFERS,
                 IRP_MJ_DIRECTORY_CONTROL,
                 IRP_MJ_DEVICE_CONTROL,
                 IRP_MJ_QUERY_INFORMATION,
                 IRP_MJ_QUERY_VOLUME_INFORMATION,
                 IRP_MJ_SET_INFORMATION,
+                IRP_MJ_SET_SECURITY,
             ] {
                 (*driver).MajorFunction[major as usize] = Some(dispatch);
             }
