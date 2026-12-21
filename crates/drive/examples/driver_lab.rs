@@ -1,15 +1,29 @@
-//! No disk discovery, paths or mounts. The only sources are compiled-in fixtures.
+//! No disk discovery or caller-supplied paths. Only compiled-in fixtures are served.
+//!
+//! No arguments: the owner, cleanup and race checks against an in-process
+//! model of the driver, then the fixtures through the in-process broker.
+//! `--device`: the fixtures through an already running lab driver.
+//! `--device-checks`: kernel dispatch, independent owners, stale sessions,
+//! cleanup with pending work and bounded connect/close races on the lab driver,
+//! then the fixtures. Session numbers are counted, so no other client may use
+//! the lab device meanwhile.
+//! `--view-checks`: each fixture bound to the lab view with LAB_BIND and read
+//! through a temporary drive letter, removed afterwards.
 use fscore::{BlockDev, Filesystem, FsError, MountOpts};
 use nixmount_drive::Session;
 use nixmount_protocol::{
-    broker::{Broker, ANSWER, CANCEL, CONNECT, FETCH, LAB_POST, LAB_TAKE},
+    broker::{self, Broker, ANSWER, CANCEL, CONNECT, FETCH, LAB_POST, LAB_TAKE},
     reply::{Expected, Status, FILE, FRAME, HEADER},
     request::{Op, Request, ROOT},
     VERSION,
 };
 use std::{
     io::{self, Read},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier, Mutex,
+    },
+    thread,
 };
 
 struct Fixture(Vec<u8>);
@@ -40,49 +54,196 @@ impl BlockDev for Fixture {
     }
 }
 
+/// Broker refusals as both transports report them. The driver maps Stale and
+/// Invalid to one status, so they are indistinguishable here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    Denied,
+    Busy,
+    Invalid,
+    Short,
+    Unsupported,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Os(i32),
+}
+
+impl From<broker::Error> for Refusal {
+    fn from(e: broker::Error) -> Self {
+        match e {
+            broker::Error::Denied => Self::Denied,
+            broker::Error::Busy => Self::Busy,
+            broker::Error::Invalid | broker::Error::Stale => Self::Invalid,
+            broker::Error::Short => Self::Short,
+            broker::Error::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+impl From<Refusal> for io::Error {
+    fn from(r: Refusal) -> Self {
+        io::Error::other(format!("{r:?}"))
+    }
+}
+
+/// One control file. Dropping it closes the file, which releases its session.
 trait Link {
-    fn call(&mut self, code: u32, input: &[u8]) -> io::Result<Vec<u8>>;
+    fn call_with(&mut self, code: u32, input: &[u8], capacity: usize) -> Result<Vec<u8>, Refusal>;
+    fn call(&mut self, code: u32, input: &[u8]) -> Result<Vec<u8>, Refusal> {
+        self.call_with(code, input, FRAME)
+    }
 }
 
 impl Link for Broker {
-    fn call(&mut self, code: u32, input: &[u8]) -> io::Result<Vec<u8>> {
-        self.control(1, code, input, FRAME)
+    fn call_with(&mut self, code: u32, input: &[u8], capacity: usize) -> Result<Vec<u8>, Refusal> {
+        self.control(1, code, input, capacity)
             .map(Vec::from)
-            .map_err(|e| io::Error::other(format!("{e:?}")))
+            .map_err(Refusal::from)
     }
 }
+
+/// Opens independent control files, each its own owner.
+trait Lab: Sync {
+    fn open(&self) -> io::Result<Box<dyn Link + Send>>;
+}
+
+/// In-process model of the driver: one broker, a distinct owner per file and
+/// cleanup when a file closes, as IRP_MJ_CLEANUP does.
+struct Shared {
+    broker: Arc<Mutex<Broker>>,
+    next: AtomicUsize,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            broker: Arc::new(Mutex::new(Broker::new())),
+            next: AtomicUsize::new(1),
+        }
+    }
+}
+
+struct SharedFile {
+    broker: Arc<Mutex<Broker>>,
+    owner: usize,
+}
+
+impl Lab for Shared {
+    fn open(&self) -> io::Result<Box<dyn Link + Send>> {
+        Ok(Box::new(SharedFile {
+            broker: self.broker.clone(),
+            owner: self.next.fetch_add(1, Ordering::Relaxed),
+        }))
+    }
+}
+
+impl Link for SharedFile {
+    fn call_with(&mut self, code: u32, input: &[u8], capacity: usize) -> Result<Vec<u8>, Refusal> {
+        self.broker
+            .lock()
+            .unwrap()
+            .control(self.owner, code, input, capacity)
+            .map(Vec::from)
+            .map_err(Refusal::from)
+    }
+}
+
+impl Drop for SharedFile {
+    fn drop(&mut self) {
+        if let Ok(mut broker) = self.broker.lock() {
+            broker.cleanup(self.owner);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[path = "driver_lab/view.rs"]
+mod view;
 
 #[cfg(windows)]
 struct LabDevice(std::fs::File);
 
 #[cfg(windows)]
+impl LabDevice {
+    fn open() -> io::Result<Self> {
+        // Vendor functions require both read and write access on the handle.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(r"\\?\GLOBALROOT\Device\NixMountLab")
+            .map(Self)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => {
+                    io::Error::new(e.kind(), "the NixMountLab driver is not running")
+                }
+                _ => e,
+            })
+    }
+}
+
+#[cfg(windows)]
 impl Link for LabDevice {
-    fn call(&mut self, code: u32, input: &[u8]) -> io::Result<Vec<u8>> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::IO::DeviceIoControl;
-        assert!(input.len() <= FRAME);
-        let mut output = [0; FRAME];
+    fn call_with(&mut self, code: u32, input: &[u8], capacity: usize) -> Result<Vec<u8>, Refusal> {
+        use std::{os::windows::io::AsRawHandle, ptr};
+        use windows_sys::Win32::{
+            Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_BUSY, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
+                ERROR_INVALID_PARAMETER,
+            },
+            System::IO::DeviceIoControl,
+        };
+        let mut output = vec![0u8; capacity];
         let mut returned = 0;
         // SAFETY: synchronous handle, input and output remain live and distinct.
+        // Empty buffers are passed as null with a zero length.
         let ok = unsafe {
             DeviceIoControl(
                 self.0.as_raw_handle(),
                 code,
-                input.as_ptr().cast(),
-                input.len() as u32,
-                output.as_mut_ptr().cast(),
-                FRAME as u32,
+                if input.is_empty() {
+                    ptr::null()
+                } else {
+                    input.as_ptr().cast()
+                },
+                u32::try_from(input.len()).expect("input length"),
+                if capacity == 0 {
+                    ptr::null_mut()
+                } else {
+                    output.as_mut_ptr().cast()
+                },
+                u32::try_from(capacity).expect("output capacity"),
                 &mut returned,
-                std::ptr::null_mut(),
+                ptr::null_mut(),
             )
         };
         if ok == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            // The driver's NTSTATUS values as Win32 translates them.
+            return Err(match u32::try_from(error) {
+                Ok(ERROR_ACCESS_DENIED) => Refusal::Denied,
+                Ok(ERROR_BUSY) => Refusal::Busy,
+                Ok(ERROR_INVALID_PARAMETER) => Refusal::Invalid,
+                Ok(ERROR_INSUFFICIENT_BUFFER) => Refusal::Short,
+                Ok(ERROR_INVALID_FUNCTION) => Refusal::Unsupported,
+                _ => Refusal::Os(error),
+            });
         }
-        output
-            .get(..returned as usize)
-            .map(Vec::from)
-            .ok_or_else(|| io::Error::other("invalid byte count"))
+        let returned = returned as usize;
+        if returned > capacity {
+            return Err(Refusal::Os(-1));
+        }
+        output.truncate(returned);
+        Ok(output)
+    }
+}
+
+/// Every open is a new file object on the lab device.
+#[cfg(windows)]
+struct Device;
+
+#[cfg(windows)]
+impl Lab for Device {
+    fn open(&self) -> io::Result<Box<dyn Link + Send>> {
+        Ok(Box::new(LabDevice::open()?))
     }
 }
 
@@ -104,7 +265,10 @@ fn check(link: &mut dyn Link, fs: Box<dyn Filesystem>) -> io::Result<()> {
     let mut response = [0; FRAME];
     let len = request.encode(&mut frame).unwrap();
     // Neither side may accept this operation or advance its sequence number.
-    assert!(link.call(LAB_POST, &frame[..len]).is_err());
+    assert_eq!(
+        link.call(LAB_POST, &frame[..len]),
+        Err(Refusal::Unsupported)
+    );
     assert!(matches!(
         service.serve_read_only(&frame[..len], &mut response),
         Err(FsError::ReadOnly)
@@ -184,32 +348,309 @@ fn status(reply: &[u8]) -> u32 {
     u32::from_le_bytes(reply[4..8].try_into().unwrap())
 }
 
+const FIXTURES: [(&str, &[u8]); 2] = [
+    (
+        "ext4",
+        include_bytes!("../../../tests/fixtures/ext4-default.img.gz"),
+    ),
+    (
+        "btrfs",
+        include_bytes!("../../../tests/fixtures/btrfs-default.img.gz"),
+    ),
+];
+
+fn fixture(name: &str, compressed: &[u8]) -> io::Result<Box<dyn Filesystem>> {
+    let mut bytes = vec![];
+    flate2::read::GzDecoder::new(compressed).read_to_end(&mut bytes)?;
+    let dev = Arc::new(Fixture(bytes));
+    let opts = MountOpts {
+        write: false,
+        cache_bytes: 0,
+    };
+    Ok(if name == "ext4" {
+        Box::new(ext4::Ext4::open(dev, opts).unwrap())
+    } else {
+        Box::new(btrfs::Btrfs::open(vec![dev], opts).unwrap())
+    })
+}
+
 fn run(link: &mut dyn Link) -> io::Result<()> {
-    for (name, compressed) in [
-        (
-            "ext4",
-            include_bytes!("../../../tests/fixtures/ext4-default.img.gz").as_slice(),
-        ),
-        (
-            "btrfs",
-            include_bytes!("../../../tests/fixtures/btrfs-default.img.gz").as_slice(),
-        ),
-    ] {
-        let mut bytes = vec![];
-        flate2::read::GzDecoder::new(compressed).read_to_end(&mut bytes)?;
-        let dev = Arc::new(Fixture(bytes));
-        let opts = MountOpts {
-            write: false,
-            cache_bytes: 0,
-        };
-        let fs: Box<dyn Filesystem> = if name == "ext4" {
-            Box::new(ext4::Ext4::open(dev, opts).unwrap())
-        } else {
-            Box::new(btrfs::Btrfs::open(vec![dev], opts).unwrap())
-        };
-        check(link, fs)?;
+    for (name, compressed) in FIXTURES {
+        check(link, fixture(name, compressed)?)?;
         println!("{name} fixture passed");
     }
+    Ok(())
+}
+
+fn connect(link: &mut dyn Link) -> Result<u64, Refusal> {
+    let id = link.call(CONNECT, &VERSION.to_le_bytes())?;
+    Ok(u64::from_le_bytes(
+        id.try_into().expect("8-byte session ID"),
+    ))
+}
+
+/// A three-byte read of handle 2. Only the broker sees it, never a filesystem.
+fn read_frame(session: u64, sequence: u64) -> Vec<u8> {
+    let mut frame = [0; FRAME];
+    let req = Request {
+        op: Op::Read,
+        session,
+        sequence,
+        handle: 2,
+        offset: 0,
+        length: 3,
+        data: &[],
+    };
+    let len = req.encode(&mut frame).unwrap();
+    frame[..len].to_vec()
+}
+
+fn read_reply(frame: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; HEADER];
+    Expected::for_request(&Request::decode(frame).unwrap())
+        .unwrap()
+        .header(&mut bytes, Status::Ok, 0)
+        .unwrap();
+    bytes.extend_from_slice(data);
+    bytes
+}
+
+/// LAB_TAKE input: session, then sequence.
+fn ticket(session: u64, sequence: u64) -> Vec<u8> {
+    [session.to_le_bytes(), sequence.to_le_bytes()].concat()
+}
+
+/// Leaves the session's first request in one phase: 0 idle, 1 queued,
+/// 2 delivered, 3 answered, 4 collected and the session cancelled.
+fn advance(link: &mut dyn Link, session: u64, phase: usize) -> Result<(), Refusal> {
+    let id = session.to_le_bytes();
+    let frame = read_frame(session, 1);
+    let reply = read_reply(&frame, b"abc");
+    if phase >= 1 {
+        link.call(LAB_POST, &frame)?;
+    }
+    if phase >= 2 {
+        assert_eq!(link.call(FETCH, &id)?, frame);
+    }
+    if phase >= 3 {
+        link.call(ANSWER, &reply)?;
+    }
+    if phase >= 4 {
+        assert_eq!(link.call(LAB_TAKE, &ticket(session, 1))?, reply);
+        link.call(CANCEL, &id)?;
+    }
+    Ok(())
+}
+
+fn exchange(link: &mut dyn Link, session: u64, sequence: u64) -> Result<(), Refusal> {
+    let frame = read_frame(session, sequence);
+    let reply = read_reply(&frame, b"new");
+    link.call(LAB_POST, &frame)?;
+    assert_eq!(link.call(FETCH, &session.to_le_bytes())?, frame);
+    link.call(ANSWER, &reply)?;
+    assert_eq!(link.call(LAB_TAKE, &ticket(session, sequence))?, reply);
+    Ok(())
+}
+
+/// Driver dispatch outside the broker: capabilities and buffer filters.
+#[cfg(windows)]
+fn kernel_checks(lab: &dyn Lab) -> io::Result<()> {
+    use nixmount_protocol::{
+        capabilities, CONTROL_ONLY, DEVICE_TYPE, GET_CAPABILITIES, HELLO_SIZE,
+    };
+    use Refusal::*;
+    // The last vendor function, read and write access. Never assigned.
+    let unknown = (DEVICE_TYPE << 16) | (3 << 14) | (0xfff << 2);
+    let version = VERSION.to_le_bytes();
+    let mut k = lab.open()?;
+    let hello = k.call_with(GET_CAPABILITIES, &[], HELLO_SIZE)?;
+    assert_eq!(hello, CONTROL_ONLY);
+    let caps = capabilities(&hello).expect("compatible capabilities");
+    assert!(!caps.mount && !caps.write && caps.max_transfer == 0);
+    assert_eq!(k.call_with(GET_CAPABILITIES, &[], FRAME)?, CONTROL_ONLY);
+    assert_eq!(
+        k.call_with(GET_CAPABILITIES, &[], HELLO_SIZE - 1),
+        Err(Short)
+    );
+    assert_eq!(
+        k.call_with(GET_CAPABILITIES, &[0], HELLO_SIZE),
+        Err(Invalid)
+    );
+    assert_eq!(k.call(unknown, &version), Err(Unsupported));
+    // None of these may connect the file.
+    assert_eq!(k.call(CONNECT, &[]), Err(Invalid));
+    assert_eq!(k.call_with(CONNECT, &version, FRAME + 1), Err(Invalid));
+    assert_eq!(k.call_with(CONNECT, &version, 7), Err(Short));
+    assert_eq!(k.call(CONNECT, &[0, 0]), Err(Invalid));
+    let mut owner = lab.open()?;
+    let session = connect(&mut *owner)?;
+    // Capabilities stay readable from a file that does not own the session.
+    assert_eq!(
+        k.call_with(GET_CAPABILITIES, &[], HELLO_SIZE)?,
+        CONTROL_ONLY
+    );
+    assert_eq!(k.call(CANCEL, &session.to_le_bytes()), Err(Denied));
+    owner.call(CANCEL, &session.to_le_bytes())?;
+    Ok(())
+}
+
+/// Two independent files: only the owner may touch its session, and a
+/// cancelled session stays dead after ownership moves.
+fn owner_checks(lab: &dyn Lab) -> io::Result<()> {
+    use Refusal::*;
+    let (mut a, mut b) = (lab.open()?, lab.open()?);
+    let s = connect(&mut *a)?;
+    let id = s.to_le_bytes();
+    assert_eq!(connect(&mut *b), Err(Busy));
+    let frame = read_frame(s, 1);
+    let reply = read_reply(&frame, b"abc");
+    let take = ticket(s, 1);
+    let denied = |other: &mut dyn Link| {
+        for (code, input) in [
+            (FETCH, &id[..]),
+            (ANSWER, &reply),
+            (CANCEL, &id),
+            (LAB_POST, &frame),
+            (LAB_TAKE, &take),
+        ] {
+            assert_eq!(other.call(code, input), Err(Denied), "{code:#x}");
+        }
+    };
+    denied(&mut *b);
+    a.call(LAB_POST, &frame)?;
+    denied(&mut *b);
+    assert_eq!(a.call(LAB_POST, &frame), Err(Busy));
+    assert_eq!(a.call(LAB_TAKE, &take), Err(Busy));
+    assert_eq!(a.call_with(FETCH, &id, frame.len() - 1), Err(Short));
+    assert_eq!(a.call(FETCH, &id)?, frame);
+    denied(&mut *b);
+    assert_eq!(a.call(FETCH, &id), Err(Busy));
+    // Malformed or mismatched replies leave the delivered request pending.
+    assert_eq!(a.call(ANSWER, &reply[..HEADER - 1]), Err(Invalid));
+    assert_eq!(a.call(ANSWER, &read_reply(&frame, b"abcd")), Err(Invalid));
+    assert_eq!(
+        a.call(ANSWER, &read_reply(&read_frame(s, 2), b"abc")),
+        Err(Invalid)
+    );
+    a.call(ANSWER, &reply)?;
+    denied(&mut *b);
+    assert_eq!(a.call_with(LAB_TAKE, &take, reply.len() - 1), Err(Short));
+    assert_eq!(a.call(LAB_TAKE, &ticket(s, 2)), Err(Invalid));
+    assert_eq!(a.call(LAB_TAKE, &take)?, reply);
+    assert_eq!(a.call(LAB_TAKE, &take), Err(Busy));
+    // Sequences neither replay nor skip.
+    assert_eq!(a.call(LAB_POST, &frame), Err(Invalid));
+    assert_eq!(a.call(LAB_POST, &read_frame(s, 3)), Err(Invalid));
+    a.call(LAB_POST, &read_frame(s, 2))?;
+    assert_eq!(a.call(CANCEL, &(s + 1).to_le_bytes()), Err(Invalid));
+    a.call(CANCEL, &id)?;
+    assert_eq!(a.call(FETCH, &id), Err(Denied));
+    let s2 = connect(&mut *b)?;
+    assert!(s2 > s);
+    assert_eq!(connect(&mut *a), Err(Busy));
+    stale(&mut *b, s);
+    exchange(&mut *b, s2, 1)?;
+    b.call(CANCEL, &s2.to_le_bytes())?;
+    Ok(())
+}
+
+/// The current owner can reach nothing of an older session.
+fn stale(link: &mut dyn Link, old: u64) {
+    use Refusal::*;
+    let id = old.to_le_bytes();
+    assert_eq!(link.call(FETCH, &id), Err(Invalid));
+    assert_eq!(link.call(CANCEL, &id), Err(Invalid));
+    assert_eq!(link.call(LAB_POST, &read_frame(old, 1)), Err(Invalid));
+    for sequence in 1..=2 {
+        assert_eq!(link.call(LAB_TAKE, &ticket(old, sequence)), Err(Invalid));
+    }
+}
+
+/// Closes the owning file with work in each phase, then reconnects on another.
+fn cleanup_checks(lab: &dyn Lab) -> io::Result<()> {
+    for phase in 0..=3 {
+        let mut a = lab.open()?;
+        let old = connect(&mut *a)?;
+        advance(&mut *a, old, phase)?;
+        drop(a);
+        let mut b = lab.open()?;
+        let new = connect(&mut *b)?;
+        assert!(new > old, "phase {phase}");
+        stale(&mut *b, old);
+        // Nothing of the old request is still queued.
+        assert_eq!(b.call(FETCH, &new.to_le_bytes()), Err(Refusal::Busy));
+        exchange(&mut *b, new, 1)?;
+        exchange(&mut *b, new, 2)?;
+        // Closed without CANCEL. The next connect proves the release.
+    }
+    Ok(())
+}
+
+const RACE_THREADS: usize = 4;
+const RACE_ROUNDS: usize = 32;
+
+/// Bounded open/connect/close loops on independent files. The schedule varies,
+/// the checked invariants do not: one owner at a time, its exchange never
+/// disturbed, every session issued once and counted, no ownership leaked.
+fn race_checks(lab: &dyn Lab) -> io::Result<usize> {
+    let base = connect(&mut *lab.open()?)?;
+    // Released before anything can fail, so no worker waits forever.
+    let start = &Barrier::new(RACE_THREADS);
+    let mut won = thread::scope(|scope| {
+        let workers: Vec<_> = (0..RACE_THREADS)
+            .map(|t| {
+                scope.spawn(move || -> io::Result<Vec<u64>> {
+                    start.wait();
+                    let mut won = vec![];
+                    for round in 0..RACE_ROUNDS {
+                        let mut link = lab.open()?;
+                        match connect(&mut *link) {
+                            Ok(session) => {
+                                assert_eq!(connect(&mut *lab.open()?), Err(Refusal::Busy));
+                                advance(&mut *link, session, (t + round) % 5)?;
+                                won.push(session);
+                            }
+                            Err(Refusal::Busy) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    Ok(won)
+                })
+            })
+            .collect();
+        workers.into_iter().try_fold(vec![], |mut all, w| {
+            all.extend(w.join().expect("race worker panicked")?);
+            io::Result::Ok(all)
+        })
+    })?;
+    won.sort_unstable();
+    let count = won.len();
+    won.dedup();
+    assert_eq!(won.len(), count, "a session number was issued twice");
+    // The first connect of all finds no owner.
+    assert!(count >= 1 && won[0] > base);
+    let mut last = lab.open()?;
+    let session = connect(&mut *last)?;
+    assert_eq!(
+        session,
+        base + count as u64 + 1,
+        "connects went uncounted, or another client used the lab device"
+    );
+    exchange(&mut *last, session, 1)?;
+    last.call(CANCEL, &session.to_le_bytes())?;
+    Ok(count)
+}
+
+fn protocol_checks(lab: &dyn Lab) -> io::Result<()> {
+    owner_checks(lab)?;
+    println!("independent owners and stale sessions passed");
+    cleanup_checks(lab)?;
+    println!("cleanup with pending work passed");
+    let won = race_checks(lab)?;
+    println!(
+        "connect/close races passed, {won} of {} attempts owned a session",
+        RACE_THREADS * RACE_ROUNDS
+    );
     Ok(())
 }
 
@@ -217,22 +658,35 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() {
         println!("Testing the in-process broker with embedded images");
+        protocol_checks(&Shared::new())?;
         return run(&mut Broker::new());
     }
     #[cfg(windows)]
     if args == ["--device"] {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(r"\\?\GLOBALROOT\Device\NixMountLab")?;
-        return run(&mut LabDevice(file));
+        return run(&mut LabDevice::open()?);
+    }
+    #[cfg(windows)]
+    if args == ["--device-checks"] {
+        kernel_checks(&Device)?;
+        println!("kernel dispatch passed");
+        protocol_checks(&Device)?;
+        return run(&mut LabDevice::open()?);
+    }
+    #[cfg(windows)]
+    if args == ["--view-checks"] {
+        return view::run();
     }
     Err(io::Error::other(
-        "expected no arguments or --device on a Windows test VM",
+        "expected no arguments, --device, --device-checks or --view-checks on a Windows test VM",
     ))
 }
 
 #[test]
 fn embedded_read_only_roundtrip() {
     run(&mut Broker::new()).unwrap();
+}
+
+#[test]
+fn device_checks_hold_for_the_in_process_model() {
+    protocol_checks(&Shared::new()).unwrap();
 }

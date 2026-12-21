@@ -14,7 +14,10 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
 
 ## Hostile disks
 
-- **No kernel code.** A parser bug can't compromise the kernel, because no parser runs there.
+- **User-mode parsing.** The desktop app loads no NixMount kernel driver. Even in
+  the [isolated driver lab](../driver/README.md), the filesystem engines run in
+  user mode. The lab driver handles Windows I/O and validates protocol messages.
+  Its kernel code is experimental and should only run in a disposable VM.
 - **Memory safety.** The engines are `#![forbid(unsafe_code)]`. Out-of-bounds reads return zero
   or an error, and offsets and sizes from the disk are range-checked before use.
 - **Bounded work.** Tree walks, directory walks, journal scans, partition chains and decompression

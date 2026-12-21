@@ -1,4 +1,4 @@
-//! NixMount's x64 WDM control device. No volume creation or disk I/O yet.
+//! NixMount's x64 WDM control device and lab-only read-only file view.
 //! Build separately from the userspace workspace with driver/build.ps1.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -6,7 +6,8 @@
 compile_error!("Only the x64 Windows MSVC driver layout has been checked.");
 
 mod queue;
-
+#[cfg(feature = "lab")]
+mod view;
 use core::{mem::offset_of, ptr};
 use nixmount_protocol::{CONTROL_ONLY, DEVICE_TYPE, GET_CAPABILITIES, HELLO_SIZE};
 use windows_sys::{
@@ -131,9 +132,39 @@ unsafe extern "system" fn control(_: *const DEVICE_OBJECT, irp: *mut IRP) -> NTS
 }
 
 unsafe extern "system" fn unload(driver: *const DRIVER_OBJECT) {
-    // SAFETY: the only object created by this driver, with no outstanding work.
+    // SAFETY: unload runs after the last file and dispatch reference is gone.
     unsafe {
-        IoDeleteDevice((*driver).DeviceObject);
+        let mut device = (*driver).DeviceObject;
+        while !device.is_null() {
+            let next = (*device).NextDevice;
+            IoDeleteDevice(device);
+            device = next;
+        }
+    }
+}
+
+#[cfg(feature = "lab")]
+unsafe extern "system" fn dispatch(device: *const DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+    // SAFETY: Windows supplies a live device and current stack location for
+    // each synchronous dispatch. Control and file requests use separate devices.
+    unsafe {
+        let sp = (*irp)
+            .Tail
+            .Overlay
+            .Anonymous2
+            .Anonymous
+            .CurrentStackLocation;
+        if (*device).DeviceType == view::TYPE {
+            return match view::request(irp, sp) {
+                Ok(n) => complete(irp, STATUS_SUCCESS, n),
+                Err(e) => complete(irp, e, 0),
+            };
+        }
+        match (*sp).MajorFunction as u32 {
+            IRP_MJ_CREATE | IRP_MJ_CLOSE | IRP_MJ_CLEANUP => accept(device, irp),
+            IRP_MJ_DEVICE_CONTROL => control(device, irp),
+            _ => complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0),
+        }
     }
 }
 
@@ -178,6 +209,45 @@ pub unsafe extern "system" fn DriverEntry(
         );
         if status < 0 {
             return status;
+        }
+        #[cfg(feature = "lab")]
+        {
+            use windows_sys::Wdk::{
+                Storage::FileSystem::DO_BUFFERED_IO, System::SystemServices::*,
+            };
+            for major in [
+                IRP_MJ_CREATE,
+                IRP_MJ_CLEANUP,
+                IRP_MJ_CLOSE,
+                IRP_MJ_READ,
+                IRP_MJ_WRITE,
+                IRP_MJ_DIRECTORY_CONTROL,
+                IRP_MJ_DEVICE_CONTROL,
+                IRP_MJ_QUERY_INFORMATION,
+                IRP_MJ_QUERY_VOLUME_INFORMATION,
+                IRP_MJ_SET_INFORMATION,
+            ] {
+                (*driver).MajorFunction[major as usize] = Some(dispatch);
+            }
+            let mut volume = ptr::null_mut();
+            RtlInitUnicodeString(&mut name, w!("\\Device\\NixMountLabView"));
+            let view_class = GUID::from_u128(0x6746e660_a17f_4cdc_a053_71f54c529a81);
+            let status = WdmlibIoCreateDeviceSecure(
+                driver,
+                0,
+                &name,
+                view::TYPE,
+                FILE_DEVICE_SECURE_OPEN,
+                0,
+                &acl,
+                &view_class,
+                &mut volume,
+            );
+            if status < 0 {
+                IoDeleteDevice(device);
+                return status;
+            }
+            (*volume).Flags = ((*volume).Flags | DO_BUFFERED_IO) & !DO_DEVICE_INITIALIZING;
         }
         (*driver).DriverUnload = Some(unload);
         (*device).Flags &= !DO_DEVICE_INITIALIZING;

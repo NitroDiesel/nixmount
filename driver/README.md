@@ -4,9 +4,10 @@ The goal is a drive letter that Windows applications can open, edit and flush th
 ordinary file APIs. The NixMount service will own the Linux filesystem and any volume
 keys. Neither WinFsp nor WinBtrfs participates in this design.
 
-**Development only.** The kernel binary creates a restricted control device. It has
-one bounded read-only request queue. There is no volume device, mount point
-or physical disk access. It reports zero mount and write capabilities. The desktop installer and release artifacts exclude the driver.
+**Development only.** The normal driver creates a restricted control device and
+reports zero mount and write capabilities. The separate lab build also exposes
+a read-only file namespace for testing Windows requests against a service.
+Neither driver opens physical disks. Both are excluded from installation and release.
 
 ## Build and inspect
 
@@ -36,7 +37,7 @@ inaccessible driver never enables a mount. The command does not load the driver.
   permission for writes. The separate [read-only adapter](../crates/drive/src/transport.rs)
   rejects writable sessions. Rename refuses replacement. Open files cannot be deleted.
   Names are individual Linux components. Windows name conversion, authorization and
-  sharing rules must be enforced before this interface becomes reachable.
+  sharing rules remain incomplete for general use.
 - `cargo test --locked -p nixmount-protocol -p nixmount-drive` checks framing
   and file operations against in-memory ext4 and Btrfs fixtures. These tests do
   not exercise Windows kernel dispatch.
@@ -56,23 +57,48 @@ before accepting the reply. Only the original request can collect it. Cancellati
 or cleanup discards the session and clears the buffer. A malformed reply or short
 output buffer leaves pending work intact. There are no pending Windows IRPs.
 
-The normal build has no Windows filesystem request producer yet. A separate
-`./driver/build.ps1 -Lab` build produces `NixMountLab.sys` and `lab-headers.txt`.
-Its distinct device name and security class isolate it from the normal driver.
-It adds two test-only control codes to post requests and collect replies on the
-same control file. Only in a disposable VM with that lab driver already running,
-append `-- --device` to the example command to route the fixture exchanges
-through DeviceIoControl. No build or test command loads a driver. The lab
-binary is excluded from installation and release.
+## Windows 11 kernel lab
 
-## Before enabling a drive letter
+`./driver/build.ps1 -Lab` builds the unsigned `NixMountLab.sys` and a separate
+`lab-headers.txt`. The build checks that only this variant contains the view.
+Use a disposable offline VM with no disk passthrough. The commands below require
+the test-signed lab driver already running there. They never install or load it.
+Run as administrator with no other lab clients.
 
-1. Validate the control device and cleanup races in an isolated Windows VM.
-   Connect a service worker and a per-volume kernel request producer. Add bounded
-   waits, cancellation of individual Windows IRPs and timeouts on service loss.
-2. Implement volume creation, Windows access and sharing checks, directory enumeration,
-   file information, close/cleanup and read-only I/O. Test in an isolated Windows VM
-   with Driver Verifier and disposable images.
+```powershell
+.\driver_lab.exe --device-checks
+.\driver_lab.exe --view-checks
+```
+
+The first command probes the kernel control interface, session ownership, stale
+requests, cleanup and connection races before running the fixtures. The second
+starts a [fixture worker](../crates/drive/examples/driver_lab/view.rs) and maps
+a free DOS letter to `\Device\NixMountLabView`. The [view](src/view.rs) handles
+file opens, selected metadata queries, directory enumeration, buffered reads and
+cleanup. The control device accepts only the bound service's replies and blocks
+manual queue injection while the view is active. Closing the service or missing
+a one-second reply deadline invalidates its session and open files.
+
+**Verified in a Windows 11 VM on 2026-12-21.** Both embedded filesystems passed
+300-entry enumeration, nested reads, seeks and EOF, byte comparisons of 17-byte
+and 200,000-byte copies, eight concurrent readers and write-open refusal. The
+harness also checked the 64-open limit, worker loss, timeout, stale handles after
+reconnect and removal of the temporary letter. Copies use delete-on-close files
+on the guest's temporary volume. The driver unloaded after the run.
+
+This proves a Windows file API path through a temporary device alias. The
+lab supports exact-case ASCII components, up to 16 levels, one directory entry
+per query and at most 64 KiB per read. A single worker polls the queue and view
+requests are serialized. Explorer, performance on large transfers, real volumes,
+paging, persistent drive letters and Driver Verifier remain untested.
+
+## Before enabling everyday drive letters
+
+1. Add managed volume creation and dismount, per-user authorization, Windows
+   name and sharing rules, complete metadata, cancellable I/O and a worker that
+   waits for requests without polling.
+2. Test Explorer and normal application copies, service failure and teardown
+   under Driver Verifier on disposable images. Compare data with Linux.
 3. Add write, paging and cache coherence, flush, rename/replace, byte-range locking
    and safe dismount semantics. Test service death, interrupted commits and surprise
    removal. Remount images with Linux and check both content and metadata.

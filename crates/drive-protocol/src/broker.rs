@@ -18,6 +18,9 @@ pub const CANCEL: u32 = ioctl(0x804);
 // Only the isolated lab device exposes the producer and consumer as IOCTLs.
 pub const LAB_POST: u32 = ioctl(0x805);
 pub const LAB_TAKE: u32 = ioctl(0x806);
+/// Connect the isolated lab view to a read-only service. The driver supplies
+/// requests in this mode, so LAB_POST and LAB_TAKE are unavailable.
+pub const LAB_BIND: u32 = ioctl(0x807);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -117,7 +120,7 @@ impl Broker {
     }
 
     /// Returned bytes must be copied into the buffered IRP before unlocking.
-    /// The driver filters the two lab-only functions before calling this method.
+    /// The driver gates lab-only functions and translates LAB_BIND to CONNECT.
     pub fn control(
         &mut self,
         owner: usize,

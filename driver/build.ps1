@@ -58,6 +58,9 @@ if (!($report -match 'subsystem \(Native\)') -or !($report -match 'ntoskrnl.exe'
 # Ensure the lab build cannot accidentally replace the normal control device.
 $contents = [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($sys))
 $normal = $contents.Contains('\Device\NixMountControl')
-$test = $contents.Contains('\Device\NixMountLab')
-if ($normal -eq $test -or $test -ne $Lab.IsPresent) { throw 'Wrong driver variant' }
+$test = $contents.Contains("\Device\NixMountLab`0")
+$view = $contents.Contains("\Device\NixMountLabView`0")
+if ($normal -eq $test -or $test -ne $Lab.IsPresent -or $view -ne $Lab.IsPresent) {
+    throw 'Wrong driver variant'
+}
 Write-Output "Built unsigned development driver $sys"

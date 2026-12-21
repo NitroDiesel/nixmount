@@ -7,8 +7,9 @@ Neither driver is required.
 ## Current status
 
 **Writable Windows drive letters are in development.** The [independent Rust driver](driver/README.md)
-has a read-only request queue and a test harness using embedded images. Windows file
-requests cannot reach the engines through it yet. The desktop installer excludes it.
+has passed read-only drive-letter tests in an isolated Windows 11 VM. The lab
+build serves embedded ext4 and Btrfs images through Windows file APIs. It cannot
+mount your partitions, and the desktop app does not install or load it.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|
