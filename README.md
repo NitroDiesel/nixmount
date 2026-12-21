@@ -22,7 +22,11 @@ caching decrypted files. See the [guide](docs/guide.md) for restrictions.
 
 ## Getting started
 
-[Download NixMount-Setup.exe](https://github.com/NitroDiesel/nixmount/releases/latest/download/NixMount-Setup.exe) for Windows x64. Releases through 0.2.4 use WinFsp.
+**Installer releases are paused** until the independent driver supports reliable
+read/write drive letters and file transfers. The 0.3.0 installer was withdrawn.
+The source tag remains available. Older releases through 0.2.4 use WinFsp.
+
+### Development build for Windows x64
 Use a recent stable Rust toolchain and the Windows SDK to build the desktop program.
 
 ```powershell
@@ -32,8 +36,7 @@ Use a recent stable Rust toolchain and the Windows SDK to build the desktop prog
 ```
 
 Run `target/x86_64-pc-windows-msvc/release/nixmount.exe` to browse without installing. For drive letters enable
-Windows Projected File System and select **Install**. Release builds use the name
-`NixMount-Setup.exe`. Installing over 0.2.4 replaces its service and removes access
+Windows Projected File System and select **Install**. Installing over 0.2.4 replaces its service and removes access
 to writable mounts. Keep the older installation if you depend on those mounts.
 
 ## How far to trust it
