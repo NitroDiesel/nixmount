@@ -181,7 +181,9 @@ fn handle(r: Request) -> Response {
             Ok(c) => Response::Status {
                 mounts: s.mounts.status(),
                 host_available: crate::host::available(),
-                automount_uuids: c.automounts.into_iter().map(|a| a.uuid).collect(),
+                automount_uuids: c.automounts.into_iter()
+                    .filter(|a| a.mount.check_host(false).is_ok())
+                    .map(|a| a.uuid).collect(),
             },
             Err(e) => Response::Error(e),
         },

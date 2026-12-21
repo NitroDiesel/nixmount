@@ -14,6 +14,13 @@ function Invoke-NativeMount {
     if ($LASTEXITCODE) { throw "Failed to run $args" }
 }
 
+function Assert-Refused {
+    # Windows PowerShell 5 turns redirected stderr into a terminating error under Stop.
+    $ErrorActionPreference = 'Continue'
+    & $exe @args 2>&1 | Out-Host
+    if ($LASTEXITCODE -ne 1) { throw "Expected a refusal from $args, got $LASTEXITCODE" }
+}
+
 if (Test-Path "$env:ProgramFiles\NixMount") { throw 'Existing program directory' }
 if (Test-Path "$env:ProgramData\NixMount") { throw 'Existing settings' }
 Invoke-NativeMount driver status
@@ -30,8 +37,7 @@ try {
         $file = [IO.File]::Create($path)
         try { $gz.CopyTo($file) } finally { $file.Dispose(); $gz.Dispose(); $stream.Dispose() }
         $hash = (Get-FileHash $path).Hash
-        & $exe mount $path $letter --rw 2>&1 | Out-Host
-        if (!$LASTEXITCODE) { throw 'A writable projection was accepted' }
+        Assert-Refused mount $path $letter --rw
         Invoke-NativeMount mount $path $letter
         try {
             if ((Get-ChildItem 'R:\' -Filter '*.txt').Name -notcontains 'hello.txt') { throw 'Enumeration failed' }
@@ -47,8 +53,8 @@ try {
         $info = & $tool info $path | Out-String
         if ($info -notmatch '[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}') { throw 'Image identity missing' }
         $uuid = $Matches[0]
-        & $exe import $path $exe /copy.exe --rw --uuid ffffffff-ffff-ffff-ffff-ffffffffffff 2>&1 | Out-Host
-        if (!$LASTEXITCODE -or (Get-FileHash $path).Hash -ne $hash) { throw 'Wrong UUID must leave the image unchanged' }
+        Assert-Refused import $path $exe /copy.exe --rw --uuid ffffffff-ffff-ffff-ffff-ffffffffffff
+        if ((Get-FileHash $path).Hash -ne $hash) { throw 'Wrong UUID must leave the image unchanged' }
         Invoke-NativeMount import $path $exe /copy.exe --rw --uuid $uuid
         & $tool export $path /copy.exe "$out\$kind.exe"
         if ($LASTEXITCODE -or (Get-FileHash "$out\$kind.exe").Hash -ne (Get-FileHash $exe).Hash) { throw 'Import did not round-trip' }

@@ -237,11 +237,23 @@ fn power_loss() {
         let initial = walk(&fs).unwrap();
         let mut model = Model::from_tree(&initial);
         let mut rng = Rng(77);
-        let mut synced: Vec<(usize, Tree)> = vec![];
+        let names = |t: &Tree| t.keys().cloned().collect::<Vec<_>>();
+        let mut synced = vec![(0, names(&initial))];
         for _ in 0..12 {
-            random_ops_no_sync(&fs, &mut model, &mut rng, 60, 40_000);
+            for _ in 0..60 {
+                // A partial truncate now commits its tail with the inode size.
+                // That publishes the preceding namespace even before explicit sync.
+                // A journal-space commit also precedes the current operation.
+                let before = dev.events();
+                let previous = model.paths();
+                random_ops_no_sync(&fs, &mut model, &mut rng, 1, 40_000);
+                let barrier = dev.last_flush();
+                if barrier > before {
+                    synced.push((barrier, previous));
+                }
+            }
             fs.sync().unwrap();
-            synced.push((dev.events(), model.tree()));
+            synced.push((dev.events(), model.paths()));
         }
         let total = dev.events();
         drop(fs);
@@ -262,13 +274,12 @@ fn power_loss() {
             let got = walk(&fs).unwrap_or_else(|e| panic!("{tag} cut {cut}: walk: {e}"));
             assert_same(&got, &seen, &format!("{tag} cut {cut}: replay vs overlay"));
             // Recovery lands on a commit boundary: the last completed sync or the next.
-            let i = synced.iter().rposition(|(at, _)| *at <= cut);
-            let names = |t: &Tree| t.keys().cloned().collect::<Vec<_>>();
+            let i = synced.iter().rposition(|(at, _)| *at <= cut).unwrap();
             let have = names(&got);
-            let older = i.map_or(names(&initial), |i| names(&synced[i].1));
-            let newer = synced.get(i.map_or(0, |i| i + 1)).map(|s| names(&s.1));
+            let older = &synced[i].1;
+            let newer = synced.get(i + 1).map(|s| &s.1);
             assert!(
-                have == older || Some(&have) == newer.as_ref(),
+                &have == older || Some(&have) == newer,
                 "{tag} cut {cut}: recovered tree is neither the last sync nor the next"
             );
             fs.unmount().unwrap();

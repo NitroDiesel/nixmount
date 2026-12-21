@@ -129,6 +129,10 @@ impl Fs {
             self.zero_tail(ino, raw, old)?;
         }
         let mut done = 0usize;
+        // Indirect blocks and extent splits can still run out of metadata space
+        // after a mapped prefix. Rollback cannot undo direct writes to that prefix.
+        // Resolve all runs before changing any live bytes.
+        let mut writes = Vec::new();
         while done < data.len() {
             let pos = off + done as u64;
             let (lblk, in_blk) = (pos / bs, (pos % bs) as usize);
@@ -148,8 +152,11 @@ impl Fs {
                 },
             };
             let n = (avail * bs - in_blk as u64).min((data.len() - done) as u64) as usize;
-            self.write_blocks(phys, in_blk, &data[done..done + n], fresh)?;
+            writes.push((phys, in_blk, &data[done..done + n], fresh));
             done += n;
+        }
+        for (phys, offset, bytes, fresh) in writes {
+            self.write_blocks(phys, offset, bytes, fresh)?;
         }
         if off + done as u64 > raw.size() {
             set_size(raw, off + done as u64);

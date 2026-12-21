@@ -1752,7 +1752,7 @@ impl App {
                 Act::Install,
             ),
             (true, true) => (
-                "Turn on the Windows Projected File System",
+                "Turn on Projected File System",
                 "The read-only view in Explorer needs this optional Windows feature. Turn it on in Windows Features, restart if Windows \
                  asks, then refresh. Browsing and exporting work without it.",
                 "Turn on…",

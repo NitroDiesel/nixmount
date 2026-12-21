@@ -155,6 +155,11 @@ pub struct Model {
 const OWNER: Owner = Owner { mode: 0o644, uid: 1000, gid: 1000 };
 
 impl Model {
+    /// Snapshot only the namespace, without copying every file's contents.
+    pub fn paths(&self) -> Vec<String> {
+        self.nodes.keys().cloned().collect()
+    }
+
     pub fn from_tree(t: &Tree) -> Model {
         let mut m = Model::default();
         for (p, c) in t {
@@ -241,7 +246,7 @@ pub fn random_ops(fs: &dyn Filesystem, m: &mut Model, r: &mut Rng, ops: usize, m
     run_ops(fs, m, r, ops, max_write, true)
 }
 
-/// Like [`random_ops`] without sync calls, so commits happen only where the caller says.
+/// Like [`random_ops`] without explicit sync calls. Engines may still commit internally.
 pub fn random_ops_no_sync(fs: &dyn Filesystem, m: &mut Model, r: &mut Rng, ops: usize, max_write: usize) {
     run_ops(fs, m, r, ops, max_write, false)
 }
@@ -417,6 +422,11 @@ impl CrashDev {
 
     pub fn events(&self) -> usize {
         self.log.lock().unwrap().len()
+    }
+
+    /// Event boundary immediately after the most recent device barrier.
+    pub fn last_flush(&self) -> usize {
+        self.log.lock().unwrap().iter().rposition(|e| matches!(e, Event::Flush)).map_or(0, |i| i + 1)
     }
 
     /// The disk after power fails following `cut` events. Writes since the last barrier
