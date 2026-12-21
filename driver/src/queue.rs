@@ -244,8 +244,8 @@ mod exchange {
             wake_worker();
             Ok((sequence, expected))
         })?;
-        // Flush can commit a whole filesystem transaction and wait for media.
-        let timeout = if op == Op::Flush {
+        // Flush and a close with pending deletion can commit a transaction.
+        let timeout = if matches!(op, Op::Flush | Op::Close) {
             -100_000_000i64
         } else {
             -10_000_000i64
@@ -277,6 +277,10 @@ mod exchange {
                 Status::ReadOnly => return Err(STATUS_MEDIA_WRITE_PROTECTED),
                 Status::NotDir => return Err(STATUS_NOT_A_DIRECTORY),
                 Status::IsDir => return Err(STATUS_FILE_IS_A_DIRECTORY),
+                Status::NotEmpty => return Err(STATUS_DIRECTORY_NOT_EMPTY),
+                Status::Pending => return Err(STATUS_DELETE_PENDING),
+                Status::Sharing => return Err(STATUS_SHARING_VIOLATION),
+                Status::CrossDevice => return Err(STATUS_NOT_SAME_DEVICE),
             }
             let n = reply.payload.len();
             out.get_mut(..n)

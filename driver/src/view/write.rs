@@ -4,6 +4,97 @@ use super::*;
 use nixmount_protocol::reply::MAX_WRITE;
 
 impl File {
+    fn check_delete_access(self) -> Result<()> {
+        if !self.editable {
+            return Err(STATUS_MEDIA_WRITE_PROTECTED);
+        }
+        if self.access.rights & DELETE == 0 || self.handle == ROOT || self.target_dir {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        Ok(())
+    }
+
+    pub(super) fn disposition(self, class: i32, src: &[u8]) -> Result<bool> {
+        self.check_delete_access()?;
+        let flags = if class == FileDispositionInformation {
+            u32::from(*src.first().ok_or(STATUS_INFO_LENGTH_MISMATCH)?)
+        } else {
+            u32::from_le_bytes(*src.first_chunk().ok_or(STATUS_INFO_LENGTH_MISMATCH)?)
+        };
+        // Only an exclusive handle can be marked. No mapped sections or
+        // surviving open descriptors are supported by this view.
+        if flags & !7 != 0 || (flags & 1 == 0 && flags != 0) {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        let pending = flags & 1 != 0;
+        rpc(
+            self.session,
+            Op::Disposition,
+            self.handle,
+            pending as u64,
+            &[],
+            &mut [],
+        )?;
+        files(|id, table| {
+            if id != self.session {
+                return Err(STATUS_DEVICE_NOT_CONNECTED);
+            }
+            slot(table, self.key).ok_or(STATUS_FILE_CLOSED)?.pending = pending;
+            Ok(pending)
+        })
+    }
+
+    pub(super) fn rename(self, class: i32, target: usize, src: &[u8]) -> Result<usize> {
+        self.check_delete_access()?;
+        // x64 FILE_RENAME_INFORMATION. RootDirectory is a user handle, never
+        // dereference it or resolve a drive letter supplied in the buffer.
+        let h = src.first_chunk::<20>().ok_or(STATUS_INFO_LENGTH_MISMATCH)?;
+        if class == FileRenameInformationEx
+            && u32::from_le_bytes([h[0], h[1], h[2], h[3]]) & !3 != 0
+        {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        let length = u32::from_le_bytes([h[16], h[17], h[18], h[19]]) as usize;
+        if length == 0 || !length.is_multiple_of(2) || length > src.len() - 20 {
+            return Err(STATUS_OBJECT_NAME_INVALID);
+        }
+        let to = if target == 0 {
+            if u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]) != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            0
+        } else {
+            // Windows opened the target directory. Accept only a live
+            // directory in this view, using the object pointer as a key.
+            let dir = File::find(target).map_err(|_| STATUS_NOT_SAME_DEVICE)?;
+            if dir.session != self.session || !dir.dir || !dir.target_dir {
+                return Err(STATUS_NOT_SAME_DEVICE);
+            }
+            dir.handle
+        };
+        let mut name = [0u8; 255];
+        let mut n = 0;
+        for pair in src[20..20 + length].as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(*pair);
+            if unit == 92 && to != 0 {
+                n = 0;
+            } else {
+                if unit == 0 || unit > 127 || n >= name.len() {
+                    return Err(STATUS_OBJECT_NAME_INVALID);
+                }
+                name[n] = unit as u8;
+                n += 1;
+            }
+        }
+        if !safe_name(&name[..n]) {
+            return Err(STATUS_OBJECT_NAME_INVALID);
+        }
+        // Even when the caller permits replacement, the worker must refuse
+        // collisions until it can preserve the displaced inode for open files.
+        rpc(self.session, Op::Move, self.handle, to, &name[..n], &mut [])?;
+        self.flush()
+    }
+
     pub(super) fn flush(self) -> Result<usize> {
         if self.editable {
             rpc(self.session, Op::Flush, self.handle, 0, &[], &mut [])?;

@@ -4,7 +4,13 @@
 mod transport;
 use fscore::{FileKind, Filesystem, FsError, Ino, NewNode, Owner, Result, SetAttr, Stat, Time};
 use nixmount_protocol::request::{Op, Request, ROOT};
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+};
+
+const PENDING: &str = "delete pending";
+const SHARING: &str = "other handles open";
 
 const MAX_HANDLES: usize = 4096;
 const MAX_OBJECTS: usize = 65536;
@@ -27,10 +33,11 @@ pub enum Reply {
     },
 }
 
-#[derive(Clone, Copy)]
 struct OpenFile {
     ino: Ino,
     object: u64,
+    parent: Ino,
+    name: Vec<u8>,
 }
 
 fn from_filetime(bytes: &[u8]) -> Result<Option<Time>> {
@@ -55,6 +62,7 @@ pub struct Session {
     id: NonZeroU64,
     sequence: u64,
     handles: HashMap<u64, OpenFile>,
+    pending: HashSet<Ino>,
     // Stable across directory queries and close/reopen, scoped to this mount.
     // Ino includes the subvolume, so equal Btrfs inode numbers cannot collide.
     objects: HashMap<Ino, u64>,
@@ -73,6 +81,8 @@ impl Session {
             OpenFile {
                 ino: fs.root(),
                 object: ROOT,
+                parent: fs.root(),
+                name: Vec::new(),
             },
         )]);
         let objects = HashMap::from([(fs.root(), ROOT)]);
@@ -81,6 +91,7 @@ impl Session {
             id,
             sequence: 0,
             handles,
+            pending: HashSet::new(),
             objects,
             last_handle: ROOT,
             writable,
@@ -93,11 +104,53 @@ impl Session {
     }
 
     fn directory(&self, ino: Ino) -> Result<Stat> {
+        if self.pending.contains(&ino) {
+            return Err(FsError::Invalid(PENDING));
+        }
         let st = self.fs.stat(ino)?;
         if st.kind != FileKind::Dir {
             return Err(FsError::NotDir);
         }
         Ok(st)
+    }
+
+    // Never reconstruct a source path from caller text. Pin the exact link we
+    // opened and recheck it at commit, including the Btrfs subvolume identity.
+    fn exclusive_link(&self, handle: u64) -> Result<&OpenFile> {
+        let f = self.handles.get(&handle).ok_or(BAD_HANDLE)?;
+        if handle == ROOT
+            || f.ino == self.fs.root()
+            || f.ino.tree != f.parent.tree
+            || !nixmount_protocol::request::view_component(&f.name)
+        {
+            return Err(FsError::Unsupported("protected root or name".into()));
+        }
+        if self
+            .handles
+            .iter()
+            .any(|(&id, open)| id != handle && open.ino == f.ino)
+        {
+            return Err(FsError::Invalid(SHARING));
+        }
+        if self.fs.lookup(f.parent, &f.name)? != f.ino {
+            return Err(BAD_HANDLE);
+        }
+        Ok(f)
+    }
+
+    fn delete_on_close(&mut self, handle: u64) -> Result<()> {
+        let f = self.exclusive_link(handle)?;
+        let st = self.fs.stat(f.ino)?;
+        let ino = f.ino;
+        match st.kind {
+            FileKind::Dir => self.fs.rmdir(f.parent, &f.name)?,
+            FileKind::File => self.fs.unlink(f.parent, &f.name)?,
+            _ => return Err(BAD_HANDLE),
+        }
+        if st.kind == FileKind::Dir || st.nlink == 1 {
+            self.objects.remove(&ino);
+        }
+        self.fs.sync()
     }
 
     /// Returns only on completion. A valid request consumes its sequence even
@@ -117,16 +170,20 @@ impl Session {
     }
 
     fn execute(&mut self, r: Request<'_>, output: &mut [u8]) -> Result<Reply> {
-        let mutation = matches!(
-            r.op,
-            Op::Create
-                | Op::Mkdir
-                | Op::Write
-                | Op::Truncate
-                | Op::Remove
-                | Op::Rename
-                | Op::SetTimes
-        );
+        let deleting = r.op == Op::Close && self.pending.contains(&self.get(r.handle)?);
+        let mutation = deleting
+            || matches!(
+                r.op,
+                Op::Create
+                    | Op::Mkdir
+                    | Op::Write
+                    | Op::Truncate
+                    | Op::Remove
+                    | Op::Rename
+                    | Op::SetTimes
+                    | Op::Move
+                    | Op::Disposition
+            );
         if mutation && !self.writable {
             return Err(FsError::ReadOnly);
         }
@@ -138,7 +195,7 @@ impl Session {
         let result = self.perform(r, output);
         // A late flush must never turn an earlier media failure into a
         // successful durability acknowledgement.
-        if (r.op == Op::Flush && result.is_err())
+        if ((r.op == Op::Flush || deleting) && result.is_err())
             || (mutation && matches!(&result, Err(FsError::Io(_) | FsError::Corrupt(_))))
         {
             self.failed = true;
@@ -164,6 +221,9 @@ impl Session {
                 }
                 let child = if r.op == Open {
                     let child = self.fs.lookup(ino, r.data)?;
+                    if self.pending.contains(&child) {
+                        return Err(FsError::Invalid(PENDING));
+                    }
                     if self.objects.len() >= MAX_OBJECTS && !self.objects.contains_key(&child) {
                         return Err(FsError::NoSpace);
                     }
@@ -190,8 +250,15 @@ impl Session {
                 };
                 self.last_handle += 1;
                 let object = *self.objects.entry(child).or_insert(self.last_handle);
-                self.handles
-                    .insert(self.last_handle, OpenFile { ino: child, object });
+                self.handles.insert(
+                    self.last_handle,
+                    OpenFile {
+                        ino: child,
+                        object,
+                        parent: ino,
+                        name: r.data.to_vec(),
+                    },
+                );
                 return Ok(Reply::Handle(self.last_handle));
             }
             Read | Write | Truncate => {
@@ -269,11 +336,61 @@ impl Session {
                 };
                 self.fs.set_attr(ino, &attr)?;
             }
+            Move => {
+                if self.pending.contains(&ino) {
+                    return Err(FsError::Invalid(PENDING));
+                }
+                let f = self.exclusive_link(r.handle)?;
+                let to = if r.offset == 0 {
+                    f.parent
+                } else {
+                    self.get(r.offset)?
+                };
+                self.directory(to)?;
+                // Both engines treat a rename onto a second hard link to the
+                // same inode as a no-op. Never rebind our handle to that link.
+                if to != f.parent || r.data != f.name {
+                    match self.fs.lookup(to, r.data) {
+                        Ok(_) => return Err(FsError::Exists),
+                        Err(FsError::NotFound) => (),
+                        Err(e) => return Err(e),
+                    }
+                }
+                let new_name = r.data.to_vec();
+                self.fs.rename(f.parent, &f.name, to, &new_name, false)?;
+                let f = self.handles.get_mut(&r.handle).ok_or(BAD_HANDLE)?;
+                f.parent = to;
+                f.name = new_name;
+            }
+            Disposition => {
+                if r.offset == 0 {
+                    self.pending.remove(&ino);
+                } else {
+                    self.exclusive_link(r.handle)?;
+                    if self.fs.stat(ino)?.kind == FileKind::Dir {
+                        let mut empty = true;
+                        self.fs.read_dir(ino, 0, &mut |_, _| {
+                            empty = false;
+                            false
+                        })?;
+                        if !empty {
+                            return Err(FsError::NotEmpty);
+                        }
+                    }
+                    self.pending.insert(ino);
+                }
+            }
             Close => {
                 if r.handle == ROOT {
                     return Err(BAD_HANDLE);
                 }
+                let result = if self.pending.remove(&ino) {
+                    self.delete_on_close(r.handle)
+                } else {
+                    Ok(())
+                };
                 self.handles.remove(&r.handle);
+                result?;
             }
             Flush => self.fs.sync()?,
             Remove => {
@@ -298,7 +415,20 @@ impl Session {
                 let to = self.get(r.offset)?;
                 self.directory(ino)?;
                 self.directory(to)?;
+                let source = self.fs.lookup(ino, old)?;
+                if self.pending.contains(&source) {
+                    return Err(FsError::Invalid(PENDING));
+                }
+                if matches!(self.fs.lookup(to, new), Ok(other) if other == source) {
+                    return Ok(Reply::Done);
+                }
                 self.fs.rename(ino, old, to, new, false)?;
+                for f in self.handles.values_mut() {
+                    if f.ino == source && f.parent == ino && f.name == old {
+                        f.parent = to;
+                        f.name = new.to_vec();
+                    }
+                }
             }
         }
         Ok(Reply::Done)
@@ -306,6 +436,11 @@ impl Session {
 
     pub fn detach(self) -> Result<()> {
         self.fs.unmount()?;
+        if !self.pending.is_empty() {
+            return Err(FsError::Io(std::io::Error::other(
+                "detached with pending deletions",
+            )));
+        }
         if self.failed {
             return Err(FsError::Io(std::io::Error::other(
                 "prior write or flush failed",

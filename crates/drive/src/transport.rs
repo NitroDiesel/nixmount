@@ -93,6 +93,10 @@ impl Session {
             Err(e) => {
                 let status = match e {
                     FsError::NotFound => Status::Missing,
+                    FsError::NotEmpty => Status::NotEmpty,
+                    FsError::CrossDevice => Status::CrossDevice,
+                    FsError::Invalid(super::PENDING) => Status::Pending,
+                    FsError::Invalid(super::SHARING) => Status::Sharing,
                     FsError::Invalid(_) => Status::Invalid,
                     FsError::NotDir => Status::NotDir,
                     FsError::IsDir => Status::IsDir,

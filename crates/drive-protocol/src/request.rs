@@ -24,6 +24,11 @@ pub enum Op {
     Info = 13,
     Volume = 14,
     SetTimes = 15,
+    /// Rename an open object. Offset is a destination directory handle,
+    /// or zero for a new name in the same directory.
+    Move = 16,
+    /// Mark or unmark an open object for removal when it closes.
+    Disposition = 17,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +123,8 @@ impl<'a> Request<'a> {
             Close | Flush | Stat | Info => self.offset == 0 && self.data.is_empty(),
             Volume => self.handle == ROOT && self.offset == 0 && self.data.is_empty(),
             SetTimes => self.offset == 0 && self.data.len() == 24,
+            Move => self.handle != ROOT && view_component(self.data),
+            Disposition => self.handle != ROOT && self.offset <= 1 && self.data.is_empty(),
         }
     }
 
@@ -172,6 +179,8 @@ impl<'a> Request<'a> {
             13 => Op::Info,
             14 => Op::Volume,
             15 => Op::SetTimes,
+            16 => Op::Move,
+            17 => Op::Disposition,
             _ => return None,
         };
         let r = Self {

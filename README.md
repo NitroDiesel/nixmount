@@ -7,10 +7,10 @@ Neither driver is required.
 ## Current status
 
 **Writable Windows drive letters are in development.** The [independent Rust driver](driver/README.md)
-has copied files in both directions through a temporary drive letter in an
-isolated Windows 11 VM. These tests use disposable ext4 and Btrfs images in
-memory and on the VM's virtual disk, and Linux verifies the results. The desktop
-app does not load the lab driver or offer writable mounts.
+has copied, moved, renamed and deleted files through a temporary drive letter
+in an isolated Windows 11 VM. These tests use disposable ext4 and Btrfs images
+in memory and on the VM's virtual disk. Linux independently verified the
+disk images. The desktop app does not load the lab driver or offer writable mounts.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|

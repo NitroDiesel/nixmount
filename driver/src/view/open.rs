@@ -55,6 +55,8 @@ impl Access {
 const OPENED: usize = 1;
 const CREATED: usize = 2;
 const OVERWRITTEN: usize = 3;
+const FILE_EXISTS: usize = 4;
+const FILE_DOES_NOT_EXIST: usize = 5;
 
 fn lookup(
     mut parent: File,
@@ -86,6 +88,22 @@ fn lookup(
         }
         let part = &name[..n];
         if remaining.is_empty() {
+            // SL_OPEN_TARGET_DIRECTORY requests the destination's parent.
+            // Never create or truncate the leaf during this extra open.
+            if parent.target_dir {
+                let result = match parent.child(part, Op::Open) {
+                    Ok(leaf) => {
+                        leaf.close();
+                        Ok((parent, FILE_EXISTS))
+                    }
+                    Err(STATUS_OBJECT_NAME_NOT_FOUND) => Ok((parent, FILE_DOES_NOT_EXIST)),
+                    Err(e) => Err(e),
+                };
+                if result.is_err() {
+                    parent.close();
+                }
+                return result;
+            }
             let result = match parent.child(part, Op::Open) {
                 Ok(file) if disposition == FILE_CREATE => {
                     file.close();
@@ -129,6 +147,7 @@ pub(super) fn open(
     path: &[u16],
     options: u32,
     access: Access,
+    target_dir: bool,
 ) -> Result<usize> {
     if session == 0 {
         return Err(STATUS_DEVICE_NOT_CONNECTED);
@@ -153,7 +172,7 @@ pub(super) fn open(
         return Err(STATUS_MEDIA_WRITE_PROTECTED);
     }
     // CopyFile requests WRITE_DAC on writable destinations. The device ACL
-    // controls the open. Setting security and deleting remain unsupported.
+    // controls the open. Setting security remains unsupported.
     // Reject supersede, delete-on-close, WRITE_OWNER and generic access.
     if !matches!(
         disposition,
@@ -181,6 +200,9 @@ pub(super) fn open(
         return Err(STATUS_NOT_A_DIRECTORY);
     }
     let path = path.strip_suffix(&[92]).unwrap_or(path);
+    if target_dir && (!editable || disposition != FILE_OPEN || trailing || path.is_empty()) {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
     // Dispatch is serialized across this preflight, lookup and publication.
     files(|id, t| {
         if id != session {
@@ -199,11 +221,12 @@ pub(super) fn open(
         cookie: Some(0),
         editable,
         access,
+        target_dir,
         ..File::EMPTY
     };
     let (mut file, mut result) = lookup(root, path, disposition, dir)?;
     let mut publish = || {
-        if file.dir && (regular || overwrite) {
+        if file.dir && !target_dir && (regular || overwrite) {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
         if !file.dir && (dir || trailing) {

@@ -42,6 +42,8 @@ pub struct File {
     access: Access,
     editable: bool,
     dirty: bool,
+    target_dir: bool,
+    pending: bool,
     cookie: Option<u64>,
 }
 // Avoid iterator adapters that emit C++ EH personality references under MSVC CFG.
@@ -86,8 +88,9 @@ impl File {
             });
             let Some(f) = pending else { return Ok(()) };
             let result = if f.dirty { f.flush() } else { Ok(0) };
-            f.close();
+            let closed = f.close_checked();
             result?;
+            closed?;
         }
     }
     pub const EMPTY: Self = Self {
@@ -106,12 +109,18 @@ impl File {
         access: Access::EMPTY,
         editable: false,
         dirty: false,
+        target_dir: false,
+        pending: false,
         cookie: None,
     };
     fn close(self) {
+        let _ = self.close_checked();
+    }
+    fn close_checked(self) -> Result<()> {
         if self.handle > ROOT {
-            let _ = rpc(self.session, Op::Close, self.handle, 0, &[], &mut []);
+            rpc(self.session, Op::Close, self.handle, 0, &[], &mut [])?;
         }
+        Ok(())
     }
     fn find(key: usize) -> Result<Self> {
         files(|_, table| slot(table, key).copied().ok_or(STATUS_FILE_CLOSED))
@@ -237,6 +246,7 @@ fn query(mut f: File, class: i32, dst: &mut [u8], pos: i64) -> Result<usize> {
         b[..8].copy_from_slice(&alloc);
         b[8..16].copy_from_slice(&len);
         b[16..20].copy_from_slice(&f.info.links.to_le_bytes());
+        b[20] = f.pending as u8;
         b[21] = f.dir as u8;
         Ok(())
     };
@@ -355,13 +365,20 @@ fn list(f: File, class: i32, restart: bool, dst: &mut [u8]) -> Result<usize> {
         _ => return Err(STATUS_INVALID_INFO_CLASS),
     };
     let mut cursor = if restart { Some(0) } else { f.cookie };
+    // FindFirstFile expects FILE_NOT_FOUND for an empty initial search.
+    // NO_MORE_FILES is reserved for a subsequent FindNextFile.
+    let exhausted = if cursor == Some(0) {
+        STATUS_NO_SUCH_FILE
+    } else {
+        STATUS_NO_MORE_FILES
+    };
     for _ in 0..32 {
-        let offset = cursor.ok_or(STATUS_NO_MORE_FILES)?;
+        let offset = cursor.ok_or(exhausted)?;
         let mut entry = [0; 257];
         let (next, n) = rpc(f.session, Op::List, f.handle, offset, &[], &mut entry)?;
         cursor = (next != 0).then_some(next);
         if n == 0 {
-            return Err(STATUS_NO_MORE_FILES);
+            return Err(exhausted);
         }
         let name = entry.get(2..n).ok_or(STATUS_DATA_ERROR)?;
         if !matches!(entry[0], FILE | DIRECTORY) || !safe_name(name) {
@@ -376,7 +393,10 @@ fn list(f: File, class: i32, restart: bool, dst: &mut [u8]) -> Result<usize> {
         if class == FileNamesInformation {
             b[8..12].copy_from_slice(&len.to_le_bytes());
         } else {
-            let child = f.child(name, Op::Open)?;
+            let child = match f.child(name, Op::Open) {
+                Err(STATUS_DELETE_PENDING) => continue,
+                result => result?,
+            };
             if class == FileIdBothDirectoryInformation {
                 fit(b, 104)?[96..104].copy_from_slice(&child.info.object.to_le_bytes());
             } else if class == FileIdFullDirectoryInformation {
@@ -433,6 +453,7 @@ const _: () = {
     assert!(offset_of!(ReadArgs, offset) == 16);
     assert!(offset_of!(QueryArgs, class) == 8);
     assert!(offset_of!(SetArgs, advance_only) == 25);
+    assert!(offset_of!(SetArgs, object) == 16);
     assert!(offset_of!(FILE_OBJECT, FileName) == 0x58);
     assert!(offset_of!(FILE_OBJECT, CurrentByteOffset) == 0x68);
 };
@@ -524,7 +545,8 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
                 rights: (*sc).DesiredAccess,
                 share: (*args).share as u32,
             };
-            let n = open(session, key, path, opts, access)?;
+            let target_dir = (*sp).Flags as u32 & SL_OPEN_TARGET_DIRECTORY != 0;
+            let n = open(session, key, path, opts, access, target_dir)?;
             let used = access.uses();
             (*fo).ReadAccess = used & FILE_SHARE_READ != 0;
             (*fo).WriteAccess = used & FILE_SHARE_WRITE != 0;
@@ -583,6 +605,20 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
         if major == IRP_MJ_SET_INFORMATION {
             let args = params.cast::<SetArgs>();
             let class = (*args).class;
+            if matches!(
+                class,
+                FileDispositionInformation | FileDispositionInformationEx
+            ) {
+                let pending = f.disposition(class, slice::from_raw_parts(buf, smaller(len, 4)))?;
+                (*fo).DeletePending = pending;
+                return Ok(0);
+            }
+            if matches!(class, FileRenameInformation | FileRenameInformationEx) {
+                if len > 8192 + 24 {
+                    return Err(STATUS_OBJECT_NAME_INVALID);
+                }
+                return f.rename(class, (*args).object, slice::from_raw_parts(buf, len));
+            }
             let advance_only = class == FileEndOfFileInformation && (*args).advance_only != 0;
             return f.set(
                 class,

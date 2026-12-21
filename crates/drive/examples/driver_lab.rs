@@ -13,6 +13,8 @@
 //! disposable in-memory fixtures bound with LAB_BIND_WRITE, written through
 //! a temporary drive letter and verified after detach. `--disk-checks` uses
 //! fresh delete-on-close fixture files on the guest's virtual disk instead.
+//! `--namespace-checks` renames, moves and deletes inside a new uniquely named
+//! tree on such a file. See driver_lab/namespace.rs.
 //! All writable checks require the guest marker. See driver_lab/write.rs.
 use fscore::{BlockDev, Filesystem, FsError, MountOpts};
 use nixmount_drive::Session;
@@ -167,9 +169,14 @@ mod view;
 #[cfg(windows)]
 #[path = "driver_lab/semantics.rs"]
 mod semantics;
+// macro_use: namespace.rs, declared after it, shares its ensure! macro.
 #[cfg(windows)]
+#[macro_use]
 #[path = "driver_lab/write.rs"]
 mod write;
+#[cfg(windows)]
+#[path = "driver_lab/namespace.rs"]
+mod namespace;
 
 #[cfg(windows)]
 struct LabDevice(std::fs::File);
@@ -717,9 +724,13 @@ fn main() -> io::Result<()> {
     if args == ["--copy-checks"] {
         return write::run(write::Mode::Copy);
     }
+    #[cfg(windows)]
+    if args == ["--namespace-checks"] {
+        return write::run(write::Mode::Namespace);
+    }
     Err(io::Error::other(
-        "expected no arguments, --device, --device-checks, --view-checks, --write-checks, --pressure-checks, --semantics-checks or \
-         --copy-checks or --disk-checks on a Windows test VM",
+        "expected no arguments, --device, --device-checks, --view-checks, --write-checks, --pressure-checks, --semantics-checks, \
+         --copy-checks, --disk-checks or --namespace-checks on a Windows test VM",
     ))
 }
 

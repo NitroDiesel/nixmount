@@ -85,6 +85,10 @@ pub enum Status {
     ReadOnly = 7,
     NotDir = 8,
     IsDir = 9,
+    NotEmpty = 10,
+    Pending = 11,
+    Sharing = 12,
+    CrossDevice = 13,
 }
 
 /// A bounded request and the shape of its one permitted response.
@@ -118,12 +122,14 @@ impl Expected {
     }
 
     /// Only a kernel-originated request on an explicitly bound view may
-    /// extend the ordinary read-only protocol. No delete or rename yet.
+    /// extend the ordinary read-only protocol. Raw path-based Remove and
+    /// Rename requests remain unavailable through this adapter.
     pub fn for_view(r: &Request<'_>, writable: bool) -> Option<Self> {
         match r.op {
             Op::Info | Op::Volume => (),
             Op::Create | Op::Mkdir | Op::Flush if writable => (),
-            Op::Truncate | Op::SetTimes if writable && r.handle != ROOT => (),
+            Op::Truncate | Op::SetTimes | Op::Move | Op::Disposition
+                if writable && r.handle != ROOT => {}
             Op::Write
                 if writable
                     && r.handle != ROOT
@@ -177,6 +183,10 @@ impl Expected {
             7 => Status::ReadOnly,
             8 => Status::NotDir,
             9 => Status::IsDir,
+            10 => Status::NotEmpty,
+            11 => Status::Pending,
+            12 => Status::Sharing,
+            13 => Status::CrossDevice,
             _ => return None,
         };
         let value = u64::from_le_bytes(h[24..32].try_into().ok()?);
@@ -186,9 +196,12 @@ impl Expected {
         } else {
             match self.op {
                 Op::Open | Op::Create | Op::Mkdir => value > ROOT && payload.is_empty(),
-                Op::Close | Op::Truncate | Op::SetTimes | Op::Flush => {
-                    value == 0 && payload.is_empty()
-                }
+                Op::Close
+                | Op::Truncate
+                | Op::SetTimes
+                | Op::Flush
+                | Op::Move
+                | Op::Disposition => value == 0 && payload.is_empty(),
                 Op::Write => value != 0 && value <= self.limit as u64 && payload.is_empty(),
                 Op::Info => value <= i64::MAX as u64 && FileInfo::decode(payload).is_some(),
                 Op::Volume => {

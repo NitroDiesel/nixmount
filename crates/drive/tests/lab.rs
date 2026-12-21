@@ -170,6 +170,67 @@ fn writable_frames_are_opt_in_and_preserve_shared_identity_and_data() {
 }
 
 #[test]
+fn move_and_cancel_or_commit_delete_by_exact_link() {
+    use Op::*;
+    for kind in ["ext4", "btrfs"] {
+        let dev = image(kind);
+        let mut w = Worker::new(mount(kind, dev.clone(), true));
+        let dir = w.call(Mkdir, ROOT, 0, b"dest", Status::Ok).0;
+        let f = w.call(Create, ROOT, 0, b"old", Status::Ok).0;
+        w.call(Write, f, 0, b"payload", Status::Ok);
+        let second = w.call(Open, ROOT, 0, b"old", Status::Ok).0;
+        w.call(Disposition, f, 1, &[], Status::Sharing);
+        w.call(Move, f, dir, b"new", Status::Sharing);
+        w.call(Close, second, 0, &[], Status::Ok);
+        w.call(Move, f, ROOT, b"hello.txt", Status::Exists);
+        w.call(Move, f, dir, b"new", Status::Ok);
+        w.call(Move, f, 0, b"same-dir", Status::Ok);
+        w.call(Disposition, dir, 1, &[], Status::NotEmpty);
+        let reused = w.call(Create, ROOT, 0, b"old", Status::Ok).0;
+        w.call(Write, reused, 0, b"keep", Status::Ok);
+        w.call(Disposition, f, 1, &[], Status::Ok);
+        w.call(Open, dir, 0, b"same-dir", Status::Pending);
+        w.call(Move, f, ROOT, b"must-fail", Status::Pending);
+        w.call(Disposition, f, 0, &[], Status::Ok);
+        w.call(Close, f, 0, &[], Status::Ok);
+        let fresh = w.call(Open, dir, 0, b"same-dir", Status::Ok).0;
+        w.call(Disposition, fresh, 1, &[], Status::Ok);
+        w.call(Close, fresh, 0, &[], Status::Ok);
+        w.call(Open, dir, 0, b"same-dir", Status::Missing);
+        w.call(Disposition, dir, 1, &[], Status::Ok);
+        w.call(Create, dir, 0, b"late", Status::Pending);
+        w.call(Close, dir, 0, &[], Status::Ok);
+        w.session.detach().unwrap();
+        let fs = mount(kind, dev, false);
+        assert!(matches!(
+            fs.lookup(fs.root(), b"dest"),
+            Err(FsError::NotFound)
+        ));
+        let old = fs.lookup(fs.root(), b"old").unwrap();
+        let mut data = [0; 4];
+        assert_eq!(fs.read(old, 0, &mut data).unwrap(), 4);
+        assert_eq!(&data, b"keep");
+        fs.unmount().unwrap();
+    }
+}
+
+#[test]
+fn failed_delete_commit_poison_is_visible_at_detach() {
+    for kind in ["ext4", "btrfs"] {
+        let dev = image(kind);
+        let mut w = Worker::new(mount(kind, dev.clone(), true));
+        let h = w.call(Op::Create, ROOT, 0, b"temporary", Status::Ok).0;
+        w.call(Op::Flush, h, 0, &[], Status::Ok);
+        w.call(Op::Disposition, h, 1, &[], Status::Ok);
+        dev.fail_flush.store(true, SeqCst);
+        w.call(Op::Close, h, 0, &[], Status::Io);
+        dev.fail_flush.store(false, SeqCst);
+        w.call(Op::Flush, ROOT, 0, &[], Status::Io);
+        assert!(w.session.detach().is_err());
+    }
+}
+
+#[test]
 fn failed_barrier_blocks_further_writes_flushes_and_successful_detach() {
     for kind in ["ext4", "btrfs"] {
         let dev = image(kind);

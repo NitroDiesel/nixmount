@@ -3,7 +3,8 @@
 //! separately to avoid allocating a buffer the size of its logical file.
 //!
 //! All writable checks require a guest marker and a verified lab mapping.
-//! Disk checks use only newly created, exclusive, delete-on-close files.
+//! Disk and namespace checks use only newly created, exclusive,
+//! delete-on-close files. The namespace checks are in namespace.rs.
 //! Capture is optional and never overwrites a previous result.
 use super::{
     decompress, mount,
@@ -34,7 +35,7 @@ const MARKER: &str = r"C:\NixMount-Lab\lab-sign.id";
 /// Final images are saved here for Linux validation, only if it already exists.
 const CAPTURE: &str = r"C:\NixMount-Lab\capture";
 /// Directory for the write and copy test trees.
-const BASE: &str = "nixmount-lab";
+pub(super) const BASE: &str = "nixmount-lab";
 /// More than 4 MiB, and not a multiple of any frame or page size.
 const BIG: usize = 4 * 1024 * 1024 + 1237;
 const COPY: usize = 1024 * 1024 + 333;
@@ -47,6 +48,7 @@ pub enum Mode {
     Semantics,
     Pressure,
     Disk,
+    Namespace,
 }
 
 pub fn run(mode: Mode) -> io::Result<()> {
@@ -60,7 +62,7 @@ pub fn run(mode: Mode) -> io::Result<()> {
 
 /// A failed step keeps its error kind and names the step, the error and its
 /// OS code.
-trait Step<T> {
+pub(super) trait Step<T> {
     fn at(self, step: impl Display) -> io::Result<T>;
 }
 
@@ -96,13 +98,13 @@ fn marker() -> io::Result<()> {
 }
 
 /// Recheck the mapping before acquiring a writable handle by name.
-fn guard(drive: &Mapping, step: &str) -> io::Result<()> {
+pub(super) fn guard(drive: &Mapping, step: &str) -> io::Result<()> {
     marker().at(format_args!("before {step}"))?;
     drive.verify().at(format_args!("before {step}"))
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum Node {
+pub(super) enum Node {
     Dir,
     File(Vec<u8>),
     Link(Vec<u8>),
@@ -110,7 +112,7 @@ enum Node {
 }
 
 /// Slash-separated paths from the volume root.
-type Tree = BTreeMap<String, Node>;
+pub(super) type Tree = BTreeMap<String, Node>;
 
 /// The guest supplies no path or image contents. Keep the original handle
 /// from creation through final readback so path replacement cannot redirect I/O.
@@ -142,7 +144,7 @@ fn scratch(name: &str, bytes: &[u8]) -> io::Result<FileDev> {
 fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
     let bytes = decompress(compressed)?;
     let pristine = walk(&*mount(name, Arc::new(Fixture(bytes.clone())), false)?)?;
-    let dev: Arc<dyn BlockDev> = if mode == Mode::Disk {
+    let dev: Arc<dyn BlockDev> = if matches!(mode, Mode::Disk | Mode::Namespace) {
         Arc::new(scratch(name, &bytes)?)
     } else {
         Arc::new(MemDev::new(bytes))
@@ -171,6 +173,7 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
                 writes(drive, &mut added)?;
                 pressure(name, drive, &mut added)
             }
+            Mode::Namespace => super::namespace::checks(name, drive, &mut added),
         })?
     };
     ensure!(
@@ -185,8 +188,11 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
     drop(dev);
     verify(name, &pristine, &image, &added)?;
     println!("{name}: {served} requests served, remounted image verified independently");
-    if matches!(mode, Mode::Write | Mode::Disk) {
-        capture(name, &image, &added)?;
+    match mode {
+        Mode::Write | Mode::Disk => capture(name, name, &image, &added, || legend(name))?,
+        // The namespace checks already printed what the image must hold.
+        Mode::Namespace => capture(name, &format!("{name}-namespace"), &image, &added, || {})?,
+        Mode::Copy | Mode::Semantics | Mode::Pressure => {}
     }
     Ok(())
 }
@@ -371,7 +377,7 @@ fn first_difference(a: &[u8], b: &[u8]) -> usize {
         .unwrap_or(a.len().min(b.len()))
 }
 
-fn same(got: &[u8], want: &[u8], what: impl Display) -> io::Result<()> {
+pub(super) fn same(got: &[u8], want: &[u8], what: impl Display) -> io::Result<()> {
     ensure!(
         got == want,
         "{what}: {} bytes where {} were expected, first difference at {}",
@@ -384,7 +390,7 @@ fn same(got: &[u8], want: &[u8], what: impl Display) -> io::Result<()> {
 
 /// Byte i is little-endian byte i % 8 of splitmix64((seed << 48) ^ (i / 8)).
 /// Every 8-byte word differs, so a misplaced frame cannot match.
-fn pattern(seed: u64, len: usize) -> Vec<u8> {
+pub(super) fn pattern(seed: u64, len: usize) -> Vec<u8> {
     let word = |i: u64| {
         let mut z = ((seed << 48) ^ i).wrapping_add(0x9e37_79b9_7f4a_7c15);
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -399,13 +405,13 @@ fn pattern(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// FNV-1a 64, printed so the captured images can be checked elsewhere.
-fn fnv(data: &[u8]) -> u64 {
+pub(super) fn fnv(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
-fn on(drive: &Mapping, rel: &str) -> PathBuf {
+pub(super) fn on(drive: &Mapping, rel: &str) -> PathBuf {
     drive.path(&rel.replace('/', "\\"))
 }
 
@@ -422,7 +428,7 @@ fn expect_exists<T>(result: io::Result<T>, step: &str) -> io::Result<()> {
     }
 }
 
-fn mkdir(drive: &Mapping, rel: &str, added: &mut Tree) -> io::Result<()> {
+pub(super) fn mkdir(drive: &Mapping, rel: &str, added: &mut Tree) -> io::Result<()> {
     let step = format!("mkdir {rel}");
     guard(drive, &step)?;
     fs::create_dir(on(drive, rel)).at(&step)?;
@@ -435,7 +441,7 @@ fn mkdir(drive: &Mapping, rel: &str, added: &mut Tree) -> io::Result<()> {
 }
 
 /// A new file opened for read and write. Never an existing one.
-fn create_new(drive: &Mapping, rel: &str) -> io::Result<fs::File> {
+pub(super) fn create_new(drive: &Mapping, rel: &str) -> io::Result<fs::File> {
     let step = format!("create_new {rel}");
     guard(drive, &step)?;
     fs::OpenOptions::new()
@@ -460,7 +466,7 @@ fn open_existing(drive: &Mapping, rel: &str, append: bool) -> io::Result<fs::Fil
 }
 
 /// A fresh open and a whole read, compared with the model.
-fn reopen(drive: &Mapping, rel: &str, want: &[u8], step: &str) -> io::Result<()> {
+pub(super) fn reopen(drive: &Mapping, rel: &str, want: &[u8], step: &str) -> io::Result<()> {
     let got = fs::read(on(drive, rel)).at(format_args!("{step}: reopen {rel}"))?;
     same(&got, want, format_args!("{step}: {rel}"))?;
     let len = fs::metadata(on(drive, rel)).at(step)?.len();
@@ -949,9 +955,16 @@ fn copies(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
     Ok(())
 }
 
-/// Saves the final image only into an existing capture directory, never over
-/// an existing file, and prints what a validator should find in it.
-fn capture(name: &str, image: &[u8], added: &Tree) -> io::Result<()> {
+/// Saves the final image as `{file}.img`, only into an existing capture
+/// directory and never over an existing file. Then prints what a validator
+/// should find in it: the `legend`, then every added entry.
+fn capture(
+    name: &str,
+    file: &str,
+    image: &[u8],
+    added: &Tree,
+    legend: impl FnOnce(),
+) -> io::Result<()> {
     match fs::symlink_metadata(CAPTURE) {
         Ok(meta) if meta.is_dir() => {}
         _ => {
@@ -960,7 +973,7 @@ fn capture(name: &str, image: &[u8], added: &Tree) -> io::Result<()> {
         }
     }
     marker()?;
-    let path = Path::new(CAPTURE).join(format!("{name}.img"));
+    let path = Path::new(CAPTURE).join(format!("{file}.img"));
     let step = format!("save {}", path.display());
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -975,14 +988,7 @@ fn capture(name: &str, image: &[u8], added: &Tree) -> io::Result<()> {
         image.len(),
         fnv(image)
     );
-    println!("{name}: pattern(seed, n) byte i = little-endian byte i%8 of splitmix64((seed<<48) ^ (i/8))");
-    println!(
-        "{name}: created.txt = {:?}",
-        String::from_utf8_lossy(CREATED)
-    );
-    println!("{name}: edited.bin = pattern(1, 10000), [3000..3500) = 0xab, \"crosses the end\" at 9990, truncated to 6000, extended to 9000, \"tail\" at 12000, then \"appended once\\n\" and \"appended twice\\n\"");
-    println!("{name}: win32.bin = pattern(2, 20000), \"WIN32\" at 5000, truncated to 15000, extended to 18000");
-    println!("{name}: deep/.../level-N.txt = \"nested level N\\n\"; large.bin = pattern(3, {BIG})");
+    legend();
     for (path, node) in added {
         match node {
             Node::File(data) => println!(
@@ -994,4 +1000,16 @@ fn capture(name: &str, image: &[u8], added: &Tree) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// What the write and disk checks leave behind.
+fn legend(name: &str) {
+    println!("{name}: pattern(seed, n) byte i = little-endian byte i%8 of splitmix64((seed<<48) ^ (i/8))");
+    println!(
+        "{name}: created.txt = {:?}",
+        String::from_utf8_lossy(CREATED)
+    );
+    println!("{name}: edited.bin = pattern(1, 10000), [3000..3500) = 0xab, \"crosses the end\" at 9990, truncated to 6000, extended to 9000, \"tail\" at 12000, then \"appended once\\n\" and \"appended twice\\n\"");
+    println!("{name}: win32.bin = pattern(2, 20000), \"WIN32\" at 5000, truncated to 15000, extended to 18000");
+    println!("{name}: deep/.../level-N.txt = \"nested level N\\n\"; large.bin = pattern(3, {BIG})");
 }

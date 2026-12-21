@@ -301,6 +301,56 @@ fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
 }
 
 #[test]
+fn namespace_changes_require_writable_view_and_open_nonroot_handle() {
+    let mut q = Broker::new();
+    let session = connect(&mut q, 1);
+    let mut frame = [0; FRAME];
+    let rename = Request {
+        session,
+        sequence: 1,
+        op: Op::Move,
+        handle: 2,
+        offset: ROOT,
+        length: 3,
+        data: b"new",
+    };
+    let delete = Request {
+        op: Op::Disposition,
+        offset: 1,
+        length: 0,
+        data: &[],
+        ..rename
+    };
+    for r in [rename, delete] {
+        let len = r.encode(&mut frame).unwrap();
+        assert_eq!(q.control(1, LAB_POST, &frame[..len], 0), Err(Unsupported));
+        assert_eq!(q.post_view(&r, false).unwrap_err(), Unsupported);
+        assert!(q.post_view(&Request { handle: ROOT, ..r }, true).is_err());
+    }
+    for name in [b"CON", b"x:y", b"x/y", b"x. "] {
+        assert!(q
+            .post_view(
+                &Request {
+                    data: name,
+                    ..rename
+                },
+                true
+            )
+            .is_err());
+    }
+    assert!(q
+        .post_view(
+            &Request {
+                offset: 2,
+                ..delete
+            },
+            true
+        )
+        .is_err());
+    assert!(q.post_view(&delete, true).is_ok());
+}
+
+#[test]
 fn view_metadata_is_exact_and_rejects_unusable_identity() {
     use nixmount_protocol::reply::{FileInfo, FILE};
     let info = FileInfo {
