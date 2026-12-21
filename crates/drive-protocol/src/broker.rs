@@ -25,6 +25,9 @@ pub const LAB_BIND: u32 = ioctl(0x807);
 pub const LAB_BIND_WRITE: u32 = ioctl(0x808);
 /// Wait for and fetch a bound view request, with a short idle timeout.
 pub const LAB_WAIT: u32 = ioctl(0x809);
+/// Refuse a busy view or seal it against new opens. Owner and session scoped.
+/// The binding stays reserved until the worker has detached and sent CANCEL.
+pub const LAB_QUIESCE: u32 = ioctl(0x80a);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

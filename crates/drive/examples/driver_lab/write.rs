@@ -91,7 +91,7 @@ macro_rules! ensure {
     };
 }
 
-fn marker() -> io::Result<()> {
+pub(super) fn marker() -> io::Result<()> {
     let meta = fs::symlink_metadata(MARKER).at(format_args!(
         "disposable guest marker {MARKER} (refusing to write without it)"
     ))?;

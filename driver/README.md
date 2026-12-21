@@ -7,7 +7,9 @@ keys. Neither WinFsp nor WinBtrfs participates in this design.
 **Development only.** The normal driver creates a restricted control device and
 reports zero mount and write capabilities. The separate lab build also exposes
 a file namespace for testing Windows requests against a service. It is read-only
-unless the service binds with a distinct write opt-in. Neither driver opens
+unless the service binds with a distinct write opt-in. Interactive users have
+read access to the lab view. Writes and control require SYSTEM or an elevated
+administrator. Neither driver opens
 physical disks. Both are excluded from installation and release.
 
 ## Build and inspect
@@ -102,8 +104,8 @@ both ways, keep both names on collision, move files and directories within and
 across volumes, and check permanent deletion and sharing refusals. All paths
 are below new temporary directories in the guest and its disk-backed image.
 The driver accepts an exact ASCII name or `*` for directory searches. The
-temporary DOS mapping can report an unknown drive type even when the root
-and file operations work.
+lab view uses the Windows disk filesystem device type so .NET FileStream can
+open its files.
 
 Protocol version 4 stages writes larger than 16 KiB in one user-mode allocation
 bounded by the 16 MiB request limit. Each part must match the original handle,
@@ -178,20 +180,80 @@ either the original destination with the complete draft, or the complete
 replacement with no draft. The simulation covers lost writes. Torn sectors
 and physical device failure require separate testing.
 
-This proves a Windows file API path through a temporary device alias. The lab
-supports exact-case ASCII components, up to 16 levels, one directory entry per
+## Dismount, startup and Explorer
+
+The [guest controller](session-lab.ps1) runs a [Rust worker](../crates/drive/examples/driver_lab/session.rs)
+as SYSTEM in the disposable VM. Its [DOS letter](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-definedosdevicew)
+is visible across logon sessions. There is one active view.
+It refuses an occupied letter and checks the
+alias before use and removal. The worker accepts only fixture names, a fixed
+letter from M through Z, a 32-digit hexadecimal ID and a generation number.
+
+In the isolated guest, provision `C:\NixMount-Lab` with the test marker, signed
+lab driver, demand-start service, lab client and both PowerShell scripts. Only
+SYSTEM and administrators may own or modify the folder and binaries. Keep the
+marker and Explorer check readable by the test account. Use an elevated guest
+PowerShell for the controller.
+
+```powershell
+Set-Location C:\NixMount-Lab
+$id = [guid]::NewGuid().ToString('N')
+$profileArgs = @{Kind='btrfs'; Letter='Z'; Id=$id}
+.\session-lab.ps1 @profileArgs -Generation 0 -Action Start
+# Wait for the reported .ready marker. Close applications before dismount.
+.\session-lab.ps1 @profileArgs -Generation 0 -Action Dismount
+.\session-lab.ps1 @profileArgs -Generation 1 -Action NextBoot
+# After the guest restarts, restore $profileArgs with the same ID, kind and letter.
+# Wait for generation 1 to become ready and complete the checks.
+.\session-lab.ps1 @profileArgs -Generation 1 -Action Dismount
+```
+
+Generation zero uses an embedded fixture. Each subsequent run checks the prior
+image against its clean SHA-256 record and copies it into a new, exclusively
+created file. This costs one full image per run. The digest detects incomplete
+or changed copies and relies on the protected lab folder for authenticity.
+A missing clean record blocks automatic reuse. Preserve the image for diagnosis.
+
+`LAB_QUIESCE` checks the session owner and attempts to acquire the dispatch
+gate without waiting. An active request, an open handle or deferred cleanup
+keeps the mount busy. While waiting for handles the worker continues servicing
+requests. A read-only root open lets the driver process deferred closes even
+if all applications have stopped sending requests. The worker then retries
+the kernel check. Once sealed, new opens fail. The worker removes its exact mapping,
+unmounts the engine and releases the session. The controller verifies the final
+image digest and unregisters its task. It leaves driver unloading to the guest
+operator. A service crash or forced cancellation is outside this graceful path.
+An abrupt exit can leave a stale DOS alias until the guest restarts. A new
+session will refuse that letter. Never use this test controller for personal data.
+
+In the Windows 11 lab, the [interactive Explorer check](explorer-check.md)
+opened a real folder window and selected a 200,000-byte file. A filtered
+desktop token could read the fixture. Write access and directory creation were
+denied. An elevated .NET process wrote and flushed a file, requested dismount
+with the handle open, read the same bytes and closed the handle. All nine
+automated modes above passed with standard Driver Verifier checks enabled
+for `NixMountLab.sys` for [one guest boot](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line).
+The final repeat with Verifier off also checked that dismount drains a deferred
+close after a slow flush while keeping an active writer usable.
+On separate subsequent boots with Verifier off, both ext4 and Btrfs restored
+the same letter and returned the previously written bytes before sign-in.
+Linux checked both final images and read back the saved files with journal
+and log replay disabled. The worker refused both a missing clean record
+and a mismatched digest before creating a new image.
+
+The lab supports exact-case ASCII components, up to 16 levels, one directory entry per
 query, 1 MiB per read and 16 MiB per write. Requests are serialized through one
-worker using reusable buffers and 16 KiB payloads. The Explorer UI, real volumes,
-paging, persistent drive letters and Driver Verifier remain untested.
+worker using reusable buffers and 16 KiB payloads. Physical volumes, paging,
+interactive drag and drop and long-running Verifier stress remain untested.
 
 ## Before enabling everyday drive letters
 
-1. Add managed volume creation and dismount, per-user authorization, complete
+1. Add independent per-volume lifetimes, per-user write authorization, complete
    Windows name rules and metadata, cancellable I/O and
    concurrent workers.
 2. Add replacement and delete sharing across multiple handles, paging and
    cache coherence, byte-range locking and safe dismount semantics.
-3. Test Explorer and normal applications, service death, interrupted commits,
+3. Stress Explorer and normal applications, service death, interrupted commits,
    surprise removal and teardown under Driver Verifier on disposable images.
    Remount images with Linux and check both content and metadata.
 4. Package and submit the tested driver through the applicable

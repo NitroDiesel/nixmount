@@ -182,6 +182,9 @@ mod write;
 #[path = "driver_lab/namespace.rs"]
 mod namespace;
 #[cfg(windows)]
+#[path = "driver_lab/session.rs"]
+mod session;
+#[cfg(windows)]
 #[path = "driver_lab/shell.rs"]
 mod shell;
 
@@ -749,9 +752,13 @@ fn main() -> io::Result<()> {
     if args == ["--shell-checks"] {
         return write::run(write::Mode::Shell);
     }
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "--lab-session") {
+        return session::run(&args[1..]);
+    }
     Err(io::Error::other(
         "expected no arguments, --device, --device-checks, --view-checks, --write-checks, --pressure-checks, --semantics-checks, \
-         --copy-checks, --disk-checks, --namespace-checks or --shell-checks on a Windows test VM",
+         --copy-checks, --disk-checks, --namespace-checks, --shell-checks or --lab-session on a Windows test VM",
     ))
 }
 

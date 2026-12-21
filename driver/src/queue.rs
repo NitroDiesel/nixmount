@@ -38,6 +38,7 @@ struct View {
     session: u64,
     sequence: u64,
     writable: bool,
+    sealed: bool,
 }
 
 // SAFETY: static nonpaged storage. DriverEntry initializes the lock before
@@ -54,6 +55,7 @@ static QUEUE: Queue = Queue {
             session: 0,
             sequence: 0,
             writable: false,
+            sealed: false,
         },
         #[cfg(feature = "lab")]
         files: [crate::view::File::EMPTY; 64],
@@ -105,7 +107,13 @@ mod exchange {
     pub(crate) fn serialized(
         operation: impl FnOnce() -> Result<usize, NTSTATUS>,
     ) -> Result<usize, NTSTATUS> {
-        let timeout = -20_000_000i64;
+        with_gate(-20_000_000, operation)
+    }
+
+    fn with_gate(
+        timeout: i64,
+        operation: impl FnOnce() -> Result<usize, NTSTATUS>,
+    ) -> Result<usize, NTSTATUS> {
         // SAFETY: caller is at PASSIVE_LEVEL with no spin lock held. Both
         // events remain resident for the entire lifetime of the driver.
         let status = unsafe { KeWaitForSingleObject(gate().cast(), 0, 0, false, &timeout) };
@@ -117,6 +125,35 @@ mod exchange {
             KeSetEvent(gate(), 0, false);
         }
         result
+    }
+
+    pub(super) fn quiesce(owner: usize, id: &[u8]) -> NTSTATUS {
+        // Never wait behind an IRP that needs a response from this worker.
+        // Holding the gate covers opens between lookup and slot publication.
+        if unsafe { KeGetCurrentIrql() } != 0 {
+            return STATUS_INVALID_DEVICE_REQUEST;
+        }
+        match with_gate(0, || {
+            locked(|q| {
+                if owner == 0 || q.view.owner != owner {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+                if id != q.view.session.to_le_bytes() {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                for f in &q.files {
+                    // Includes deferred cleanup. Never abandon a close or delete.
+                    if f.occupied() {
+                        return Err(STATUS_DEVICE_BUSY);
+                    }
+                }
+                q.view.sealed = true;
+                Ok(0)
+            })
+        }) {
+            Ok(_) => STATUS_SUCCESS,
+            Err(status) => status,
+        }
     }
 
     // Separate notification events for request availability and completion.
@@ -189,7 +226,7 @@ mod exchange {
     }
 
     pub(crate) fn files<T>(f: impl FnOnce(u64, &mut [crate::view::File]) -> T) -> T {
-        locked(|q| f(q.view.session, &mut q.files))
+        locked(|q| f(if q.view.sealed { 0 } else { q.view.session }, &mut q.files))
     }
 
     pub(crate) fn writable(session: u64) -> bool {
@@ -207,7 +244,7 @@ mod exchange {
         out: &mut [u8],
     ) -> Result<(u64, usize), NTSTATUS> {
         let (sequence, expected) = locked(|q| {
-            if session == 0 || q.view.session != session {
+            if session == 0 || q.view.session != session || q.view.sealed {
                 return Err(STATUS_DEVICE_NOT_CONNECTED);
             }
             let sequence = q
@@ -324,6 +361,7 @@ pub fn supported(code: u32) -> bool {
                 | broker::LAB_BIND
                 | broker::LAB_BIND_WRITE
                 | broker::LAB_WAIT
+                | broker::LAB_QUIESCE
         ))
 }
 
@@ -336,6 +374,17 @@ pub unsafe fn control(
 ) -> (NTSTATUS, usize) {
     if buf.is_null() || input == 0 || input > FRAME || output > FRAME {
         return (STATUS_INVALID_PARAMETER, 0);
+    }
+    #[cfg(feature = "lab")]
+    if code == broker::LAB_QUIESCE {
+        if input != 8 || output != 0 {
+            return (STATUS_INVALID_PARAMETER, 0);
+        }
+        // SAFETY: exact METHOD_BUFFERED code, validated input prefix.
+        return (
+            quiesce(file, unsafe { core::slice::from_raw_parts(buf, input) }),
+            0,
+        );
     }
     #[cfg(feature = "lab")]
     if code == broker::LAB_WAIT {

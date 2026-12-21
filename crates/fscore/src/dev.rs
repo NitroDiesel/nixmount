@@ -31,10 +31,22 @@ impl FileDev {
     /// object and never resolve the pathname again for writing or cleanup.
     #[cfg(all(windows, feature = "testkit"))]
     pub fn scratch_image(path: &Path, len: u64) -> Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        Self::create_exclusive(path, len, FILE_FLAG_DELETE_ON_CLOSE)
+    }
+
+    /// Keep a disposable test generation for read-only verification after
+    /// reboot. Like scratch_image, never acquire an existing file for writes.
+    #[cfg(all(windows, feature = "testkit"))]
+    pub fn new_lab_image(path: &Path, len: u64) -> Result<Self> {
+        Self::create_exclusive(path, len, 0)
+    }
+
+    #[cfg(all(windows, feature = "testkit"))]
+    fn create_exclusive(path: &Path, len: u64, flags: u32) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
         let file = OpenOptions::new().create_new(true).read(true).write(true)
-            .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path)?;
+            .share_mode(0).custom_flags(flags).open(path)?;
         file.set_len(len)?;
         Ok(Self { file, len, writable: true })
     }

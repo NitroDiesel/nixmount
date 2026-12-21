@@ -474,6 +474,7 @@ dependencies = [
  "flate2",
  "fscore",
  "nixmount-protocol",
+ "sha2",
  "windows-sys",
 ]
 

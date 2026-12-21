@@ -9,7 +9,7 @@ use super::{fixture, LabDevice, Link, Refusal, FIXTURES};
 use fscore::Filesystem;
 use nixmount_drive::Session;
 use nixmount_protocol::{
-    broker::{ANSWER, CANCEL, FETCH, LAB_BIND, LAB_BIND_WRITE, LAB_WAIT},
+    broker::{ANSWER, CANCEL, FETCH, LAB_BIND, LAB_BIND_WRITE, LAB_QUIESCE, LAB_WAIT},
     reply::FRAME,
     VERSION,
 };
@@ -80,6 +80,14 @@ fn disconnect_checks() -> io::Result<()> {
     );
     drop(handles);
     println!("64-handle limit and cleanup passed");
+    let probe = |link: &mut LabDevice, session: &[u8]| link.call_with(LAB_QUIESCE, session, 0);
+    assert_eq!(probe(&mut LabDevice::open()?, &id), Err(Refusal::Denied));
+    assert_eq!(probe(&mut owner, &[0; 8]), Err(Refusal::Invalid));
+    assert_eq!(probe(&mut owner, &id[..7]), Err(Refusal::Invalid));
+    let held = open_root()?;
+    assert_eq!(probe(&mut owner, &id), Err(Refusal::Busy));
+    assert!(held.metadata()?.is_dir());
+    drop(held);
     for stall in [false, true] {
         drive.verify()?;
         let root = open_root()?;
@@ -96,6 +104,8 @@ fn disconnect_checks() -> io::Result<()> {
                 other => return Err(io::Error::other(format!("waiting for open: {other:?}"))),
             }
         }
+        // No slot has been published yet. The pending lookup alone must block dismount.
+        assert_eq!(probe(&mut owner, &id), Err(Refusal::Busy));
         let error = if stall {
             let result = open.join().unwrap().unwrap_err();
             assert_eq!(owner.call(FETCH, &id), Err(Refusal::Denied));
@@ -125,7 +135,15 @@ fn disconnect_checks() -> io::Result<()> {
         assert!(root.metadata().is_err(), "old handle survived reconnect");
         id = fresh;
     }
+    probe(&mut owner, &id)?;
+    probe(&mut owner, &id)?;
+    assert!(open_root().is_err());
+    assert_eq!(
+        LabDevice::open()?.call(LAB_BIND, &VERSION.to_le_bytes()),
+        Err(Refusal::Busy)
+    );
     owner.call(CANCEL, &id)?;
+    println!("dismount authorization, pending I/O and sealed view passed");
     let letter = drive.name();
     drop(drive);
     assert!(!targets(&letter)?.iter().any(|t| t == TARGET));
@@ -151,29 +169,79 @@ pub(super) fn check(
     writable: bool,
     checks: impl FnOnce(&Mapping) -> io::Result<()>,
 ) -> io::Result<usize> {
-    check_with(fs, writable, |_| {}, checks)
+    managed(fs, writable, None, |_| {}, |drive, _, _| checks(drive))
 }
 
-pub(super) fn check_with(
+pub(super) struct Control {
+    link: LabDevice,
+    session: u64,
+    sealed: bool,
+}
+
+impl Control {
+    fn try_seal(&mut self) -> io::Result<bool> {
+        match self
+            .link
+            .call_with(LAB_QUIESCE, &self.session.to_le_bytes(), 0)
+        {
+            Ok(_) => {
+                self.sealed = true;
+                Ok(true)
+            }
+            Err(Refusal::Busy) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(super) fn seal(&mut self, drive: &Mapping) -> io::Result<bool> {
+        if self.sealed || self.try_seal()? {
+            return Ok(true);
+        }
+        // A slow flush can leave cleanup deferred until the next passive
+        // dispatch. With no further application I/O the view would stay busy
+        // forever. A read-only root open drives that cleanup while the worker
+        // can still reply. Even a refused open is only a hint: the second
+        // kernel check alone determines whether the session can detach.
+        drive.verify()?;
+        drop(
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(drive.root()),
+        );
+        self.try_seal()
+    }
+}
+
+pub(super) fn managed(
     fs: Box<dyn Filesystem>,
     writable: bool,
+    preferred: Option<char>,
     before_reply: impl FnMut(&[u8]) + Send,
-    checks: impl FnOnce(&Mapping) -> io::Result<()>,
+    checks: impl FnOnce(&Mapping, &mut Control, &AtomicBool) -> io::Result<()>,
 ) -> io::Result<usize> {
     let stop = AtomicBool::new(false);
     let (bound, session) = mpsc::channel();
     thread::scope(|scope| {
-        let worker = scope.spawn(|| serve(fs, writable, &stop, bound, before_reply));
+        let worker = scope.spawn(|| {
+            let _finished = Stop(&stop);
+            serve(fs, writable, &stop, bound, before_reply)
+        });
         let checks = (|| {
             let _stop = Stop(&stop);
-            let session = session
+            let mut control = session
                 .recv()
                 .map_err(|_| io::Error::other("the view worker exited before binding"))??;
-            println!("bound view session {session}");
+            println!("bound view session {}", control.session);
             // Dropped before _stop: the letter goes before the service does.
-            let drive = Mapping::new()?;
+            let mut drive = Mapping::preferred(preferred)?;
             println!("mapped {} to {TARGET}", drive.root().display());
-            checks(&drive)
+            checks(&drive, &mut control, &stop)?;
+            drive.verify()?;
+            if !control.seal(&drive)? {
+                return Err(io::Error::other("view busy at shutdown"));
+            }
+            drive.remove()
         })();
         let served = worker.join().expect("view worker panicked");
         checks?;
@@ -189,7 +257,7 @@ fn serve(
     fs: Box<dyn Filesystem>,
     writable: bool,
     stop: &AtomicBool,
-    bound: mpsc::Sender<io::Result<u64>>,
+    bound: mpsc::Sender<io::Result<Control>>,
     mut before_reply: impl FnMut(&[u8]),
 ) -> io::Result<usize> {
     let bind = || -> io::Result<_> {
@@ -222,7 +290,13 @@ fn serve(
         NonZeroU64::new(session).ok_or(io::Error::other("session 0"))?,
         writable,
     );
-    let _ = bound.send(Ok(session));
+    // Duplicate the control file, never a second connection. A dismount
+    // probe shares the binding while the worker continues serving replies.
+    let _ = bound.send(Ok(Control {
+        link: LabDevice(link.0.try_clone()?),
+        session,
+        sealed: false,
+    }));
     let mut request = [0; FRAME];
     let mut response = [0; FRAME];
     let mut served = 0;
@@ -259,13 +333,13 @@ fn serve(
             Err(e) => break Err(io::Error::other(format!("LAB_WAIT: {e:?}"))),
         }
     };
-    let cancelled = link
-        .call(CANCEL, &id)
-        .map_err(|e| io::Error::other(format!("cancel session {session}: {e:?}")));
     // The final unmount, and a writable engine's last write.
     let detached = service
         .detach()
         .map_err(|e| io::Error::other(format!("detach session {session}: {e:?}")));
+    let cancelled = link
+        .call(CANCEL, &id)
+        .map_err(|e| io::Error::other(format!("cancel session {session}: {e:?}")));
     let served = result?;
     cancelled?;
     detached?;
@@ -300,13 +374,24 @@ fn targets(name: &str) -> io::Result<Vec<String>> {
 /// this definition.
 pub(super) struct Mapping {
     letter: char,
+    active: bool,
 }
 
 impl Mapping {
     fn new() -> io::Result<Self> {
+        Self::preferred(None)
+    }
+
+    fn preferred(preferred: Option<char>) -> io::Result<Self> {
         // SAFETY: no arguments.
         let used = unsafe { GetLogicalDrives() };
+        if used == 0 {
+            return Err(io::Error::last_os_error());
+        }
         for letter in ('M'..='Z').rev() {
+            if preferred.is_some_and(|want| want != letter) {
+                continue;
+            }
             let name = format!("{letter}:");
             if used & (1 << (letter as u32 - 'A' as u32)) != 0 || !targets(&name)?.is_empty() {
                 continue;
@@ -323,13 +408,19 @@ impl Mapping {
             {
                 return Err(io::Error::last_os_error());
             }
-            let mapping = Self { letter };
+            let mapping = Self {
+                letter,
+                active: true,
+            };
             // Another definition stacked beneath ours means the letter was
             // taken meanwhile: removing only ours restores it.
             mapping.verify()?;
             return Ok(mapping);
         }
-        Err(io::Error::other("no unused drive letter from M: to Z:"))
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "requested lab drive letter unavailable",
+        ))
     }
 
     fn name(&self) -> String {
@@ -355,10 +446,10 @@ impl Mapping {
         }
         Ok(())
     }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
+    fn remove(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
         let (device, target) = (wide(&self.name()), wide(TARGET));
         // SAFETY: NUL-terminated strings naming the exact definition we added.
         let ok = unsafe {
@@ -372,11 +463,20 @@ impl Drop for Mapping {
             )
         };
         if ok == 0 {
-            eprintln!(
-                "could not remove {} -> {TARGET}: {}",
-                self.name(),
-                io::Error::last_os_error()
-            );
+            return Err(io::Error::last_os_error());
+        }
+        self.active = false;
+        if targets(&self.name())?.iter().any(|target| target == TARGET) {
+            return Err(io::Error::other("lab mapping still present after removal"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if let Err(e) = self.remove() {
+            eprintln!("could not remove {}: {e}", self.name());
         }
     }
 }

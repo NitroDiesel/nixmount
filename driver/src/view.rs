@@ -28,7 +28,9 @@ use windows_sys::{
     },
 };
 
-pub const TYPE: u32 = 0x8338;
+// This object serves files, not raw disk sectors. Windows uses its type to
+// classify file handles, including FileStream opens from managed applications.
+pub const TYPE: u32 = 0x0000_0008; // FILE_DEVICE_DISK_FILE_SYSTEM
 type Result<T> = core::result::Result<T, NTSTATUS>;
 
 #[derive(Clone, Copy)]
@@ -94,6 +96,10 @@ fn smaller(x: usize, y: usize) -> usize {
     }
 }
 impl File {
+    pub(crate) fn occupied(&self) -> bool {
+        self.key != 0
+    }
+
     // Windows can reuse a FILE_OBJECT address immediately after close. Keep
     // only the remote handle in its slot until a passive dispatch can reap it.
     // An aligned non-null FILE_OBJECT can never have this key.
@@ -602,6 +608,29 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
                 rights: (*sc).DesiredAccess,
                 share: (*args).share as u32,
             };
+            // A create disposition can change the namespace even when the
+            // resulting handle requests only read access (CreateDirectory).
+            // Check the effective subject captured for this specific open.
+            if access.mutating(opts) {
+                let state = (*sc).AccessState;
+                if state.is_null() {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+                let subject = &(*state).SubjectSecurityContext;
+                let token = if subject.ClientToken.is_null() {
+                    subject.PrimaryToken
+                } else {
+                    if subject.ImpersonationLevel
+                        < windows_sys::Win32::Security::SecurityImpersonation
+                    {
+                        return Err(STATUS_ACCESS_DENIED);
+                    }
+                    subject.ClientToken
+                };
+                if token.is_null() || !SeTokenIsAdmin(token) || SeTokenIsRestricted(token) {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+            }
             let target_dir = (*sp).Flags as u32 & SL_OPEN_TARGET_DIRECTORY != 0;
             let n = open(session, key, path, opts, access, target_dir)?;
             let used = access.uses();

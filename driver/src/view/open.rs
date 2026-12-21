@@ -28,6 +28,19 @@ pub(super) struct Access {
 }
 
 impl Access {
+    pub(super) fn mutating(self, options: u32) -> bool {
+        let writes = FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | DELETE
+            | FILE_DELETE_CHILD
+            | WRITE_DAC
+            | WRITE_OWNER;
+        options >> 24 != FILE_OPEN
+            || self.rights & writes != 0
+            || options & FILE_DELETE_ON_CLOSE != 0
+    }
     pub const EMPTY: Self = Self {
         rights: 0,
         share: 0,
@@ -157,18 +170,7 @@ pub(super) fn open(
     let dir = options & FILE_DIRECTORY_FILE != 0;
     let regular = options & FILE_NON_DIRECTORY_FILE != 0;
     let overwrite = matches!(disposition, FILE_OVERWRITE | FILE_OVERWRITE_IF);
-    let mutating = FILE_WRITE_DATA
-        | FILE_APPEND_DATA
-        | FILE_WRITE_EA
-        | FILE_WRITE_ATTRIBUTES
-        | DELETE
-        | FILE_DELETE_CHILD
-        | WRITE_DAC;
-    if !editable
-        && (disposition != FILE_OPEN
-            || access.rights & mutating != 0
-            || options & FILE_DELETE_ON_CLOSE != 0)
-    {
+    if !editable && access.mutating(options) {
         return Err(STATUS_MEDIA_WRITE_PROTECTED);
     }
     // CopyFile and the Shell request WRITE_DAC on writable destinations,

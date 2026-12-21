@@ -21,24 +21,46 @@ pub(super) fn run(fs: Box<dyn fscore::Filesystem>) -> io::Result<usize> {
     // Its cleanup has a shorter deadline than the barrier itself.
     let (waiting, started) = mpsc::channel();
     let (resume, release) = mpsc::channel();
+    let (closed, observed) = mpsc::channel();
     let mut first = true;
-    super::view::check_with(
+    let mut closing = None;
+    super::view::managed(
         fs,
         true,
+        None,
         move |frame| {
-            if first && Request::decode(frame).unwrap().op == Op::Flush {
+            let req = Request::decode(frame).unwrap();
+            if first && req.op == Op::Flush {
                 first = false;
+                closing = Some(req.handle);
                 waiting.send(()).unwrap();
                 release
                     .recv_timeout(Duration::from_secs(6))
                     .expect("cleanup stalled");
+            } else if req.op == Op::Close && closing.is_some_and(|writer| writer != req.handle) {
+                closing = None;
+                closed.send(()).unwrap();
             }
         },
-        |drive| check(drive, started, resume),
+        |drive, control, _| {
+            check(drive, started, resume, || {
+                assert!(!control.seal(drive)?, "writer is still open");
+                observed
+                    .try_recv()
+                    .expect("deferred close was not drained by dismount");
+                println!("dismount drained deferred cleanup and preserved the active writer");
+                Ok(())
+            })
+        },
     )
 }
 
-fn check(drive: &Mapping, started: mpsc::Receiver<()>, resume: mpsc::Sender<()>) -> io::Result<()> {
+fn check(
+    drive: &Mapping,
+    started: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+    probe: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let path = drive.path("sharing.bin");
     drive.verify()?;
     let mut file = OpenOptions::new()
@@ -57,6 +79,7 @@ fn check(drive: &Mapping, started: mpsc::Receiver<()>, resume: mpsc::Sender<()>)
         resume.send(()).map_err(io::Error::other)?;
         write.join().unwrap()
     })?;
+    probe()?;
     assert_eq!(fs::read(drive.path("hello.txt"))?, super::view::HELLO);
     println!("slow write-through flush survived concurrent close");
     let oversized = file.write(&vec![0x5d; 16 * 1024 * 1024 + 1]).unwrap_err();
