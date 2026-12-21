@@ -42,6 +42,36 @@ fn resize(size: u64) -> SetAttr {
 }
 
 #[test]
+fn indirect_allocation_failure_preserves_existing_prefix() -> Result<()> {
+    let mut image = Vec::new();
+    flate2::read::GzDecoder::new(
+        include_bytes!("../../../tests/fixtures/ext2-2k.img.gz").as_slice(),
+    )
+    .read_to_end(&mut image)?;
+    let dev = Arc::new(MemDev::new(image));
+    let fs = mount(&dev)?;
+    let ino = create(&fs)?;
+    let bs = fs.fs.read().unwrap().g.bs;
+    let offset = (11 * bs) as u64;
+    let old = vec![0x55; bs];
+    assert_eq!(fs.write(ino, offset, &old)?, bs);
+    fs.sync()?;
+    // Leave room for one data block, but not the first indirect block.
+    {
+        let mut f = fs.fs.write().unwrap();
+        let free = f.sb.u32_at(0xc);
+        f.sb.put_u32(8, free - 1);
+    }
+    let before = dev.snapshot();
+    assert!(matches!(fs.write(ino, offset, &vec![0xaa; 2 * bs]), Err(FsError::NoSpace)));
+    let mut got = vec![0; bs];
+    assert_eq!(fs.read(ino, offset, &mut got)?, bs);
+    assert_eq!(got, old);
+    assert!(before == dev.snapshot());
+    Ok(())
+}
+
+#[test]
 fn recovery_finishes_linked_truncate_before_regrowth() -> Result<()> {
     let dev = fixture()?;
     let fs = mount(&dev)?;

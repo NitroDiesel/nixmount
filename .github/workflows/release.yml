@@ -41,4 +41,11 @@ jobs:
               Set-Content -NoNewline "$file.sha256"
           }
           $assets = $files + @($files | ForEach-Object { "$_.sha256" })
-          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY @assets --verify-tag --title "NixMount $version" --generate-notes
+          $notes = @'
+          **Upgrading from 0.2.4 replaces the service and removes writable Explorer mounts.** Stay on 0.2.4 if you need them. Existing WinFsp installations are left alone.
+
+          Download **NixMount-Setup.exe** for Windows x64. Open it to browse or export files, or select **Install** for experimental read-only drive letters using Windows Projected File System. No third-party driver is required. The experimental NixMount kernel driver is excluded.
+
+          **nixmount-image.exe** is the portable command-line tool for inspecting, verifying and exporting disk images. The executables are unsigned. Compare each download with its SHA-256 file before use.
+          '@
+          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY @assets --verify-tag --title "NixMount $version" --notes $notes --generate-notes

@@ -56,9 +56,10 @@ readback before considering drives containing valuable data.
 
 ## Remaining risks and verification
 
-* **Native Explorer support is experimental.** The Rust callback tests use an in-memory
-  Windows interface. The [Windows integration job](../ci/windows-native.ps1) must still
-  demonstrate real ProjFS paging, access control, letter removal and cache cleanup.
+* **Native Explorer support is experimental.** In an isolated Windows 11 VM the
+  [integration suite](../ci/windows-native.ps1) mounted both fixtures, read projected
+  files, rejected writes to an existing file and removed the letters and caches.
+  Reinstallation restored a saved read-only mount. Broader application testing is still needed.
   A machine crash can leave unencrypted cached data on the system disk.
 * **There is no independent writable Explorer provider yet.** Offline import creates a
   new file. It does not implement in-place application saves, concurrent handles or
@@ -90,6 +91,5 @@ drive performance.
 
 The release CLI rejected a mismatched UUID without changing either image hash.
 A successful import, export and SHA-256 comparison matched on both filesystems.
-The independent driver build was inspected statically. Its loaded behavior,
-Windows projection integration and the Linux kernel checks remain separate
-verification steps.
+The independent driver build was inspected statically. The in-process broker and
+session tests passed in Windows 11, but the kernel driver has not been loaded.

@@ -4,9 +4,9 @@ use crate::mounts::{HostOptions, Stats};
 use crate::wide;
 use fscore::{FileKind, Filesystem, FsError, Ino, Stat, Time};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{atomic::Ordering, Arc, Mutex, OnceLock};
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
@@ -60,7 +60,13 @@ macro_rules! imports {
                     if h.is_null() { return None; }
                     Some(Self { $($name: std::mem::transmute::<unsafe extern "system" fn() -> isize,
                         unsafe extern "system" fn($($arg),*) -> $ret>(
-                            GetProcAddress(h, concat!(stringify!($name), "\0").as_ptr())?
+                            match GetProcAddress(h, concat!(stringify!($name), "\0").as_ptr()) {
+                                Some(addr) => addr,
+                                None => {
+                                    FreeLibrary(h);
+                                    return None;
+                                }
+                            }
                         )),+ })
                 }
             }
@@ -81,8 +87,17 @@ imports! {
     PrjGetVirtualizationInstanceInfo: (Context,*mut PRJ_VIRTUALIZATION_INSTANCE_INFO) -> HRESULT,
 }
 fn api() -> Option<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(Api::load).as_ref()
+    // Keep only a successful load, so turning the feature on later is noticed.
+    static API: OnceLock<Api> = OnceLock::new();
+    static LOAD: Mutex<()> = Mutex::new(());
+    if let Some(api) = API.get() {
+        return Some(api);
+    }
+    let _guard = LOAD.lock().unwrap_or_else(|e| e.into_inner());
+    API.get().or_else(|| {
+        let api = Api::load()?;
+        Some(API.get_or_init(|| api))
+    })
 }
 pub const SUPPORTS_WRITES: bool = false;
 pub const SUPPORTS_ENCRYPTED: bool = false;
@@ -626,8 +641,8 @@ impl Mount {
         }
         if !self.root.as_os_str().is_empty() {
             let path = std::mem::take(&mut self.root);
-            std::fs::remove_dir_all(&path)
-                .map_err(|e| format!("Projection cache remains at {}: {e}", path.display()))?;
+            remove_cache(&path)
+                .map_err(|e| format!("Projection cache remains at {}. {e}", path.display()))?;
         }
         error.map_or(Ok(()), Err)
     }
@@ -639,6 +654,201 @@ impl Mount {
 impl Drop for Mount {
     fn drop(&mut self) {
         let _ = self.detach();
+    }
+}
+
+/// Deletes a stopped projection's cache. Short retries cover handles that
+/// Explorer or a reader releases just after the drive letter goes away.
+fn remove_cache(root: &Path) -> Result<(), String> {
+    let mut wait = 50;
+    loop {
+        match remove_tree(root) {
+            Err(_) if wait <= 800 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait *= 2;
+            }
+            done => return done,
+        }
+    }
+}
+
+// ProjFS placeholder and tombstone tags. With no provider running, ProjFS fails
+// listing or deleting anything still carrying them with error 369.
+const PROJFS_TAGS: [u32; 2] = [0x9000_001C, 0xA000_0022];
+
+/// Each entry loses its ProjFS tag before it is listed or deleted. Entries are
+/// opened as themselves, so any other reparse point is deleted as a link and
+/// never followed. Directories stay open without delete sharing until they are
+/// emptied, so no one can rename them under the walk.
+fn remove_tree(root: &Path) -> Result<(), String> {
+    let fail = |what: &str, path: &Path, e: std::io::Error| {
+        format!("Cannot {what} {}: {e}", path.display())
+    };
+    let mut next = match open_entry(root, true) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        file => Some((root.to_path_buf(), file.map_err(|e| fail("open", root, e))?)),
+    };
+    let mut stack = vec![];
+    loop {
+        if let Some((path, file)) = next.take() {
+            let attributes = unprotect(&file).map_err(|e| fail("unprotect", &path, e))?;
+            if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            {
+                let names = entries(&file).map_err(|e| fail("list", &path, e))?;
+                stack.push((path, file, names));
+            } else {
+                delete(&file).map_err(|e| fail("delete", &path, e))?;
+            }
+        }
+        let Some((dir, _, names)) = stack.last_mut() else {
+            return Ok(());
+        };
+        if let Some((name, is_dir)) = names.pop() {
+            let path = dir.join(name);
+            match open_entry(&path, is_dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                file => next = Some((path.clone(), file.map_err(|e| fail("open", &path, e))?)),
+            }
+        } else if let Some((dir, file, _)) = stack.pop() {
+            delete(&file).map_err(|e| fail("delete", &dir, e))?;
+        }
+    }
+}
+
+fn open_entry(path: &Path, dir: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // No data access, so ProjFS never hydrates or converts a placeholder.
+    let list = if dir { FILE_LIST_DIRECTORY } else { 0 };
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | list)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+fn tag_info(h: HANDLE) -> std::io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the output buffer is exactly one FILE_ATTRIBUTE_TAG_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            h,
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// Strips a ProjFS tag from the open entry and returns its attributes after.
+fn unprotect(file: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let h = file.as_raw_handle();
+    let info = tag_info(h)?;
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        || !PROJFS_TAGS.contains(&info.ReparseTag)
+    {
+        return Ok(info.FileAttributes);
+    }
+    // Microsoft tags take the bare header: tag, zero data length, reserved.
+    let header = [info.ReparseTag, 0u32];
+    let mut n = 0;
+    // SAFETY: an 8-byte input buffer, no output, synchronous handle.
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            h,
+            windows_sys::Win32::System::Ioctl::FSCTL_DELETE_REPARSE_POINT,
+            header.as_ptr().cast(),
+            size_of_val(&header) as u32,
+            null_mut(),
+            0,
+            &mut n,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(tag_info(h)?.FileAttributes)
+}
+
+/// Names in the open directory, with whether each is a directory.
+fn entries(dir: &std::fs::File) -> std::io::Result<Vec<(OsString, bool)>> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    let mut names = vec![];
+    // u64 keeps the buffer aligned for FILE_FULL_DIR_INFO.
+    let mut buf = vec![0u64; 8192];
+    loop {
+        // SAFETY: the buffer is writable for the stated byte length.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                FileFullDirectoryInfo,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+            )
+        };
+        if ok == 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(c) if c == ERROR_NO_MORE_FILES as i32 => Ok(names),
+                _ => Err(e),
+            };
+        }
+        let mut at = 0;
+        loop {
+            // SAFETY: Windows filled the buffer with a chain of aligned entries,
+            // each followed by FileNameLength bytes of name.
+            let (name, attributes, step) = unsafe {
+                let e = buf
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(at)
+                    .cast::<FILE_FULL_DIR_INFO>();
+                let len = (*e).FileNameLength as usize / 2;
+                let name =
+                    std::slice::from_raw_parts((&raw const (*e).FileName).cast::<u16>(), len);
+                (name, (*e).FileAttributes, (*e).NextEntryOffset as usize)
+            };
+            if name != [46] && name != [46, 46] {
+                names.push((
+                    OsString::from_wide(name),
+                    attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+                ));
+            }
+            if step == 0 {
+                break;
+            }
+            at += step;
+        }
+    }
+}
+
+fn delete(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let set = |flags| {
+        let info = FILE_DISPOSITION_INFO_EX { Flags: flags };
+        // SAFETY: deletes only the entry this handle opened.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfoEx,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        };
+        ok != 0
+    };
+    // POSIX semantics drop the name at once, even while a stale handle stays open.
+    let flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+    if set(flags | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS) || set(flags) {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -781,6 +991,28 @@ mod tests {
             data.FilePathName = windows_sys::core::w!("..\\hello.txt");
             assert_eq!(placeholder(&data), MISSING);
         }
+    }
+
+    #[test]
+    fn cache_removal_deletes_read_only_entries_without_following_links() {
+        let base = std::env::temp_dir().join(format!("nixmount-cache-{}", std::process::id()));
+        let (root, outside) = (base.join("view"), base.join("outside"));
+        std::fs::create_dir_all(root.join("a\\b")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        for file in [root.join("top.txt"), root.join("a\\b\\deep.txt")] {
+            std::fs::write(&file, b"x").unwrap();
+            let mut p = std::fs::metadata(&file).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(&file, p).unwrap();
+        }
+        // Symbolic links need Developer Mode or elevation; the rest still runs.
+        let _ = std::os::windows::fs::symlink_dir(&outside, root.join("a\\link"));
+        remove_cache(&root).unwrap();
+        assert!(!root.exists());
+        assert!(outside.join("keep.txt").exists());
+        remove_cache(&root).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
