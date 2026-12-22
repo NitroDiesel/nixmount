@@ -292,70 +292,20 @@ unsafe fn open(
         }
 
         let ccb = Bytes::new(size_of::<Ccb>())?;
-        let mut reply = [0; OPEN_REPLY];
         const CONTENTS: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
-        let first = rpc(
-            session,
-            Op::Open,
-            base,
-            packed.pack(),
-            path.get(),
-            &mut reply,
-        );
-        let (handle, _) = match first {
-            // On a read-only file, everything does not include its contents.
-            Err(STATUS_ACCESS_DENIED)
-                if maximum && asked & CONTENTS == 0 && rights & CONTENTS != 0 =>
-            {
-                rights &= !CONTENTS;
-                packed.rights = rights;
-                rpc(
-                    session,
-                    Op::Open,
-                    base,
-                    packed.pack(),
-                    path.get(),
-                    &mut reply,
-                )?
-            }
-            other => other?,
-        };
-        let abandon = |e: NTSTATUS| {
-            let _ = rpc(session, Op::Close, handle, 0, &[], &mut []);
-            e
-        };
-        let (node, info) = reply[NODE..].split_at(8);
-        let (Some(node), Some(info)) = (node.first_chunk(), FileInfo::decode(info)) else {
-            return Err(abandon(STATUS_DATA_ERROR));
-        };
-        let fcb = match Fcb::get(session, u64::from_le_bytes(*node), &info) {
-            Ok(fcb) => fcb,
-            Err(e) => return Err(abandon(e)),
-        };
-        ptr::write(
-            ccb.0.cast(),
-            Ccb {
-                handle,
-                rights,
-                writable,
-                target_parent,
-            },
-        );
-        let c = Context {
-            irp: ptr::null_mut(),
-            sp,
-            fo,
-            fcb: &*fcb,
-            ccb: &*ccb.0.cast::<Ccb>(),
-        };
-        let result = match c.prepare(&packed, reply[0]) {
-            Ok(result) => result,
-            Err(e) => {
-                Fcb::handle_closed(fcb);
-                Fcb::release(fcb);
-                return Err(abandon(e));
-            }
-        };
+        let mut attempt = connect(sp, fo, session, writable, base, &packed, path.get(), &ccb);
+        if matches!(attempt, Err(Refused { contents: true, .. }))
+            && maximum
+            && asked & CONTENTS == 0
+            && packed.rights & CONTENTS != 0
+        {
+            // Everything this user may do does not include the contents of a
+            // read-only file or a running program.
+            packed.rights &= !CONTENTS;
+            attempt = connect(sp, fo, session, writable, base, &packed, path.get(), &ccb);
+        }
+        let (fcb, result) = attempt.map_err(|refused| refused.status)?;
+        let rights = packed.rights;
         (*fo).FsContext = fcb.cast();
         (*fo).FsContext2 = ccb.0.cast();
         core::mem::forget(ccb);
@@ -380,10 +330,85 @@ unsafe fn open(
     }
 }
 
+struct Refused {
+    status: NTSTATUS,
+    /// Whether the same open without writing contents could succeed.
+    contents: bool,
+}
+
+impl From<NTSTATUS> for Refused {
+    fn from(status: NTSTATUS) -> Self {
+        Self {
+            status,
+            contents: false,
+        }
+    }
+}
+
+/// Opens the file in the service and fills in the context of its handle.
+/// Leaves nothing behind when it fails.
+#[allow(clippy::too_many_arguments)]
+unsafe fn connect(
+    sp: *mut IO_STACK_LOCATION,
+    fo: *mut FILE_OBJECT,
+    session: u64,
+    writable: bool,
+    base: u64,
+    args: &OpenArgs,
+    path: &[u8],
+    ccb: &Bytes,
+) -> Result<(*mut Fcb, usize), Refused> {
+    let mut reply = [0; OPEN_REPLY];
+    let (handle, _) =
+        rpc(session, Op::Open, base, args.pack(), path, &mut reply).map_err(|status| Refused {
+            status,
+            contents: status == STATUS_ACCESS_DENIED,
+        })?;
+    let abandon = |e: Refused| {
+        let _ = rpc(session, Op::Close, handle, 0, &[], &mut []);
+        e
+    };
+    let (node, info) = reply[NODE..].split_at(8);
+    let (Some(node), Some(info)) = (node.first_chunk(), FileInfo::decode(info)) else {
+        return Err(abandon(STATUS_DATA_ERROR.into()));
+    };
+    let fcb = match Fcb::get(session, u64::from_le_bytes(*node), &info) {
+        Ok(fcb) => fcb,
+        Err(e) => return Err(abandon(e.into())),
+    };
+    // SAFETY: the caller allocated `ccb` for this. The reference to the file
+    // from above keeps it alive.
+    unsafe {
+        ptr::write(
+            ccb.0.cast(),
+            Ccb {
+                handle,
+                rights: args.rights,
+                writable,
+                target_parent: args.flags & TARGET_PARENT != 0,
+            },
+        );
+        let c = Context {
+            irp: ptr::null_mut(),
+            sp,
+            fo,
+            fcb: &*fcb,
+            ccb: &*ccb.0.cast::<Ccb>(),
+        };
+        c.prepare(args, reply[0])
+            .map(|result| (fcb, result))
+            .map_err(|e| {
+                Fcb::handle_closed(fcb);
+                Fcb::release(fcb);
+                abandon(e)
+            })
+    }
+}
+
 impl Context<'_> {
     /// What only the driver can decide about a file the service has opened:
     /// conflicts with running programs and mappings.
-    fn prepare(&self, args: &OpenArgs, result: u8) -> Result<usize> {
+    fn prepare(&self, args: &OpenArgs, result: u8) -> Result<usize, Refused> {
         if self.fcb.dir || result == CREATED {
             return Ok(result as usize);
         }
@@ -391,12 +416,15 @@ impl Context<'_> {
         // SAFETY: at PASSIVE_LEVEL without locks. Drops an idle program image.
         unsafe {
             if changes && !MmFlushImageSection(self.fcb.sections(), MmFlushForWrite) {
-                return Err(STATUS_SHARING_VIOLATION);
+                return Err(Refused {
+                    status: STATUS_SHARING_VIOLATION,
+                    contents: !args.overwrites(),
+                });
             }
             if args.flags & DELETE_ON_CLOSE != 0
                 && !MmFlushImageSection(self.fcb.sections(), MmFlushForDelete)
             {
-                return Err(STATUS_CANNOT_DELETE);
+                return Err(STATUS_CANNOT_DELETE.into());
             }
         }
         if result != OPENED || !args.overwrites() {
