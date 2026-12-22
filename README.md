@@ -7,12 +7,11 @@ Neither driver is required.
 ## Current status
 
 **Writable Windows drive letters are in development.** The [independent Rust driver](driver/README.md)
-has passed Windows Shell copy, move, rename and delete tests in an isolated
-Windows 11 VM. On separate boots, the lab restored an ext4 or Btrfs test image
-on the same letter before sign-in. Explorer opened folders on both filesystems
-with read access. Writes still require an elevated test process. Linux
-independently verified the disposable images. The desktop app does not load
-the lab driver or offer writable mounts.
+serves ext4 and Btrfs test images in an isolated Windows 11 VM. There, File Explorer,
+7-Zip, Command Prompt, PowerShell and other programs read and write on the letter
+without elevation, and flushed files survive losing the service or the disk. Linux
+independently verified the images. The desktop app does not load the lab driver or
+offer writable mounts.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|

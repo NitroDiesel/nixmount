@@ -61,11 +61,9 @@ readback before considering drives containing valuable data.
   files, rejected writes to an existing file and removed the letters and caches.
   Reinstallation restored a saved read-only mount. Broader application testing is still needed.
   A machine crash can leave unencrypted cached data on the system disk.
-* **There is no independent writable Explorer provider yet.** Offline import creates a
-  new file. It does not implement in-place application saves, concurrent handles or
-  Windows file locking. The [driver](../driver/README.md) and [session tests](../crates/drive/tests/session.rs)
-  are development work. The queue handles read-only fixture requests. Windows
-  file operations still require a volume device and a service worker.
+* **There is no released writable Explorer provider yet.** Offline import creates a
+  new file. In-place saves, concurrent handles and file locking work only in the
+  [driver lab](../driver/README.md), on test images in a VM.
 * **A successful local suite is insufficient for real-volume write confidence.**
   The [Linux jobs](../.github/workflows/ci.yml) exercise kernel-generated journals,
   compressed snapshots, parity layouts and independent filesystem checks. Run those
@@ -91,5 +89,5 @@ drive performance.
 
 The release CLI rejected a mismatched UUID without changing either image hash.
 A successful import, export and SHA-256 comparison matched on both filesystems.
-The independent driver build was inspected statically. The in-process broker and
-session tests passed in Windows 11, but the kernel driver has not been loaded.
+The kernel driver has only been loaded in an isolated VM. Its
+[results](../driver/README.md#results-of-2026-12-22) are listed separately.
