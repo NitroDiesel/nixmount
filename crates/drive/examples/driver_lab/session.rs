@@ -174,7 +174,7 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
         true,
         Some(p.letter),
         writer,
-        |_| {},
+        &|_| {},
         |drive, control, stopped| {
             write::guard(drive, "session start")?;
             ensure!(
@@ -193,7 +193,7 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
                 if !eject.try_exists()? {
                     continue;
                 }
-                if control.seal(drive)? {
+                if control.seal()? {
                     return Ok(());
                 }
                 if !busy {

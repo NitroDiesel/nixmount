@@ -1,157 +1,66 @@
 //! Exercise the wired write path including replies and injected device faults.
-use fscore::{BlockDev, Filesystem, FsError, MemDev, MountOpts, Result};
+mod common;
+use common::*;
+use fscore::{FsError, MemDev, Result};
 use nixmount_drive::Session;
 use nixmount_protocol::{
-    broker::{Broker, ANSWER, CONNECT, FETCH},
-    reply::{FileInfo, Status, FRAME, MAX_WRITE},
-    request::{Op, Request, ROOT},
-    VERSION,
+    reply::{Status, FRAME, MAX_WRITE},
+    request::*,
 };
-use std::{
-    io::Read,
-    sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering::SeqCst},
+    Arc,
 };
-
-struct Image {
-    bytes: MemDev,
-    fail_flush: AtomicBool,
-}
-
-impl BlockDev for Image {
-    fn len(&self) -> u64 {
-        self.bytes.len()
-    }
-    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
-        self.bytes.read_at(off, buf)
-    }
-    fn write_at(&self, off: u64, buf: &[u8]) -> Result<()> {
-        self.bytes.write_at(off, buf)
-    }
-    fn flush(&self) -> Result<()> {
-        if self.fail_flush.load(SeqCst) {
-            return Err(FsError::Io(std::io::Error::other("injected flush fault")));
-        }
-        Ok(())
-    }
-}
-
-fn image(kind: &str) -> Arc<Image> {
-    let mut data = vec![];
-    let input = std::fs::File::open(format!("../../tests/fixtures/{kind}-default.img.gz")).unwrap();
-    flate2::read::GzDecoder::new(input)
-        .read_to_end(&mut data)
-        .unwrap();
-    Arc::new(Image {
-        bytes: MemDev::new(data),
-        fail_flush: AtomicBool::new(false),
-    })
-}
-
-fn mount(kind: &str, dev: Arc<dyn BlockDev>, write: bool) -> Box<dyn Filesystem> {
-    let opts = MountOpts {
-        write,
-        cache_bytes: 0,
-    };
-    match kind {
-        "ext4" => Box::new(ext4::Ext4::open(dev, opts).unwrap()),
-        "btrfs" => Box::new(btrfs::Btrfs::open(vec![dev], opts).unwrap()),
-        _ => unreachable!(),
-    }
-}
-
-struct Worker {
-    q: Broker,
-    session: Session,
-    seq: u64,
-}
-impl Worker {
-    fn new(fs: Box<dyn Filesystem>) -> Self {
-        let mut q = Broker::new();
-        let id = q.control(1, CONNECT, &VERSION.to_le_bytes(), 8).unwrap();
-        assert_eq!(id, 1u64.to_le_bytes());
-        Self {
-            q,
-            session: Session::new(fs, 1.try_into().unwrap(), true),
-            seq: 0,
-        }
-    }
-    fn call(
-        &mut self,
-        op: Op,
-        handle: u64,
-        offset: u64,
-        data: &[u8],
-        status: Status,
-    ) -> (u64, Vec<u8>) {
-        self.seq += 1;
-        let r = Request {
-            op,
-            handle,
-            offset,
-            data,
-            length: data.len() as u32,
-            session: 1,
-            sequence: self.seq,
-        };
-        let expected = self.q.post_view(&r, true).unwrap();
-        let buf = self
-            .q
-            .control(1, FETCH, &1u64.to_le_bytes(), FRAME)
-            .unwrap();
-        assert_eq!(Request::decode(buf), Some(r));
-        let mut out = [0xab; FRAME];
-        assert!(self.session.serve_read_only(buf, &mut out).is_err());
-        let reply = self.session.serve_lab_write(buf, &mut out).unwrap();
-        self.q.control(1, ANSWER, reply, 0).unwrap();
-        let got = expected
-            .decode(self.q.take(1, self.seq, FRAME).unwrap())
-            .unwrap();
-        assert_eq!(got.status, status, "{op:?}");
-        (got.value, got.payload.to_vec())
-    }
-}
 
 #[test]
 fn writable_frames_are_opt_in_and_preserve_shared_identity_and_data() {
-    for kind in ["ext4", "btrfs"] {
+    for kind in KINDS {
         let dev = image(kind);
-        let mut read = Session::new(mount(kind, dev.clone(), false), 1.try_into().unwrap(), true);
-        let mut buf = [0; FRAME];
-        let req = Request {
-            op: Op::Create,
-            handle: ROOT,
-            offset: 0,
-            session: 1,
-            sequence: 1,
-            data: b"lab",
-            length: 3,
-        };
-        let n = req.encode(&mut buf).unwrap();
-        assert!(read.serve_lab_write(&buf[..n], &mut [0; FRAME]).is_err());
-        assert!(read.serve_read_only(&buf[..n], &mut [0; FRAME]).is_err());
-        read.detach().unwrap();
+        // Either layer may independently deny writes.
+        for write in [true, false] {
+            let fs = mount(kind, dev.clone(), write);
+            let read = Session::new(fs, 1.try_into().unwrap(), !write);
+            assert!(!read.writable());
+            let mut buf = [0; FRAME];
+            let data = wide("lab");
+            let req = Request {
+                op: Op::Open,
+                handle: ROOT,
+                offset: OPEN_ALL.pack(),
+                session: 1,
+                sequence: 1,
+                data: &data,
+                length: data.len() as u32,
+            };
+            let n = req.encode(&mut buf).unwrap();
+            assert!(read.serve(&buf[..n], &mut [0; FRAME]).is_err());
+            read.detach().unwrap();
+        }
         let mut w = Worker::new(mount(kind, dev.clone(), true));
-        let h = w.call(Op::Create, ROOT, 0, b"lab", Status::Ok).0;
-        w.call(Op::Create, ROOT, 0, b"lab", Status::Exists);
-        let h2 = w.call(Op::Open, ROOT, 0, b"lab", Status::Ok).0;
+        let h = w.create(ROOT, "lab");
+        let again = OpenArgs {
+            disposition: CREATE,
+            ..OPEN_ALL
+        };
+        assert_eq!(
+            w.try_open(ROOT, &wide("lab"), again).unwrap_err(),
+            Status::Exists
+        );
+        let h2 = w.open(ROOT, "lab");
         assert_ne!(h, h2);
-        let first = FileInfo::decode(&w.call(Op::Info, h, 0, &[], Status::Ok).1).unwrap();
+        let first = w.info(h);
         let bytes = vec![0x37; MAX_WRITE];
         assert_eq!(
             w.call(Op::Write, h, 0, &bytes, Status::Ok),
-            (MAX_WRITE as u64, vec![])
+            MAX_WRITE as u64
         );
-        w.call(Op::Close, h, 0, &[], Status::Ok);
-        let (size, info) = w.call(Op::Info, h2, 0, &[], Status::Ok);
-        assert_eq!(first.object, FileInfo::decode(&info).unwrap().object);
-        assert_eq!(size, MAX_WRITE as u64);
-        w.call(Op::Close, h2, 0, &[], Status::Ok);
-        let h2 = w.call(Op::Open, ROOT, 0, b"lab", Status::Ok).0;
-        let (_, info) = w.call(Op::Info, h2, 0, &[], Status::Ok);
-        assert_eq!(first.object, FileInfo::decode(&info).unwrap().object);
+        w.close(h);
+        w.call(Op::Write, h, 0, b"stale", Status::Invalid);
+        assert_eq!(w.info(h2).object, first.object);
+        assert_eq!(w.info(h2).size, MAX_WRITE as u64);
+        w.close(h2);
+        let h2 = w.open(ROOT, "lab");
+        assert_eq!(w.info(h2).object, first.object);
         w.call(Op::Truncate, h2, 128, &[], Status::Ok);
         w.call(Op::Truncate, h2, 512, &[], Status::Ok);
         w.call(Op::Flush, h2, 0, &[], Status::Ok);
@@ -174,33 +83,31 @@ fn only_a_complete_contiguous_write_can_change_the_file() {
     use Op::*;
     let size = (MAX_WRITE as u32 + 1).to_le_bytes();
     let block = vec![0x42; MAX_WRITE];
-    for kind in ["ext4", "btrfs"] {
+    for kind in KINDS {
         let dev = image(kind);
         let mut w = Worker::new(mount(kind, dev.clone(), true));
-        let h = w.call(Create, ROOT, 0, b"draft", Status::Ok).0;
-        let other = w.call(Open, ROOT, 0, b"draft", Status::Ok).0;
+        let h = w.create(ROOT, "draft");
         w.call(Write, h, 0, b"old", Status::Ok);
-        for (handle, at, data) in [
-            (other, 0, block.as_slice()),
-            (h, 1, &block[..]),
-            (h, 0, &block[..2]),
-        ] {
-            w.call(BeginWrite, h, 0, &size, Status::Ok);
-            w.call(WritePart, handle, at, data, Status::Invalid);
-            w.call(WritePart, h, 0, &block, Status::Invalid);
-        }
         let last = MAX_WRITE as u64;
-        w.call(BeginWrite, h, 0, &size, Status::Ok);
-        assert_eq!(w.call(WritePart, h, 0, &block, Status::Ok).0, 0);
-        assert_eq!(w.call(Info, other, 0, &[], Status::Ok).0, 3);
-        w.call(WritePart, h, last, b"x", Status::Invalid);
-        w.call(BeginWrite, h, 0, &size, Status::Ok);
-        w.call(WritePart, h, 0, &block, Status::Ok);
-        assert_eq!(w.call(WritePart, h, last, b"!", Status::Ok).0, last + 1);
-        w.call(WritePart, h, last, b"?", Status::Invalid);
+        for (at, data) in [(1, block.as_slice()), (0, &block[..2]), (last, &block)] {
+            let token = w.call(BeginWrite, h, 0, &size, Status::Ok);
+            w.call(WritePart, token, at, data, Status::Invalid);
+            w.call(WritePart, token, 0, &block, Status::Invalid);
+        }
+        w.call(WritePart, h, 0, &block, Status::Invalid);
+        // Two writes in progress do not disturb each other, whichever ends first.
+        let token = w.call(BeginWrite, h, 0, &size, Status::Ok);
+        let other = w.call(BeginWrite, h, 0, &size, Status::Ok);
+        assert_ne!(token, other);
+        assert_eq!(w.call(WritePart, token, 0, &block, Status::Ok), 0);
+        w.call(WritePart, other, 0, &vec![0x99; MAX_WRITE], Status::Ok);
+        assert_eq!(w.info(h).size, 3);
+        w.call(WritePart, other, last, b"?", Status::Ok);
+        assert_eq!(w.call(WritePart, token, last, b"!", Status::Ok), last + 1);
+        w.call(WritePart, token, last, b"?", Status::Invalid);
         w.call(Flush, h, 0, &[], Status::Ok);
-        w.call(BeginWrite, h, 0, &size, Status::Ok);
-        w.call(WritePart, h, 0, &vec![0; MAX_WRITE], Status::Ok);
+        let token = w.call(BeginWrite, h, 0, &size, Status::Ok);
+        w.call(WritePart, token, 0, &vec![0; MAX_WRITE], Status::Ok);
         assert!(w.session.detach().is_err());
         let fs = mount(kind, dev, false);
         let mut saved = vec![0; MAX_WRITE + 2];
@@ -217,12 +124,12 @@ fn disk_full_preserves_an_existing_prefix_and_releases_reservations() {
     use Op::*;
     let dev = image("ext4");
     let mut w = Worker::new(mount("ext4", dev.clone(), true));
-    let h = w.call(Create, ROOT, 0, b"original", Status::Ok).0;
+    let h = w.create(ROOT, "original");
     w.call(Write, h, 0, b"original", Status::Ok);
     w.call(Flush, h, 0, &[], Status::Ok);
-    let before = w.call(Volume, ROOT, 0, &[], Status::Ok);
+    let before = w.raw(Volume, ROOT, 0, 0, &[]);
     let size = nixmount_protocol::request::MAX_WRITE_REQUEST;
-    w.call(BeginWrite, h, 0, &(size as u32).to_le_bytes(), Status::Ok);
+    let token = w.call(BeginWrite, h, 0, &(size as u32).to_le_bytes(), Status::Ok);
     let chunk = vec![0xcc; MAX_WRITE];
     for at in (0..size).step_by(MAX_WRITE) {
         let status = if at + MAX_WRITE == size {
@@ -230,11 +137,11 @@ fn disk_full_preserves_an_existing_prefix_and_releases_reservations() {
         } else {
             Status::Ok
         };
-        assert_eq!(w.call(WritePart, h, at as u64, &chunk, status).0, 0);
+        assert_eq!(w.call(WritePart, token, at as u64, &chunk, status), 0);
     }
-    assert_eq!(w.call(Volume, ROOT, 0, &[], Status::Ok), before);
-    assert_eq!(w.call(Info, h, 0, &[], Status::Ok).0, 8);
-    w.call(Write, h, 8, b"!", Status::Ok);
+    assert_eq!(w.raw(Volume, ROOT, 0, 0, &[]), before);
+    assert_eq!(w.info(h).size, 8);
+    assert_eq!(w.call(Write, h, APPEND, b"!", Status::Ok), 9);
     w.session.detach().unwrap();
     let fs = mount("ext4", dev, false);
     let mut saved = [0; 10];
@@ -247,25 +154,23 @@ fn disk_full_preserves_an_existing_prefix_and_releases_reservations() {
 #[test]
 fn replacement_only_retires_the_displaced_link() {
     use Op::*;
-    for kind in ["ext4", "btrfs"] {
+    for kind in KINDS {
         let dev = image(kind);
         let fs = mount(kind, dev.clone(), true);
         let root = fs.root();
         let original = fs.lookup(root, b"hello.txt").unwrap();
         fs.link(original, root, b"alias").unwrap();
         let mut w = Worker::new(fs);
-        let h = w.call(Open, ROOT, 0, b"alias", Status::Ok).0;
-        let info =
-            |w: &mut Worker, h| FileInfo::decode(&w.call(Info, h, 0, &[], Status::Ok).1).unwrap();
-        let before = info(&mut w, h);
+        let h = w.open(ROOT, "alias");
+        let before = w.info(h);
         assert_eq!(before.links, 2);
-        w.call(Replace, h, ROOT, b"hello.txt", Status::Exists);
-        w.call(Close, h, 0, &[], Status::Ok);
-        let draft = w.call(Create, ROOT, 0, b"draft", Status::Ok).0;
+        w.call(Replace, h, ROOT, &wide("hello.txt"), Status::Exists);
+        w.close(h);
+        let draft = w.create(ROOT, "draft");
         w.call(Write, draft, 0, b"revision", Status::Ok);
-        w.call(Replace, draft, ROOT, b"alias", Status::Ok);
-        let survivor = w.call(Open, ROOT, 0, b"hello.txt", Status::Ok).0;
-        let after = info(&mut w, survivor);
+        w.call(Replace, draft, ROOT, &wide("alias"), Status::Ok);
+        let survivor = w.open(ROOT, "hello.txt");
+        let after = w.info(survivor);
         assert_eq!(after.object, before.object);
         assert_eq!(after.links, 1);
         w.session.detach().unwrap();
@@ -283,37 +188,36 @@ fn replacement_only_retires_the_displaced_link() {
 #[test]
 fn replacement_preserves_identity_and_refuses_unsafe_targets() {
     use Op::*;
-    for kind in ["ext4", "btrfs"] {
+    for kind in KINDS {
         let dev = image(kind);
         let mut w = Worker::new(mount(kind, dev.clone(), true));
-        let draft = w.call(Create, ROOT, 0, b"draft", Status::Ok).0;
-        let live = w.call(Create, ROOT, 0, b"live", Status::Ok).0;
-        let object = |w: &mut Worker, h| {
-            FileInfo::decode(&w.call(Info, h, 0, &[], Status::Ok).1)
-                .unwrap()
-                .object
-        };
-        let old = object(&mut w, live);
-        let new = object(&mut w, draft);
+        let draft = w.create(ROOT, "draft");
+        let live = w.create(ROOT, "live");
+        let new = w.info(draft).object;
         w.call(Write, draft, 0, b"complete", Status::Ok);
-        w.call(Replace, draft, ROOT, b"live", Status::Sharing);
+        let name = wide("live");
+        w.call(Replace, draft, ROOT, &name, Status::Sharing);
         w.call(Disposition, live, 1, &[], Status::Ok);
-        w.call(Replace, draft, ROOT, b"live", Status::Pending);
+        w.call(Replace, draft, ROOT, &name, Status::Pending);
         w.call(Disposition, live, 0, &[], Status::Ok);
+        // A mapping may outlive the handle. It still protects the file.
+        w.call(Cleanup, live, 0, &[], Status::Ok);
+        w.call(Replace, draft, ROOT, &name, Status::Sharing);
         w.call(Close, live, 0, &[], Status::Ok);
-        w.call(Move, draft, ROOT, b"live", Status::Exists);
-        w.call(Replace, draft, 0, b"link", Status::Unsupported);
-        w.call(Replace, draft, ROOT, b"docs", Status::Unsupported);
-        w.call(Replace, draft, 0, b"live", Status::Ok);
-        let after = w.call(Open, ROOT, 0, b"live", Status::Ok).0;
-        assert_eq!(object(&mut w, after), new);
-        w.call(Close, after, 0, &[], Status::Ok);
-        let reused = w.call(Create, ROOT, 0, b"draft", Status::Ok).0;
-        assert_ne!(object(&mut w, reused), old);
+        w.call(Move, draft, ROOT, &name, Status::Exists);
+        w.call(Replace, draft, 0, &wide("link"), Status::Unsupported);
+        w.call(Replace, draft, ROOT, &wide("docs"), Status::Unsupported);
+        w.call(Replace, draft, 0, &name, Status::Ok);
+        assert_eq!(w.path(draft), "\\live");
+        let after = w.open(ROOT, "live");
+        assert_eq!(w.info(after).object, new);
+        w.close(after);
+        let reused = w.create(ROOT, "draft");
+        assert_ne!(w.info(reused).object, new);
         w.call(Disposition, draft, 1, &[], Status::Ok);
-        w.call(Close, draft, 0, &[], Status::Ok);
-        w.call(Open, ROOT, 0, b"live", Status::Missing);
-        w.call(Open, ROOT, 0, b"draft", Status::Ok);
+        w.close(draft);
+        w.refused(ROOT, "live", Status::Missing);
+        w.open(ROOT, "draft");
         w.session.detach().unwrap();
     }
 }
@@ -324,19 +228,31 @@ fn replacement_preserves_identity_and_refuses_unsafe_targets() {
 fn interrupted_save_never_loses_both_names_or_returns_mixed_content() {
     use fscore::testkit::{CrashDev, Rng};
     use Op::*;
-    for kind in ["ext4", "btrfs"] {
+    for (kind, flushed) in [
+        ("ext4", true),
+        ("btrfs", true),
+        ("ext4", false),
+        ("btrfs", false),
+    ] {
         let dev = Arc::new(CrashDev::new(image(kind).bytes.snapshot()));
         let mut w = Worker::new(mount(kind, dev.clone(), true));
         let old = vec![0x56; 3583];
         let new = vec![0xab; 4096];
-        let dest = w.call(Create, ROOT, 0, b"live", Status::Ok).0;
+        let dest = w.create(ROOT, "live");
         w.call(Write, dest, 0, &old, Status::Ok);
-        w.call(Close, dest, 0, &[], Status::Ok);
-        let draft = w.call(Create, ROOT, 0, b"draft", Status::Ok).0;
+        w.close(dest);
+        w.call(Flush, ROOT, 0, &[], Status::Ok);
+        let unsaved = dev.events();
+        let draft = w.create(ROOT, "draft");
         w.call(Write, draft, 0, &new, Status::Ok);
-        w.call(Flush, draft, 0, &[], Status::Ok);
-        let start = dev.events();
-        w.call(Replace, draft, ROOT, b"live", Status::Ok);
+        // Many applications rename without flushing the draft first.
+        let start = if flushed {
+            w.call(Flush, draft, 0, &[], Status::Ok);
+            dev.events()
+        } else {
+            unsaved
+        };
+        w.call(Replace, draft, ROOT, &wide("live"), Status::Ok);
         w.call(Flush, draft, 0, &[], Status::Ok);
         let end = dev.events();
         assert!(end > start);
@@ -355,7 +271,9 @@ fn interrupted_save_never_loses_both_names_or_returns_mixed_content() {
             let live = content(b"live").unwrap();
             if live == old {
                 assert_ne!(cut, end);
-                assert_eq!(content(b"draft").unwrap(), new);
+                if flushed {
+                    assert_eq!(content(b"draft").unwrap(), new);
+                }
             } else {
                 assert_ne!(cut, start);
                 assert!(live == new, "{kind} partial replacement at {cut}");
@@ -363,7 +281,10 @@ fn interrupted_save_never_loses_both_names_or_returns_mixed_content() {
             }
             fs.unmount().unwrap();
         }
-        println!("{kind}: {} save boundaries checked", end - start + 1);
+        println!(
+            "{kind} flushed={flushed}: {} save boundaries checked",
+            end - start + 1
+        );
         w.session.detach().unwrap();
     }
 }
@@ -371,40 +292,54 @@ fn interrupted_save_never_loses_both_names_or_returns_mixed_content() {
 #[test]
 fn move_and_cancel_or_commit_delete_by_exact_link() {
     use Op::*;
-    for kind in ["ext4", "btrfs"] {
+    for kind in KINDS {
         let dev = image(kind);
         let mut w = Worker::new(mount(kind, dev.clone(), true));
-        let dir = w.call(Mkdir, ROOT, 0, b"dest", Status::Ok).0;
-        let f = w.call(Create, ROOT, 0, b"old", Status::Ok).0;
+        let dir = w.mkdir(ROOT, "dest");
+        let f = w.create(ROOT, "old");
         w.call(Write, f, 0, b"payload", Status::Ok);
-        let second = w.call(Open, ROOT, 0, b"old", Status::Ok).0;
-        w.call(Disposition, f, 1, &[], Status::Sharing);
-        w.call(Move, f, dir, b"new", Status::Sharing);
-        w.call(Close, second, 0, &[], Status::Ok);
-        w.call(Move, f, ROOT, b"hello.txt", Status::Exists);
-        w.call(Move, f, dir, b"new", Status::Ok);
-        w.call(Move, f, 0, b"same-dir", Status::Ok);
+        // Every other handle permitted deletion, so a move takes them along.
+        let second = w.open(ROOT, "old");
+        w.call(Move, f, ROOT, &wide("hello.txt"), Status::Exists);
+        w.call(Move, f, dir, &wide("new"), Status::Ok);
+        assert_eq!(w.path(second), "\\dest\\new");
+        w.call(Move, second, 0, &wide("same-dir"), Status::Ok);
+        assert_eq!(w.path(f), "\\dest\\same-dir");
         w.call(Disposition, dir, 1, &[], Status::NotEmpty);
-        let reused = w.call(Create, ROOT, 0, b"old", Status::Ok).0;
+        // A directory with an open descendant keeps its name.
+        w.call(Move, dir, 0, &wide("elsewhere"), Status::Sharing);
+        let reused = w.create(ROOT, "old");
         w.call(Write, reused, 0, b"keep", Status::Ok);
         w.call(Disposition, f, 1, &[], Status::Ok);
-        w.call(Open, dir, 0, b"same-dir", Status::Pending);
-        w.call(Move, f, ROOT, b"must-fail", Status::Pending);
+        w.refused(dir, "same-dir", Status::Pending);
+        w.call(Move, f, ROOT, &wide("must-fail"), Status::Pending);
         w.call(Disposition, f, 0, &[], Status::Ok);
-        w.call(Close, f, 0, &[], Status::Ok);
-        let fresh = w.call(Open, dir, 0, b"same-dir", Status::Ok).0;
+        w.close(f);
+        w.close(second);
+        let fresh = w.open(dir, "same-dir");
+        let other = w.open(dir, "same-dir");
         w.call(Disposition, fresh, 1, &[], Status::Ok);
-        w.call(Close, fresh, 0, &[], Status::Ok);
-        w.call(Open, dir, 0, b"same-dir", Status::Missing);
+        w.close(fresh);
+        // The last handle completes the delete and can read until then.
+        assert_eq!(w.read(other, 0, 16), b"payload");
+        w.call(Cleanup, other, 0, &[], Status::Ok);
+        w.refused(dir, "same-dir", Status::Missing);
+        // A mapping that outlived the file cannot reach a reused inode.
+        let next = w.create(dir, "next");
+        w.call(Write, other, 0, b"stray", Status::Missing);
+        assert_eq!(w.info(next).size, 0);
+        w.call(Close, other, 0, &[], Status::Ok);
+        w.call(Disposition, next, 1, &[], Status::Ok);
+        w.close(next);
+        w.call(Move, dir, 0, &wide("elsewhere"), Status::Ok);
         w.call(Disposition, dir, 1, &[], Status::Ok);
-        w.call(Create, dir, 0, b"late", Status::Pending);
-        w.call(Close, dir, 0, &[], Status::Ok);
+        w.refused(dir, "late", Status::Pending);
+        w.close(dir);
         w.session.detach().unwrap();
         let fs = mount(kind, dev, false);
-        assert!(matches!(
-            fs.lookup(fs.root(), b"dest"),
-            Err(FsError::NotFound)
-        ));
+        for gone in [b"dest".as_slice(), b"elsewhere"] {
+            assert!(matches!(fs.lookup(fs.root(), gone), Err(FsError::NotFound)));
+        }
         let old = fs.lookup(fs.root(), b"old").unwrap();
         let mut data = [0; 4];
         assert_eq!(fs.read(old, 0, &mut data).unwrap(), 4);
@@ -414,15 +349,18 @@ fn move_and_cancel_or_commit_delete_by_exact_link() {
 }
 
 #[test]
-fn failed_delete_commit_poison_is_visible_at_detach() {
-    for kind in ["ext4", "btrfs"] {
+fn a_failed_background_commit_is_reported_by_the_next_flush_and_detach() {
+    for kind in KINDS {
         let dev = image(kind);
         let mut w = Worker::new(mount(kind, dev.clone(), true));
-        let h = w.call(Op::Create, ROOT, 0, b"temporary", Status::Ok).0;
+        let h = w.create(ROOT, "temporary");
         w.call(Op::Flush, h, 0, &[], Status::Ok);
         w.call(Op::Disposition, h, 1, &[], Status::Ok);
+        w.close(h);
         dev.fail_flush.store(true, SeqCst);
-        w.call(Op::Close, h, 0, &[], Status::Io);
+        // The first tick sees a recent change, the second an idle volume.
+        w.session.tick();
+        w.session.tick();
         dev.fail_flush.store(false, SeqCst);
         w.call(Op::Flush, ROOT, 0, &[], Status::Io);
         assert!(w.session.detach().is_err());
@@ -431,10 +369,10 @@ fn failed_delete_commit_poison_is_visible_at_detach() {
 
 #[test]
 fn failed_barrier_blocks_further_writes_flushes_and_successful_detach() {
-    for kind in ["ext4", "btrfs"] {
+    for kind in KINDS {
         let dev = image(kind);
         let mut w = Worker::new(mount(kind, dev.clone(), true));
-        let h = w.call(Op::Create, ROOT, 0, b"fault", Status::Ok).0;
+        let h = w.create(ROOT, "fault");
         w.call(Op::Write, h, 0, b"not committed", Status::Ok);
         dev.fail_flush.store(true, SeqCst);
         w.call(Op::Flush, h, 0, &[], Status::Io);
@@ -447,16 +385,16 @@ fn failed_barrier_blocks_further_writes_flushes_and_successful_detach() {
 
 #[test]
 fn acknowledged_barrier_survives_a_lost_worker_without_a_clean_detach() {
-    for kind in ["ext4", "btrfs"] {
+    for kind in KINDS {
         let dev = image(kind);
         let mut w = Worker::new(mount(kind, dev.clone(), true));
-        let h = w.call(Op::Create, ROOT, 0, b"last-commit", Status::Ok).0;
+        let h = w.create(ROOT, "last-commit");
         let content = vec![0x59; MAX_WRITE];
         w.call(Op::Write, h, 0, &content, Status::Ok);
-        let mut times = [0; 24];
+        let mut times = [0; 28];
         let epoch = 1_740_000_000i64;
-        times[16..].copy_from_slice(&((epoch + 11_644_473_600) * 10_000_000).to_le_bytes());
-        w.call(Op::SetTimes, h, 0, &times, Status::Ok);
+        times[16..24].copy_from_slice(&((epoch + 11_644_473_600) * 10_000_000).to_le_bytes());
+        w.call(Op::SetInfo, h, 0, &times, Status::Ok);
         w.call(Op::Flush, h, 0, &[], Status::Ok);
         // Capture only the media state at the point Windows would have
         // received success, before any unmount or Drop code can run.

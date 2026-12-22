@@ -19,13 +19,16 @@
 //! Windows Shell's SHFileOperationW and no UI, between a new local temp
 //! directory and a new uniquely named tree on such a file. See
 //! driver_lab/shell.rs.
+//! `--windows-checks` covers what applications rely on beyond plain files:
+//! names, byte-range locks, mappings, running programs, atomic saves and
+//! simultaneous transfers. See driver_lab/apps.rs.
 //! All writable checks require the guest marker. See driver_lab/write.rs.
 use fscore::{BlockDev, Filesystem, FsError, MountOpts};
 use nixmount_drive::Session;
 use nixmount_protocol::{
     broker::{self, Broker, ANSWER, CANCEL, CONNECT, FETCH, LAB_POST, LAB_TAKE},
-    reply::{Expected, Status, FILE, FRAME, HEADER},
-    request::{Op, Request, ROOT},
+    reply::{Expected, FileInfo, Status, FRAME, HEADER, OPEN_REPLY},
+    request::{ListArgs, Op, OpenArgs, Request, OPEN, READ_DATA, ROOT},
     VERSION,
 };
 use std::{
@@ -179,6 +182,9 @@ mod semantics;
 #[path = "driver_lab/write.rs"]
 mod write;
 #[cfg(windows)]
+#[path = "driver_lab/apps.rs"]
+mod apps;
+#[cfg(windows)]
 #[path = "driver_lab/namespace.rs"]
 mod namespace;
 #[cfg(windows)]
@@ -194,10 +200,14 @@ struct LabDevice(std::fs::File);
 #[cfg(windows)]
 impl LabDevice {
     fn open() -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
         // Vendor functions require both read and write access on the handle.
+        // Without the flag Windows would run its requests one at a time.
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
             .open(r"\\?\GLOBALROOT\Device\NixMountLab")
             .map(Self)
             .map_err(|e| match e.kind() {
@@ -221,26 +231,44 @@ impl Link for LabDevice {
 
 #[cfg(windows)]
 impl LabDevice {
+    /// Several threads may wait for requests on one control file.
     fn exchange<'a>(
-        &mut self,
+        &self,
         code: u32,
         input: &[u8],
         output: &'a mut [u8],
     ) -> Result<&'a [u8], Refusal> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use std::{os::windows::io::AsRawHandle, ptr};
         use windows_sys::Win32::{
             Foundation::{
                 ERROR_ACCESS_DENIED, ERROR_BUSY, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
-                ERROR_INVALID_PARAMETER,
+                ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
             },
-            System::IO::DeviceIoControl,
+            System::{
+                Threading::CreateEventW,
+                IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED},
+            },
         };
+        thread_local! {
+            // SAFETY: no arguments, the new handle is owned by this thread.
+            static EVENT: OwnedHandle = unsafe {
+                let event = CreateEventW(ptr::null(), 1, 0, ptr::null());
+                assert!(!event.is_null(), "no event: {}", io::Error::last_os_error());
+                OwnedHandle::from_raw_handle(event)
+            };
+        }
         let capacity = output.len();
         let mut returned = 0;
-        // SAFETY: synchronous handle, input and output remain live and distinct.
-        // Empty buffers are passed as null with a zero length.
+        // SAFETY: input, output and the OVERLAPPED remain live and distinct
+        // until the wait below has seen the request complete. Empty buffers
+        // are passed as null with a zero length.
         let ok = unsafe {
-            DeviceIoControl(
+            let mut pending = OVERLAPPED {
+                hEvent: EVENT.with(|e| e.as_raw_handle()),
+                ..Default::default()
+            };
+            let started = DeviceIoControl(
                 self.0.as_raw_handle(),
                 code,
                 if input.is_empty() {
@@ -256,8 +284,15 @@ impl LabDevice {
                 },
                 u32::try_from(capacity).expect("output capacity"),
                 &mut returned,
-                ptr::null_mut(),
-            )
+                &mut pending,
+            );
+            if started != 0
+                || io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING as i32)
+            {
+                GetOverlappedResult(self.0.as_raw_handle(), &pending, &mut returned, 1)
+            } else {
+                0
+            }
         };
         if ok == 0 {
             let error = io::Error::last_os_error().raw_os_error().unwrap_or(-1);
@@ -290,7 +325,7 @@ fn check(link: &mut dyn Link, fs: Box<dyn Filesystem>) -> io::Result<()> {
     assert!(fs.info().read_only);
     let id = link.call(CONNECT, &VERSION.to_le_bytes())?;
     let session = u64::from_le_bytes(id.as_slice().try_into().expect("session ID"));
-    let mut service = Session::new(fs, session.try_into().unwrap(), false);
+    let service = Session::new(fs, session.try_into().unwrap(), false);
     let mut request = Request {
         op: Op::Write,
         session,
@@ -309,7 +344,7 @@ fn check(link: &mut dyn Link, fs: Box<dyn Filesystem>) -> io::Result<()> {
         Err(Refusal::Unsupported)
     );
     assert!(matches!(
-        service.serve_read_only(&frame[..len], &mut response),
+        service.serve(&frame[..len], &mut response),
         Err(FsError::ReadOnly)
     ));
 
@@ -327,7 +362,7 @@ fn check(link: &mut dyn Link, fs: Box<dyn Filesystem>) -> io::Result<()> {
         link.call(LAB_POST, &frame[..len])?;
         let received = link.call(FETCH, &id)?;
         assert_eq!(received, frame[..len]);
-        let bytes = service.serve_read_only(&received, &mut response).unwrap();
+        let bytes = service.serve(&received, &mut response).unwrap();
         link.call(ANSWER, bytes)?;
         let got = link.call(LAB_TAKE, &frame[8..24])?;
         assert_eq!(got, bytes);
@@ -336,30 +371,41 @@ fn check(link: &mut dyn Link, fs: Box<dyn Filesystem>) -> io::Result<()> {
         Ok(got)
     };
 
-    let mut cookie = 0;
-    let mut found = false;
-    for _ in 0..64 {
-        let page = roundtrip(Op::List, ROOT, cookie, 1, &[])?;
-        assert_eq!(status(&page), Status::Ok as u32);
-        if page[HEADER..] == *b"\x01\x09hello.txt" {
-            found = true;
-        }
-        cookie = value(&page);
-        if cookie == 0 {
-            break;
-        }
+    let wide = |name: &str| -> Vec<u8> { name.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let list = ListArgs {
+        class: 12, // FileNamesInformation
+        restart: false,
+        single: false,
+        capacity: 1024,
+    };
+    let page = roundtrip(Op::List, ROOT, list.pack(), 0, &[])?;
+    assert_eq!(status(&page), Status::Ok as u32);
+    let hello = wide("hello.txt");
+    assert!(page.windows(hello.len()).any(|w| w == hello));
+    let end = roundtrip(Op::List, ROOT, list.pack(), 0, &[])?;
+    assert_eq!(status(&end), Status::End as u32);
+    let args = OpenArgs {
+        rights: READ_DATA,
+        attributes: 0,
+        share: 7,
+        disposition: OPEN,
+        flags: 0,
     }
-    assert!(found && cookie == 0);
+    .pack();
     assert_eq!(
-        status(&roundtrip(Op::Open, ROOT, 0, 7, b"missing")?),
+        status(&roundtrip(Op::Open, ROOT, args, 14, &wide("missing"))?),
         Status::Missing as u32
     );
-    let opened = roundtrip(Op::Open, ROOT, 0, 9, b"hello.txt")?;
+    let opened = roundtrip(Op::Open, ROOT, args, 18, &hello)?;
     assert_eq!(status(&opened), Status::Ok as u32);
     let h = value(&opened);
-    let stat = roundtrip(Op::Stat, h, 0, 0, &[])?;
-    assert_eq!(stat[HEADER..], [FILE]);
-    assert_eq!(value(&stat), 17);
+    let stat = roundtrip(Op::Info, h, 0, 0, &[])?;
+    let info = FileInfo::decode(&stat[HEADER..]).unwrap();
+    assert_eq!(info.size, 17);
+    assert_eq!(
+        opened[HEADER + OPEN_REPLY - FileInfo::SIZE..],
+        stat[HEADER..]
+    );
     assert_eq!(
         &roundtrip(Op::Read, h, 6, 256, &[])?[HEADER..],
         b"from linux\n"
@@ -585,7 +631,7 @@ fn owner_checks(lab: &dyn Lab) -> io::Result<()> {
     assert_eq!(a.call_with(LAB_TAKE, &take, reply.len() - 1), Err(Short));
     assert_eq!(a.call(LAB_TAKE, &ticket(s, 2)), Err(Invalid));
     assert_eq!(a.call(LAB_TAKE, &take)?, reply);
-    assert_eq!(a.call(LAB_TAKE, &take), Err(Busy));
+    assert_eq!(a.call(LAB_TAKE, &take), Err(Invalid));
     // Sequences neither replay nor skip.
     assert_eq!(a.call(LAB_POST, &frame), Err(Invalid));
     assert_eq!(a.call(LAB_POST, &read_frame(s, 3)), Err(Invalid));
@@ -749,6 +795,10 @@ fn main() -> io::Result<()> {
         return write::run(write::Mode::Namespace);
     }
     #[cfg(windows)]
+    if args == ["--windows-checks"] {
+        return write::run(write::Mode::Windows);
+    }
+    #[cfg(windows)]
     if args == ["--shell-checks"] {
         return write::run(write::Mode::Shell);
     }
@@ -758,7 +808,7 @@ fn main() -> io::Result<()> {
     }
     Err(io::Error::other(
         "expected no arguments, --device, --device-checks, --view-checks, --write-checks, --pressure-checks, --semantics-checks, \
-         --copy-checks, --disk-checks, --namespace-checks, --shell-checks or --lab-session on a Windows test VM",
+         --copy-checks, --disk-checks, --namespace-checks, --shell-checks, --windows-checks or --lab-session on a Windows test VM",
     ))
 }
 

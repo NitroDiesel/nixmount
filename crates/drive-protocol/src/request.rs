@@ -1,42 +1,159 @@
 //! One bounded, little-endian request. All fields are copied except the
 //! borrowed payload. No kernel pointers, Windows handles or disk inode IDs.
-use crate::{MAX_TRANSFER, VERSION};
+//! Names travel as UTF-16LE exactly as Windows supplied them. Only the service
+//! interprets them.
+use crate::{
+    reply::{MAX_READ, MAX_WRITE},
+    MAX_TRANSFER, VERSION,
+};
 
 pub const HEADER: usize = 40;
 pub const ROOT: u64 = 1;
-/// Maximum size of one Windows write, including all its transport frames.
+/// Largest write applied in one filesystem operation, over all its frames.
 pub const MAX_WRITE_REQUEST: usize = 16 * 1024 * 1024;
+/// Write offset meaning the end of the file when the service applies it.
+pub const APPEND: u64 = u64::MAX;
+/// One path component: 255 UTF-16 units.
+pub const MAX_NAME: usize = 255 * 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum Op {
+    /// Resolve a path below a directory handle. Offset holds [`OpenArgs`].
     Open = 1,
-    Create = 2,
-    Mkdir = 3,
     Read = 4,
     Write = 5,
     Truncate = 6,
     Flush = 7,
     Close = 8,
-    Remove = 9,
-    Rename = 10,
-    Stat = 11,
+    /// Fill a native directory buffer. Offset holds [`ListArgs`], the data is
+    /// the search pattern, which the service keeps from the first call.
     List = 12,
-    /// Lab namespace only. Rich metadata, volume size, and three FILETIMEs.
     Info = 13,
     Volume = 14,
-    SetTimes = 15,
+    /// Creation, access and write FILETIMEs, then u32 Windows attributes.
+    SetInfo = 15,
     /// Rename an open object. Offset is a destination directory handle,
     /// or zero for a new name in the same directory.
     Move = 16,
-    /// Mark or unmark an open object for removal when it closes.
+    /// Offset bit 0 marks an open object for removal once every handle has
+    /// been cleaned up, bit 1 allows it on a read-only file. Zero unmarks.
     Disposition = 17,
     /// As Move, with explicit permission to replace an existing regular file.
     Replace = 18,
-    /// Offset and little-endian u32 length of a multi-frame Windows write.
+    /// Offset and little-endian u32 length of a multi-frame write. Returns a
+    /// token for its parts.
     BeginWrite = 19,
-    /// Contiguous data. Only the final frame may publish the write.
+    /// Contiguous data. Handle is the token, offset the position within the
+    /// write. Only the final part publishes it.
     WritePart = 20,
+    /// The application closed its handle but a file mapping may still use it.
+    /// Ends sharing and completes a pending delete. Close follows later. Close
+    /// alone abandons an open that failed in the driver, without deleting.
+    Cleanup = 21,
+    /// Path of an open object below the volume root, as Windows shows it.
+    Name = 22,
+    /// Changed pages of a mapped file. Bytes past the end are dropped, never
+    /// written, so a late page cannot undo a truncation.
+    WriteBack = 23,
+}
+
+pub const DIRECTORY_FILE: u8 = 1;
+pub const NON_DIRECTORY_FILE: u8 = 2;
+/// Open the parent of the last component and report whether that one exists.
+pub const TARGET_PARENT: u8 = 4;
+pub const DELETE_ON_CLOSE: u8 = 8;
+
+pub const READ_DATA: u32 = 0x1;
+pub const WRITE_DATA: u32 = 0x2;
+pub const APPEND_DATA: u32 = 0x4;
+pub const EXECUTE: u32 = 0x20;
+pub const DELETE: u32 = 0x1_0000;
+/// Write data, append, EA, attributes, delete child, DELETE, WRITE_DAC and
+/// WRITE_OWNER.
+const MUTATING: u32 = 0x000d_0156;
+
+pub const OPEN: u8 = 1;
+pub const CREATE: u8 = 2;
+pub const OPEN_IF: u8 = 3;
+pub const OVERWRITE: u8 = 4;
+pub const OVERWRITE_IF: u8 = 5;
+
+/// NtCreateFile parameters with their native values, packed into one offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenArgs {
+    pub rights: u32,
+    pub attributes: u16,
+    /// FILE_SHARE_READ, WRITE and DELETE.
+    pub share: u8,
+    pub disposition: u8,
+    pub flags: u8,
+}
+
+impl OpenArgs {
+    pub const fn pack(self) -> u64 {
+        self.rights as u64
+            | (self.attributes as u64) << 32
+            | (self.share as u64) << 48
+            | (self.disposition as u64) << 52
+            | (self.flags as u64) << 56
+    }
+
+    pub fn unpack(v: u64) -> Option<Self> {
+        let a = Self {
+            rights: v as u32,
+            attributes: (v >> 32) as u16,
+            share: (v >> 48) as u8 & 15,
+            disposition: (v >> 52) as u8 & 15,
+            flags: (v >> 56) as u8,
+        };
+        let both = DIRECTORY_FILE | NON_DIRECTORY_FILE;
+        (a.share < 8
+            && matches!(a.disposition, OPEN..=OVERWRITE_IF)
+            && a.flags < 16
+            && a.flags & both != both
+            && (a.flags & TARGET_PARENT == 0 || a.disposition == OPEN))
+            .then_some(a)
+    }
+
+    /// Whether the open itself or the resulting handle can change the volume.
+    /// A create disposition can, even with read access alone.
+    pub fn mutating(self) -> bool {
+        self.disposition != OPEN || self.rights & MUTATING != 0 || self.flags & DELETE_ON_CLOSE != 0
+    }
+
+    pub fn overwrites(self) -> bool {
+        matches!(self.disposition, OVERWRITE | OVERWRITE_IF)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListArgs {
+    /// Native FILE_INFORMATION_CLASS.
+    pub class: u8,
+    pub restart: bool,
+    pub single: bool,
+    /// Bytes available in the caller's buffer.
+    pub capacity: u32,
+}
+
+impl ListArgs {
+    pub const fn pack(self) -> u64 {
+        self.class as u64
+            | (self.restart as u64) << 8
+            | (self.single as u64) << 9
+            | (self.capacity as u64) << 32
+    }
+
+    pub fn unpack(v: u64) -> Option<Self> {
+        let a = Self {
+            class: v as u8,
+            restart: v & 0x100 != 0,
+            single: v & 0x200 != 0,
+            capacity: (v >> 32) as u32,
+        };
+        (a.pack() == v && (1..=MAX_READ as u32).contains(&a.capacity)).then_some(a)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,66 +162,11 @@ pub struct Request<'a> {
     pub session: u64,
     pub sequence: u64,
     pub handle: u64,
-    /// File position, directory cookie, new size or destination directory handle.
+    /// File position, new size, destination directory or packed arguments.
     pub offset: u64,
-    /// Byte count for Read, entry count for List. For every other operation, the payload length.
+    /// Byte count for Read. For every other operation, the payload length.
     pub length: u32,
     pub data: &'a [u8],
-}
-
-// Keep the byte scans here and in names() simple. Iterator closures can pull
-// the user-mode C++ exception handler into MSVC kernel builds.
-pub fn component(name: &[u8]) -> bool {
-    if !(1..=255).contains(&name.len()) || matches!(name, b"." | b"..") {
-        return false;
-    }
-    for &b in name {
-        if matches!(b, 0 | b'/' | b'\\' | b':') {
-            return false;
-        }
-    }
-    true
-}
-
-/// Exact ASCII subset that round-trips through a normal Win32 drive path.
-/// Device aliases remain reserved with extensions and before a space + dot.
-pub fn view_component(name: &[u8]) -> bool {
-    if !component(name) || matches!(name.last(), Some(b' ' | b'.')) {
-        return false;
-    }
-    let mut stem = [0; 7];
-    let mut used = 0;
-    let mut significant = 0;
-    let mut before_dot = true;
-    for &b in name {
-        if !(32..=126).contains(&b) || matches!(b, b'?' | b'*' | b'<' | b'>' | b'|' | b'"') {
-            return false;
-        }
-        if b == b'.' {
-            before_dot = false;
-        } else if before_dot {
-            if used < stem.len() {
-                stem[used] = b.to_ascii_uppercase();
-            }
-            used += 1;
-            if b != b' ' {
-                significant = used;
-            }
-        }
-    }
-    !matches!(
-        stem.get(..significant),
-        Some(
-            b"NUL"
-                | b"AUX"
-                | b"CON"
-                | b"PRN"
-                | b"CONIN$"
-                | b"CONOUT$"
-                | [b'C', b'O', b'M', b'0'..=b'9']
-                | [b'L', b'P', b'T', b'0'..=b'9']
-        )
-    )
 }
 
 impl<'a> Request<'a> {
@@ -114,50 +176,38 @@ impl<'a> Request<'a> {
             || self.sequence == 0
             || self.handle == 0
             || self.length as usize > MAX_TRANSFER
-            || (!matches!(self.op, Read | List) && self.data.len() != self.length as usize)
+            || (self.op != Read && self.data.len() != self.length as usize)
         {
             return false;
         }
+        let len = u64::from(self.length);
+        let utf16 = self.data.len().is_multiple_of(2);
         match self.op {
-            Open | Create | Mkdir | Remove => self.offset == 0 && component(self.data),
-            Rename => self.offset != 0 && self.names().is_some(),
-            List => self.data.is_empty() && (1..=128).contains(&self.length),
-            BeginWrite => self.write_size().is_some(),
-            Read | Write | WritePart => {
-                (self.op != Read || self.data.is_empty())
-                    && self.length != 0
-                    && self.offset <= i64::MAX as u64 - u64::from(self.length)
+            Open => {
+                utf16 && self.data.len() <= MAX_WRITE && OpenArgs::unpack(self.offset).is_some()
             }
+            List => utf16 && self.data.len() <= MAX_NAME && ListArgs::unpack(self.offset).is_some(),
+            BeginWrite => self.write_size().is_some(),
+            Read => self.data.is_empty() && len != 0 && self.offset <= i64::MAX as u64 - len,
+            Write => len != 0 && (self.offset == APPEND || self.offset <= i64::MAX as u64 - len),
+            WriteBack => len != 0 && self.offset <= i64::MAX as u64 - len,
+            WritePart => len != 0 && self.offset < MAX_WRITE_REQUEST as u64,
             Truncate => self.data.is_empty() && self.offset <= i64::MAX as u64,
-            Close | Flush | Stat | Info => self.offset == 0 && self.data.is_empty(),
+            Close | Cleanup | Flush | Info | Name => self.offset == 0 && self.data.is_empty(),
             Volume => self.handle == ROOT && self.offset == 0 && self.data.is_empty(),
-            SetTimes => self.offset == 0 && self.data.len() == 24,
-            Move | Replace => self.handle != ROOT && view_component(self.data),
-            Disposition => self.handle != ROOT && self.offset <= 1 && self.data.is_empty(),
+            SetInfo => self.offset == 0 && self.data.len() == 28,
+            Move | Replace => utf16 && (2..=MAX_NAME).contains(&self.data.len()),
+            Disposition => self.offset <= 3 && self.offset != 2 && self.data.is_empty(),
         }
     }
 
     pub fn write_size(&self) -> Option<usize> {
         let size = u32::from_le_bytes(self.data.try_into().ok()?) as usize;
         (self.op == Op::BeginWrite
-            && self.handle != ROOT
-            && size > crate::reply::MAX_WRITE
+            && size > MAX_WRITE
             && size <= MAX_WRITE_REQUEST
-            && self.offset <= i64::MAX as u64 - size as u64)
+            && (self.offset == APPEND || self.offset <= i64::MAX as u64 - size as u64))
             .then_some(size)
-    }
-
-    /// Rename payload is old name, one zero byte, new name.
-    pub fn names(&self) -> Option<(&'a [u8], &'a [u8])> {
-        if self.op != Op::Rename || self.data.len() > 511 {
-            return None;
-        }
-        let mut i = 0;
-        while *self.data.get(i)? != 0 {
-            i += 1;
-        }
-        let (a, b) = (&self.data[..i], &self.data[i + 1..]);
-        (component(a) && component(b)).then_some((a, b))
     }
 
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
@@ -184,25 +234,23 @@ impl<'a> Request<'a> {
         }
         let op = match u16::from_le_bytes(h[2..4].try_into().ok()?) {
             1 => Op::Open,
-            2 => Op::Create,
-            3 => Op::Mkdir,
             4 => Op::Read,
             5 => Op::Write,
             6 => Op::Truncate,
             7 => Op::Flush,
             8 => Op::Close,
-            9 => Op::Remove,
-            10 => Op::Rename,
-            11 => Op::Stat,
             12 => Op::List,
             13 => Op::Info,
             14 => Op::Volume,
-            15 => Op::SetTimes,
+            15 => Op::SetInfo,
             16 => Op::Move,
             17 => Op::Disposition,
             18 => Op::Replace,
             19 => Op::BeginWrite,
             20 => Op::WritePart,
+            21 => Op::Cleanup,
+            22 => Op::Name,
+            23 => Op::WriteBack,
             _ => return None,
         };
         let r = Self {
@@ -221,47 +269,109 @@ impl<'a> Request<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const READ_ONLY: OpenArgs = OpenArgs {
+        rights: READ_DATA,
+        attributes: 0,
+        share: 7,
+        disposition: OPEN,
+        flags: 0,
+    };
+
     #[test]
-    fn view_excludes_device_aliases_and_lossy_windows_paths() {
-        for name in [
-            "AUX",
-            "Prn.txt",
-            "nul .log",
-            "lpt1",
-            "Com9.dat",
-            "CONIN$",
-            "ConOut$.log",
-            "..",
-            "a.",
-            "a ",
-            "c:d",
-            "a*b",
-            "å",
+    fn packed_arguments_round_trip_and_reject_contradictions() {
+        let args = OpenArgs {
+            rights: 0x0013_01bf,
+            attributes: 0x2020,
+            share: 5,
+            disposition: OVERWRITE_IF,
+            flags: NON_DIRECTORY_FILE | DELETE_ON_CLOSE,
+        };
+        assert_eq!(OpenArgs::unpack(args.pack()), Some(args));
+        for bad in [
+            OpenArgs { share: 8, ..args },
+            OpenArgs {
+                disposition: 0,
+                ..args
+            },
+            OpenArgs {
+                disposition: 6,
+                ..args
+            },
+            OpenArgs { flags: 16, ..args },
+            OpenArgs {
+                flags: DIRECTORY_FILE | NON_DIRECTORY_FILE,
+                ..args
+            },
+            OpenArgs {
+                flags: TARGET_PARENT,
+                ..args
+            },
         ] {
-            assert!(!view_component(name.as_bytes()), "{name}");
+            assert_eq!(OpenArgs::unpack(bad.pack()), None, "{bad:?}");
         }
-        for name in [
-            ".hidden",
-            "a b.txt",
-            "company",
-            "COM10",
-            "conifer",
-            "normal-123456.txt",
-        ] {
-            assert!(view_component(name.as_bytes()), "{name}");
+        let list = ListArgs {
+            class: 37,
+            restart: true,
+            single: false,
+            capacity: 4096,
+        };
+        assert_eq!(ListArgs::unpack(list.pack()), Some(list));
+        assert_eq!(ListArgs::unpack(list.pack() | 0x400), None);
+        for capacity in [0, MAX_READ as u32 + 1] {
+            assert_eq!(ListArgs::unpack(ListArgs { capacity, ..list }.pack()), None);
         }
     }
+
     #[test]
-    fn framing_rejects_truncation_trailing_data_and_bad_names() {
+    fn every_way_to_change_the_volume_counts_as_mutating() {
+        assert!(!READ_ONLY.mutating());
+        let read = OpenArgs {
+            rights: READ_DATA | EXECUTE | 0x0012_0088,
+            ..READ_ONLY
+        };
+        assert!(!read.mutating());
+        for bit in [
+            WRITE_DATA,
+            APPEND_DATA,
+            0x10,
+            0x40,
+            0x100,
+            DELETE,
+            0x4_0000,
+            0x8_0000,
+        ] {
+            let args = OpenArgs {
+                rights: READ_DATA | bit,
+                ..READ_ONLY
+            };
+            assert!(args.mutating(), "{bit:x}");
+        }
+        for disposition in CREATE..=OVERWRITE_IF {
+            assert!(OpenArgs {
+                disposition,
+                ..READ_ONLY
+            }
+            .mutating());
+        }
+        assert!(OpenArgs {
+            flags: DELETE_ON_CLOSE,
+            ..READ_ONLY
+        }
+        .mutating());
+    }
+
+    #[test]
+    fn framing_rejects_truncation_trailing_data_and_bad_lengths() {
         let mut buf = [0; HEADER + 32];
         let mut req = Request {
-            op: Op::Create,
+            op: Op::Open,
             session: 42,
             sequence: 1,
             handle: ROOT,
-            offset: 0,
-            length: 3,
-            data: b"abc",
+            offset: READ_ONLY.pack(),
+            length: 4,
+            data: b"a\0b\0",
         };
         let n = req.encode(&mut buf).unwrap();
         assert_eq!(Request::decode(&buf[..n]), Some(req));
@@ -269,29 +379,20 @@ mod tests {
             assert!(Request::decode(&buf[..i]).is_none());
         }
         assert!(Request::decode(&buf).is_none());
-        for i in [0, 2, 4, 8, 16, 24, 32] {
+        for i in [0, 2, 4, 8, 16, 24] {
             let mut bad = buf;
-            bad[i] = if i == 32 { 1 } else { 0 };
-            assert!(Request::decode(&bad[..n]).is_none());
+            bad[i] = 0;
+            assert!(Request::decode(&bad[..n]).is_none(), "{i}");
         }
-        for name in [
-            b"".as_slice(),
-            b".",
-            b"..",
-            b"a/b",
-            b"x\\y",
-            b"x:y",
-            b"a\0b",
-        ] {
-            req.data = name;
-            req.length = name.len() as u32;
-            assert!(req.encode(&mut buf).is_none());
+        for op in [Op::Open, Op::Move, Op::Replace] {
+            let odd = Request {
+                op,
+                data: b"abc",
+                length: 3,
+                ..req
+            };
+            assert!(odd.encode(&mut buf).is_none());
         }
-        req.op = Op::Rename;
-        req.offset = ROOT;
-        req.data = b"a\0..";
-        req.length = 4;
-        assert!(req.encode(&mut buf).is_none());
         req.op = Op::Read;
         req.data = &[];
         req.offset = i64::MAX as u64;

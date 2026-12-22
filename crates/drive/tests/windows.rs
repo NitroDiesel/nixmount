@@ -1,0 +1,479 @@
+//! What Windows applications rely on: names, searches, sharing and
+//! simultaneous requests, on both filesystems.
+mod common;
+use common::*;
+use fscore::{Filesystem, NewNode, Owner};
+use nixmount_drive::{names, Session};
+use nixmount_protocol::{
+    reply::{Expected, Status, CREATED, DOES_NOT_EXIST, EXISTS, FRAME, MAX_WRITE, OPENED},
+    request::*,
+};
+use std::sync::{
+    atomic::{AtomicU64, Ordering::SeqCst},
+    Barrier,
+};
+
+const OWNER: Owner = Owner {
+    mode: 0o644,
+    uid: 0,
+    gid: 0,
+};
+
+fn seed(fs: &dyn Filesystem, dir: &str, names: &[&[u8]]) {
+    let owner = Owner {
+        mode: 0o755,
+        ..OWNER
+    };
+    let dir = fs
+        .create(fs.root(), dir.as_bytes(), NewNode::Dir, owner)
+        .unwrap();
+    for name in names {
+        let ino = fs.create(dir, name, NewNode::File, OWNER).unwrap();
+        fs.write_full(ino, 0, name).unwrap();
+    }
+}
+
+#[test]
+fn every_linux_name_is_listed_once_and_opens_exactly_that_file() {
+    let odd: &[&[u8]] = &[
+        b"a:b",
+        b"a\\b",
+        b"a*",
+        b"a?",
+        b"\"q\"",
+        b"<x>",
+        b"p|q",
+        b"dot.",
+        b"dot",
+        b"space ",
+        b"space",
+        b"CON",
+        b"con.txt",
+        b"NUL",
+        b"tab\there",
+        b"\xff\xfe",
+        "naïve 日本語".as_bytes(),
+        b"Case",
+        b"case",
+        b"CASE",
+        "\u{f03a}".as_bytes(),
+        b":",
+    ];
+    for kind in KINDS {
+        let fs = mount(kind, image(kind), true);
+        seed(&*fs, "odd", odd);
+        let mut w = Worker::new(fs);
+        let dir = w.open(ROOT, "odd");
+        let (listed, end) = w.list(dir, "*", 4096);
+        assert_eq!(end, Status::End);
+        let mut unique = listed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), odd.len() + 2, "{listed:?}");
+        for name in odd {
+            let shown = String::from_utf16(&names::to_windows(name)).unwrap();
+            assert!(listed.contains(&shown), "{shown:?}");
+            let h = w.open(dir, &shown);
+            assert_eq!(w.read(h, 0, 64), *name);
+            assert_eq!(w.path(h), format!("\\odd\\{shown}"));
+            w.close(h);
+        }
+        // Raw forms Windows would never hand back are refused, not guessed.
+        for bad in ["a:b", "a*", "dot.", "CON", "x\u{f061}"] {
+            w.refused(dir, bad, Status::BadName);
+        }
+        w.refused(dir, "cASE", Status::Exists);
+        // Creating a name that differs only in case from two others too.
+        let any = OpenArgs {
+            disposition: OPEN_IF,
+            ..OPEN_ALL
+        };
+        assert_eq!(
+            w.try_open(dir, &wide("cASE"), any).unwrap_err(),
+            Status::Exists
+        );
+        w.close(dir);
+        w.session.detach().unwrap();
+    }
+}
+
+#[test]
+fn a_name_matches_in_any_case_until_that_would_be_ambiguous() {
+    for kind in KINDS {
+        let dev = image(kind);
+        let fs = mount(kind, dev.clone(), true);
+        seed(&*fs, "Work", &[b"Readme.TXT", "Éa".as_bytes()]);
+        let mut w = Worker::new(fs);
+        let h = w.open(ROOT, "\\wORK\\README.txt");
+        assert_eq!(w.path(h), "\\Work\\Readme.TXT");
+        let create = OpenArgs {
+            disposition: CREATE,
+            ..OPEN_ALL
+        };
+        let again = w.try_open(ROOT, &wide("work\\readme.txt"), create);
+        assert_eq!(again.unwrap_err(), Status::Exists);
+        let e = w.open(ROOT, "work\\éA");
+        w.close(e);
+        w.call(Op::Move, h, 0, &wide("README.txt"), Status::Ok);
+        assert_eq!(w.path(h), "\\Work\\README.txt");
+        w.close(h);
+        let dir = w.open(ROOT, "work");
+        let (listed, _) = w.list(dir, "*", 16384);
+        assert!(listed.contains(&"README.txt".into()) && !listed.contains(&"Readme.TXT".into()));
+        // The remembered directory follows every change made here.
+        let other = w.create(dir, "other");
+        w.call(Op::Move, other, 0, &wide("Renamed"), Status::Ok);
+        w.refused(dir, "OTHER", Status::Missing);
+        let same = w.open(dir, "RENAMED");
+        w.call(Op::Disposition, same, 1, &[], Status::Ok);
+        w.close(same);
+        w.close(other);
+        w.refused(dir, "renamed", Status::Missing);
+        w.close(dir);
+        for (pattern, want) in [
+            ("readme.TXT", (vec!["README.txt".to_string()], Status::End)),
+            ("missing", (vec![], Status::NoMatch)),
+        ] {
+            let dir = w.open(ROOT, "work");
+            assert_eq!(w.list(dir, pattern, 4096), want);
+            w.close(dir);
+        }
+        w.session.detach().unwrap();
+        let fs = mount(kind, dev, false);
+        let dir = fs.lookup(fs.root(), b"Work").unwrap();
+        fs.lookup(dir, b"README.txt").unwrap();
+        fs.unmount().unwrap();
+    }
+}
+
+#[test]
+fn searches_page_filter_and_restart() {
+    for kind in KINDS {
+        let mut w = Worker::new(mount(kind, image(kind), true));
+        let dir = w.open(ROOT, "wide");
+        for capacity in [150, 1000, 16384] {
+            let (mut listed, end) = w.list(dir, "*", capacity);
+            assert_eq!((listed.len(), end), (302, Status::End));
+            assert_eq!(listed[..2], [".", ".."]);
+            listed.sort();
+            listed.dedup();
+            assert_eq!(listed.len(), 302);
+        }
+        w.close(dir);
+        for (pattern, count) in [("FILE-1?", 10), ("*-3", 1), ("<", 302), ("file-300", 1)] {
+            let dir = w.open(ROOT, "wide");
+            let (listed, end) = w.list(dir, pattern, 700);
+            assert_eq!((listed.len(), end), (count, Status::End), "{pattern}");
+            // The first pattern stays, even across a restart.
+            assert_eq!(w.list(dir, "*", 700).0, listed);
+            w.close(dir);
+        }
+        let root = w.open(ROOT, "");
+        assert!(!w.list(root, "*", 16384).0.contains(&"..".into()));
+        assert_eq!(w.list(root, "*", 104), (vec![], Status::TooSmall));
+        w.close(root);
+        w.session.detach().unwrap();
+    }
+}
+
+#[test]
+fn open_dispositions_report_what_happened() {
+    for kind in KINDS {
+        let mut w = Worker::new(mount(kind, image(kind), true));
+        let with = |disposition, flags| OpenArgs {
+            disposition,
+            flags,
+            ..OPEN_ALL
+        };
+        let mut check = |path: &str, args, want: Result<u8, Status>| {
+            let got = w.try_open(ROOT, &wide(path), args);
+            assert_eq!(got.map(|g| g.1), want, "{path} {args:?}");
+            if let Ok((h, ..)) = got {
+                w.close(h);
+            }
+        };
+        use Status::{BadName, Denied, Exists, IsDir, Missing, NoPath, NotDir, Unsupported};
+        check("new", with(OPEN, 0), Err(Missing));
+        check("new", with(OVERWRITE, 0), Err(Missing));
+        check("no\\new", with(OPEN_IF, 0), Err(NoPath));
+        check("hello.txt\\new", with(OPEN_IF, 0), Err(NoPath));
+        check("new", with(OPEN_IF, 0), Ok(CREATED));
+        check("new", with(OPEN_IF, 0), Ok(OPENED));
+        check("new", with(OVERWRITE_IF, 0), Ok(OPENED));
+        check("new", with(CREATE, 0), Err(Exists));
+        check("new", with(OPEN, DIRECTORY_FILE), Err(NotDir));
+        for disposition in [OPEN, CREATE, OPEN_IF] {
+            check("new\\", with(disposition, 0), Err(NotDir));
+            check("docs\\", with(disposition, NON_DIRECTORY_FILE), Err(IsDir));
+        }
+        check("none\\", with(OPEN, 0), Err(Missing));
+        check("none\\", with(CREATE, NON_DIRECTORY_FILE), Err(NotDir));
+        check("docs", with(OPEN, NON_DIRECTORY_FILE), Err(IsDir));
+        check("docs", with(OVERWRITE_IF, 0), Err(IsDir));
+        check("docs\\", with(OPEN, 0), Ok(OPENED));
+        check("made\\", with(OPEN_IF, DIRECTORY_FILE), Ok(CREATED));
+        check("made\\", with(CREATE, DIRECTORY_FILE), Err(Exists));
+        check("docs\\\\x", with(OPEN, 0), Err(BadName));
+        check("new", with(OPEN, TARGET_PARENT), Ok(EXISTS));
+        check("fresh", with(OPEN, TARGET_PARENT), Ok(DOES_NOT_EXIST));
+        check("a:b", with(OPEN, TARGET_PARENT), Err(BadName));
+        check("", with(OPEN, 0), Ok(OPENED));
+        check("", with(CREATE, 0), Err(Denied));
+        check("link", with(OPEN, 0), Err(Unsupported));
+        check("new", with(OPEN, DELETE_ON_CLOSE), Ok(OPENED));
+        check("new", with(OPEN, 0), Err(Missing));
+        w.session.detach().unwrap();
+    }
+}
+
+#[test]
+fn share_modes_are_checked_both_ways_and_end_with_the_handle() {
+    for kind in KINDS {
+        let mut w = Worker::new(mount(kind, image(kind), true));
+        let with = |rights, share| OpenArgs {
+            rights,
+            share,
+            ..OPEN_ALL
+        };
+        let path = wide("hello.txt");
+        for (first, second, allowed) in [
+            ((READ_DATA, 1), (READ_DATA, 1), true),
+            ((READ_DATA, 1), (WRITE_DATA, 7), false),
+            ((WRITE_DATA, 7), (READ_DATA, 1), false),
+            ((WRITE_DATA, 7), (READ_DATA, 3), true),
+            ((READ_DATA, 3), (DELETE, 7), false),
+            ((DELETE, 7), (READ_DATA, 3), false),
+            ((DELETE, 7), (READ_DATA, 4), true),
+            ((READ_DATA, 0), (READ_DATA, 7), false),
+            // Metadata access never conflicts.
+            ((READ_DATA, 0), (0x80, 0), true),
+            ((0x80, 0), (WRITE_DATA, 0), true),
+            ((EXECUTE, 0), (READ_DATA, 7), false),
+        ] {
+            let held = w.try_open(ROOT, &path, with(first.0, first.1)).unwrap().0;
+            let got = w.try_open(ROOT, &path, with(second.0, second.1));
+            assert_eq!(
+                got.map(|_| ()),
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(Status::Sharing)
+                }
+            );
+            if let Ok((h, ..)) = got {
+                w.close(h);
+            }
+            // Only the handle counts, not a mapping that outlives it.
+            w.call(Op::Cleanup, held, 0, &[], Status::Ok);
+            let free = w.try_open(ROOT, &path, with(ALL, 0)).unwrap().0;
+            w.close(free);
+            w.call(Op::Close, held, 0, &[], Status::Ok);
+        }
+        w.session.detach().unwrap();
+    }
+}
+
+#[test]
+fn read_only_files_refuse_changes_until_the_attribute_is_cleared() {
+    let attributes = |bits: u32| {
+        let mut data = vec![0; 24];
+        data.extend(bits.to_le_bytes());
+        data
+    };
+    for kind in KINDS {
+        let dev = image(kind);
+        let mut w = Worker::new(mount(kind, dev.clone(), true));
+        let h = w.create(ROOT, "guarded");
+        w.call(Op::SetInfo, h, 0, &attributes(0x21), Status::Ok);
+        assert!(w.info(h).read_only);
+        w.call(Op::Disposition, h, 1, &[], Status::Denied);
+        // The handle that was already open keeps its access.
+        w.call(Op::Write, h, 0, b"x", Status::Ok);
+        let source = w.create(ROOT, "source");
+        w.close(h);
+        w.refused(ROOT, "guarded", Status::Denied);
+        w.call(Op::Replace, source, 0, &wide("guarded"), Status::Denied);
+        let read = OpenArgs {
+            rights: READ_DATA | DELETE,
+            ..OPEN_ALL
+        };
+        let h = w.try_open(ROOT, &wide("guarded"), read).unwrap().0;
+        // Zero leaves attributes alone, hidden and system are accepted.
+        w.call(Op::SetInfo, h, 0, &attributes(0), Status::Ok);
+        assert!(w.info(h).read_only);
+        w.call(Op::SetInfo, h, 0, &attributes(0x6), Status::Ok);
+        assert!(!w.info(h).read_only);
+        w.call(Op::SetInfo, h, 0, &attributes(1), Status::Ok);
+        w.call(Op::Disposition, h, 3, &[], Status::Ok);
+        w.close(h);
+        w.refused(ROOT, "guarded", Status::Missing);
+        let born = OpenArgs {
+            attributes: 1,
+            disposition: CREATE,
+            ..OPEN_ALL
+        };
+        let (h, _, info) = w.try_open(ROOT, &wide("born"), born).unwrap();
+        assert!(info.read_only);
+        w.close(h);
+        w.session.detach().unwrap();
+        let fs = mount(kind, dev, false);
+        let ino = fs.lookup(fs.root(), b"born").unwrap();
+        assert_eq!(fs.stat(ino).unwrap().mode, 0o400);
+        fs.unmount().unwrap();
+    }
+}
+
+/// Requests of many clients on one session, without a broker in between.
+struct Client<'a> {
+    session: &'a Session,
+    sequence: &'a AtomicU64,
+}
+
+impl Client<'_> {
+    fn call(&self, op: Op, handle: u64, offset: u64, length: u32, data: &[u8]) -> (u64, Vec<u8>) {
+        let r = Request {
+            op,
+            handle,
+            offset,
+            length,
+            data,
+            session: 1,
+            sequence: self.sequence.fetch_add(1, SeqCst),
+        };
+        let mut frame = [0; FRAME];
+        let n = r.encode(&mut frame).unwrap();
+        let mut out = [0; FRAME];
+        let reply = self.session.serve(&frame[..n], &mut out).unwrap();
+        let reply = Expected::for_view(&r, true).unwrap().decode(reply).unwrap();
+        assert_eq!(reply.status, Status::Ok, "{op:?}");
+        (reply.value, reply.payload.to_vec())
+    }
+}
+
+#[test]
+fn simultaneous_requests_keep_every_file_and_append_intact() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 12;
+    for kind in KINDS {
+        let dev = image(kind);
+        let session = Session::new(mount(kind, dev.clone(), true), 1.try_into().unwrap(), true);
+        let sequence = AtomicU64::new(1);
+        let start = Barrier::new(THREADS);
+        let block = |thread: usize| vec![thread as u8 + 1; MAX_WRITE + 777];
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (session, sequence, start) = (&session, &sequence, &start);
+                scope.spawn(move || {
+                    let c = Client { session, sequence };
+                    let open = |name: &str| {
+                        let args = OpenArgs {
+                            disposition: OPEN_IF,
+                            ..OPEN_ALL
+                        };
+                        let name = wide(name);
+                        c.call(Op::Open, ROOT, args.pack(), name.len() as u32, &name)
+                            .0
+                    };
+                    let data = block(thread);
+                    let write = |handle, offset| {
+                        let size = (data.len() as u32).to_le_bytes();
+                        let token = c.call(Op::BeginWrite, handle, offset, 4, &size).0;
+                        let (a, b) = data.split_at(MAX_WRITE);
+                        c.call(Op::WritePart, token, 0, a.len() as u32, a);
+                        let at = a.len() as u64;
+                        c.call(Op::WritePart, token, at, b.len() as u32, b);
+                    };
+                    start.wait();
+                    let shared = open("shared");
+                    for round in 0..ROUNDS {
+                        write(shared, APPEND);
+                        let own = open(&format!("own-{thread}"));
+                        write(own, (round * data.len()) as u64);
+                        let got = c.call(Op::Read, own, 0, 4096, &[]).1;
+                        assert!(got.iter().all(|&b| b == thread as u8 + 1));
+                        let temp = open(&format!("temp-{thread}-{round}"));
+                        c.call(Op::Disposition, temp, 1, 0, &[]);
+                        c.call(Op::Close, temp, 0, 0, &[]);
+                        c.call(Op::Close, own, 0, 0, &[]);
+                        if round == thread {
+                            c.call(Op::Flush, shared, 0, 0, &[]);
+                        }
+                        session.tick();
+                    }
+                    c.call(Op::Close, shared, 0, 0, &[]);
+                });
+            }
+        });
+        session.detach().unwrap();
+        let fs = mount(kind, dev, false);
+        let load = |name: &str| {
+            let ino = fs.lookup(fs.root(), name.as_bytes()).unwrap();
+            let mut data = vec![0; fs.stat(ino).unwrap().size as usize];
+            let mut at = 0;
+            while at < data.len() {
+                at += fs.read(ino, at as u64, &mut data[at..]).unwrap();
+            }
+            data
+        };
+        let mut appends = [0; THREADS];
+        let shared = load("shared");
+        for chunk in shared.chunks(block(0).len()) {
+            let thread = chunk[0] as usize - 1;
+            assert!(chunk == block(thread), "an append was split or overwritten");
+            appends[thread] += 1;
+        }
+        assert_eq!(appends, [ROUNDS; THREADS]);
+        for thread in 0..THREADS {
+            assert!(load(&format!("own-{thread}")) == block(thread).repeat(ROUNDS));
+        }
+        fs.unmount().unwrap();
+    }
+}
+
+#[test]
+fn late_pages_never_extend_a_file_or_reach_a_deleted_one() {
+    for kind in KINDS {
+        let mut w = Worker::new(mount(kind, image(kind), true));
+        let h = w.create(ROOT, "mapped");
+        w.call(Op::Write, h, 0, &[1; 100], Status::Ok);
+        w.call(Op::WriteBack, h, 90, &[2; 4096], Status::Ok);
+        w.call(Op::WriteBack, h, 4096, &[3; 4096], Status::Ok);
+        assert_eq!(w.info(h).size, 100);
+        assert_eq!(w.read(h, 88, 64), [vec![1; 2], vec![2; 10]].concat());
+        w.call(Op::Disposition, h, 1, &[], Status::Ok);
+        w.call(Op::Cleanup, h, 0, &[], Status::Ok);
+        w.call(Op::WriteBack, h, 0, &[4; 10], Status::Missing);
+        w.call(Op::Close, h, 0, &[], Status::Ok);
+        w.session.detach().unwrap();
+    }
+}
+
+#[test]
+fn an_abandoned_open_never_deletes_its_file() {
+    for kind in KINDS {
+        let mut w = Worker::new(mount(kind, image(kind), true));
+        let args = OpenArgs {
+            flags: DELETE_ON_CLOSE,
+            ..OPEN_ALL
+        };
+        let h = w.try_open(ROOT, &wide("hello.txt"), args).unwrap().0;
+        w.call(Op::Close, h, 0, &[], Status::Ok);
+        let h = w.open(ROOT, "hello.txt");
+        // Overwriting needs permission to write even through a read handle.
+        let held = OpenArgs {
+            rights: READ_DATA,
+            share: 1,
+            ..OPEN_ALL
+        };
+        w.close(h);
+        let h = w.try_open(ROOT, &wide("hello.txt"), held).unwrap().0;
+        let args = OpenArgs {
+            disposition: OVERWRITE_IF,
+            ..held
+        };
+        let got = w.try_open(ROOT, &wide("hello.txt"), args);
+        assert_eq!(got.unwrap_err(), Status::Sharing);
+        w.close(h);
+        w.session.detach().unwrap();
+    }
+}

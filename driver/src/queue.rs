@@ -5,12 +5,9 @@ use nixmount_protocol::{
     broker::{self, Broker, Error},
     reply::FRAME,
 };
-use windows_sys::{
-    Wdk::System::SystemServices::KeInitializeSpinLock,
-    Win32::Foundation::{
-        NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DEVICE_BUSY,
-        STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-    },
+use windows_sys::Win32::Foundation::{
+    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DEVICE_BUSY,
+    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 
 unsafe extern "system" {
@@ -18,225 +15,243 @@ unsafe extern "system" {
     fn KeReleaseSpinLock(lock: *mut usize, old_irql: u8);
 }
 
-struct Queue {
+/// Resident data behind a kernel spin lock. Zero is an initialized lock.
+pub(crate) struct Locked<T> {
     lock: UnsafeCell<usize>,
-    state: UnsafeCell<State>,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the value is only borrowed while the lock is held.
+unsafe impl<T> Sync for Locked<T> {}
+
+impl<T> Locked<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// The closure runs at DISPATCH_LEVEL. It must touch resident memory only,
+    /// never wait and never take the same lock again.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: callers run at or below DISPATCH_LEVEL. No unwinding in
+        // kernel builds.
+        unsafe {
+            let old = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.value.get());
+            KeReleaseSpinLock(self.lock.get(), old);
+            result
+        }
+    }
 }
 
 struct State {
     broker: Broker,
     #[cfg(feature = "lab")]
     view: View,
+    /// Slots owned by waiting view requests, by bit. Survives a disconnect.
     #[cfg(feature = "lab")]
-    files: [crate::view::File; 64],
+    taken: u32,
 }
 
 #[cfg(feature = "lab")]
-#[derive(Default)]
 struct View {
     owner: usize,
     session: u64,
-    sequence: u64,
     writable: bool,
     console_writer: u64,
     sealed: bool,
+    /// Creates in progress and files not yet closed.
+    opens: usize,
 }
 
-// SAFETY: static nonpaged storage. DriverEntry initializes the lock before
-// publication. The broker is only borrowed while the lock is held.
-unsafe impl Sync for Queue {}
+#[cfg(feature = "lab")]
+impl View {
+    const NONE: Self = Self {
+        owner: 0,
+        session: 0,
+        writable: false,
+        console_writer: 0,
+        sealed: false,
+        opens: 0,
+    };
+}
 
-static QUEUE: Queue = Queue {
-    lock: UnsafeCell::new(0),
-    state: UnsafeCell::new(State {
-        broker: Broker::new(),
-        #[cfg(feature = "lab")]
-        view: View {
-            owner: 0,
-            session: 0,
-            sequence: 0,
-            writable: false,
-            console_writer: 0,
-            sealed: false,
-        },
-        #[cfg(feature = "lab")]
-        files: [crate::view::File::EMPTY; 64],
-    }),
-};
+static QUEUE: Locked<State> = Locked::new(State {
+    broker: Broker::new(),
+    #[cfg(feature = "lab")]
+    view: View::NONE,
+    #[cfg(feature = "lab")]
+    taken: 0,
+});
 
 pub unsafe fn init() {
     // SAFETY: called exactly once before any device has been created.
-    unsafe { KeInitializeSpinLock(QUEUE.lock.get()) }
     #[cfg(feature = "lab")]
     unsafe {
-        KeInitializeEvent(event(), 0, false);
-        KeInitializeEvent(posted(), 0, false);
-        KeInitializeEvent(gate(), 1, true);
+        exchange::init()
     }
 }
 
 #[cfg(feature = "lab")]
 use exchange::*;
 #[cfg(feature = "lab")]
-pub(crate) use exchange::{console_writer, files, rpc, serialized, writable};
+pub(crate) use exchange::{begin_open, console_writer, end_open, rpc, Permit};
 
 #[cfg(feature = "lab")]
 mod exchange {
     use super::*;
     use core::mem::MaybeUninit;
     use nixmount_protocol::{
+        broker::SLOTS,
         reply::Status,
         request::{Op, Request},
     };
-    pub(super) use windows_sys::Wdk::System::SystemServices::KeInitializeEvent;
     use windows_sys::{
         Wdk::{
             Foundation::KEVENT,
             System::SystemServices::{
-                KeClearEvent, KeGetCurrentIrql, KeSetEvent, KeWaitForSingleObject,
+                KeClearEvent, KeInitializeEvent, KeInitializeSemaphore, KeReleaseSemaphore,
+                KeSetEvent, KeWaitForSingleObject, KSEMAPHORE,
             },
         },
         Win32::Foundation::*,
     };
 
-    // An auto-reset event serializes view dispatches, including directory
-    // cursor updates and remote close. The control device bypasses this gate
-    // so a service can always answer, cancel or disconnect a waiting request.
-    static mut GATE: MaybeUninit<KEVENT> = MaybeUninit::uninit();
-    pub(super) fn gate() -> *mut KEVENT {
-        (&raw mut GATE).cast()
-    }
-    pub(crate) fn serialized(
-        operation: impl FnOnce() -> Result<usize, NTSTATUS>,
-    ) -> Result<usize, NTSTATUS> {
-        with_gate(-20_000_000, operation)
+    /// A service that has not answered for this long is gone. The timeout ends
+    /// the session, since the service may still apply the request.
+    const PATIENCE: i64 = -300_000_000;
+    /// Lets a worker notice its own shutdown while no requests arrive.
+    const IDLE: i64 = -2_500_000;
+    /// Large writes the service holds in memory at once, at most 16 MiB each.
+    const LARGE_WRITES: i32 = 8;
+
+    // Resident for the lifetime of the driver and only passed to the kernel's
+    // own synchronization routines.
+    static mut ANSWERED: MaybeUninit<[KEVENT; SLOTS]> = MaybeUninit::uninit();
+    static mut FREE: MaybeUninit<KSEMAPHORE> = MaybeUninit::uninit();
+    static mut POSTED: MaybeUninit<KSEMAPHORE> = MaybeUninit::uninit();
+    static mut LARGE: MaybeUninit<KSEMAPHORE> = MaybeUninit::uninit();
+
+    fn answered(slot: usize) -> *mut KEVENT {
+        (&raw mut ANSWERED)
+            .cast::<KEVENT>()
+            .wrapping_add(slot % SLOTS)
     }
 
-    fn with_gate(
-        timeout: i64,
-        operation: impl FnOnce() -> Result<usize, NTSTATUS>,
-    ) -> Result<usize, NTSTATUS> {
-        // SAFETY: caller is at PASSIVE_LEVEL with no spin lock held. Both
-        // events remain resident for the entire lifetime of the driver.
-        let status = unsafe { KeWaitForSingleObject(gate().cast(), 0, 0, false, &timeout) };
-        if status != STATUS_SUCCESS {
-            return Err(STATUS_DEVICE_BUSY);
-        }
-        let result = operation();
+    pub(super) unsafe fn init() {
+        // SAFETY: static storage, initialized once before any use.
         unsafe {
-            KeSetEvent(gate(), 0, false);
-        }
-        result
-    }
-
-    pub(super) fn quiesce(owner: usize, id: &[u8]) -> NTSTATUS {
-        // Never wait behind an IRP that needs a response from this worker.
-        // Holding the gate covers opens between lookup and slot publication.
-        if unsafe { KeGetCurrentIrql() } != 0 {
-            return STATUS_INVALID_DEVICE_REQUEST;
-        }
-        match with_gate(0, || {
-            locked(|q| {
-                if owner == 0 || q.view.owner != owner {
-                    return Err(STATUS_ACCESS_DENIED);
-                }
-                if id != q.view.session.to_le_bytes() {
-                    return Err(STATUS_INVALID_PARAMETER);
-                }
-                for f in &q.files {
-                    // Includes deferred cleanup. Never abandon a close or delete.
-                    if f.occupied() {
-                        return Err(STATUS_DEVICE_BUSY);
-                    }
-                }
-                q.view.sealed = true;
-                Ok(0)
-            })
-        }) {
-            Ok(_) => STATUS_SUCCESS,
-            Err(status) => status,
-        }
-    }
-
-    // Separate notification events for request availability and completion.
-    // Reset POSTED only on a successful fetch so a short output buffer can retry.
-    static mut POSTED: MaybeUninit<KEVENT> = MaybeUninit::uninit();
-    pub(super) fn posted() -> *mut KEVENT {
-        (&raw mut POSTED).cast()
-    }
-    pub(super) fn clear_posted() {
-        // SAFETY: called under the queue lock on initialized resident storage.
-        unsafe { KeClearEvent(posted()) };
-    }
-    fn wake_worker() {
-        // SAFETY: the service may be blocked but does not own the queue lock.
-        unsafe {
-            KeSetEvent(posted(), 0, false);
-        }
-    }
-    pub(super) fn wait_for_request(file: usize, id: &[u8]) -> NTSTATUS {
-        let status = locked(|q| {
-            if q.view.owner != file || file == 0 {
-                STATUS_ACCESS_DENIED
-            } else if id != q.view.session.to_le_bytes() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                STATUS_SUCCESS
+            for slot in 0..SLOTS {
+                KeInitializeEvent(answered(slot), 1, false);
             }
-        });
-        if status != STATUS_SUCCESS {
-            return status;
-        }
-        // SAFETY: non-alertable wait at PASSIVE_LEVEL, outside the spin lock.
-        // The subsequent FETCH rechecks both owner and session. A bounded wait
-        // permits worker shutdown even when no requests are arriving.
-        unsafe {
-            if KeGetCurrentIrql() != 0 {
-                return STATUS_INVALID_DEVICE_REQUEST;
-            }
-            let timeout = -500_000i64;
-            if KeWaitForSingleObject(posted().cast(), 0, 0, false, &timeout) == STATUS_SUCCESS {
-                STATUS_SUCCESS
-            } else {
-                STATUS_DEVICE_BUSY
-            }
+            KeInitializeSemaphore((&raw mut FREE).cast(), SLOTS as i32, SLOTS as i32);
+            KeInitializeSemaphore((&raw mut POSTED).cast(), 0, i32::MAX);
+            KeInitializeSemaphore((&raw mut LARGE).cast(), LARGE_WRITES, LARGE_WRITES);
         }
     }
 
-    static mut READY: MaybeUninit<KEVENT> = MaybeUninit::uninit();
-    pub(super) fn event() -> *mut KEVENT {
-        (&raw mut READY).cast()
-    }
-    pub(super) fn signal() {
-        // SAFETY: event is initialized before publication. No wait under the lock.
-        unsafe {
-            KeSetEvent(event(), 0, false);
+    /// One unit of a counting semaphore. Every holder finishes within bounded
+    /// waits, so taking one needs no timeout of its own.
+    pub(crate) struct Permit(*mut KSEMAPHORE);
+
+    impl Permit {
+        fn take(semaphore: *mut KSEMAPHORE) -> Self {
+            // SAFETY: non-alertable kernel wait on initialized resident
+            // storage, at or below APC_LEVEL and without a spin lock.
+            unsafe { KeWaitForSingleObject(semaphore.cast(), 0, 0, false, ptr::null()) };
+            Self(semaphore)
+        }
+
+        pub(crate) fn large_write() -> Self {
+            Self::take((&raw mut LARGE).cast())
         }
     }
+
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            // SAFETY: returns exactly the unit taken above.
+            unsafe { KeReleaseSemaphore(self.0, 0, 1, false) };
+        }
+    }
+
+    pub(super) fn announce() {
+        // SAFETY: allowed under the queue lock. Never reaches the limit.
+        unsafe { KeReleaseSemaphore((&raw mut POSTED).cast(), 0, 1, false) };
+    }
+
+    pub(super) fn wake(slot: usize) {
+        // SAFETY: allowed under the queue lock.
+        unsafe { KeSetEvent(answered(slot), 0, false) };
+    }
+
+    pub(super) fn wait_for_request() -> bool {
+        // SAFETY: bounded non-alertable wait at PASSIVE_LEVEL without a lock.
+        // The fetch that follows checks the owner and session.
+        unsafe {
+            KeWaitForSingleObject((&raw mut POSTED).cast(), 0, 0, false, &IDLE) == STATUS_SUCCESS
+        }
+    }
+
     impl State {
         pub(super) fn disconnect(&mut self) {
             self.broker.cleanup(self.view.owner);
-            self.view = View::default();
-            // Slice::fill pulls a user-mode exception handler into the MSVC CFG table.
-            #[allow(clippy::manual_slice_fill)]
-            for entry in &mut self.files {
-                *entry = crate::view::File::EMPTY;
+            self.view = View::NONE;
+            for slot in 0..SLOTS {
+                wake(slot);
             }
-            signal();
-            wake_worker();
+        }
+
+        fn owned(&self, owner: usize, id: &[u8]) -> Result<u64, NTSTATUS> {
+            if owner == 0 || self.view.owner != owner {
+                Err(STATUS_ACCESS_DENIED)
+            } else if id != self.view.session.to_le_bytes() {
+                Err(STATUS_INVALID_PARAMETER)
+            } else {
+                Ok(self.view.session)
+            }
         }
     }
 
-    pub(crate) fn files<T>(f: impl FnOnce(u64, &mut [crate::view::File]) -> T) -> T {
-        locked(|q| f(if q.view.sealed { 0 } else { q.view.session }, &mut q.files))
+    /// Succeeds only without a single open file. The service must keep
+    /// answering meanwhile: closing idle mappings can write their last pages.
+    pub(super) fn quiesce(owner: usize, id: &[u8]) -> NTSTATUS {
+        match QUEUE.with(|q| q.owned(owner, id)) {
+            Ok(session) => crate::view::close_idle(session),
+            Err(e) => return e,
+        }
+        QUEUE.with(|q| match q.owned(owner, id) {
+            Err(e) => e,
+            Ok(_) if q.view.opens != 0 => STATUS_DEVICE_BUSY,
+            Ok(_) => {
+                q.view.sealed = true;
+                STATUS_SUCCESS
+            }
+        })
     }
 
-    pub(crate) fn writable(session: u64) -> bool {
-        locked(|q| q.view.session == session && q.view.writable)
+    /// Session and whether it is writable. Pair with [`end_open`].
+    pub(crate) fn begin_open() -> Option<(u64, bool)> {
+        QUEUE.with(|q| {
+            if q.view.session == 0 || q.view.sealed {
+                return None;
+            }
+            q.view.opens += 1;
+            Some((q.view.session, q.view.writable))
+        })
+    }
+
+    pub(crate) fn end_open(session: u64) {
+        QUEUE.with(|q| {
+            if q.view.session == session {
+                q.view.opens = q.view.opens.saturating_sub(1);
+            }
+        });
     }
 
     pub(crate) fn console_writer(session: u64, id: u64) -> bool {
-        locked(|q| {
+        QUEUE.with(|q| {
             session != 0
                 && q.view.session == session
                 && q.view.writable
@@ -246,8 +261,10 @@ mod exchange {
         })
     }
 
-    /// Called at PASSIVE_LEVEL. No spin lock, kernel pointer or IRP is handed
-    /// to user mode. A timeout invalidates the entire service handle table.
+    /// One request and its answer. Callers run at or below APC_LEVEL with
+    /// normal kernel APCs disabled, so a suspended thread never keeps a slot.
+    /// Both buffers must be resident, since they are copied under the lock.
+    /// No kernel pointer or IRP is handed to user mode.
     pub(crate) fn rpc(
         session: u64,
         op: Op,
@@ -256,81 +273,54 @@ mod exchange {
         data: &[u8],
         out: &mut [u8],
     ) -> Result<(u64, usize), NTSTATUS> {
-        let (sequence, expected) = locked(|q| {
-            if session == 0 || q.view.session != session || q.view.sealed {
+        let _free = Permit::take((&raw mut FREE).cast());
+        let (slot, sequence, expected) = QUEUE.with(|q| {
+            if session == 0 || q.view.session != session {
                 return Err(STATUS_DEVICE_NOT_CONNECTED);
             }
-            let sequence = q
-                .view
-                .sequence
-                .checked_add(1)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
             let length = match op {
                 Op::Read => out.len(),
-                Op::List => 1,
                 _ => data.len(),
-            } as u32;
+            };
             let req = Request {
                 op,
                 handle,
                 offset,
                 data,
                 session,
-                sequence,
-                length,
+                sequence: q.broker.next_sequence(),
+                length: length as u32,
             };
-            let expected = q
-                .broker
-                .post_view(&req, q.view.writable)
-                .map_err(|e| match e {
-                    Error::Busy => STATUS_DEVICE_BUSY,
-                    Error::Unsupported => STATUS_MEDIA_WRITE_PROTECTED,
-                    _ => STATUS_INVALID_PARAMETER,
-                })?;
-            q.view.sequence = sequence;
-            // SAFETY: a successful post is the only transition that resets
-            // the event. Other callers get Busy until take() or disconnect.
-            unsafe { KeClearEvent(event()) };
-            wake_worker();
-            Ok((sequence, expected))
+            // The permit guarantees a free bit below SLOTS.
+            let slot = q.taken.trailing_ones() as usize;
+            let expected =
+                q.broker
+                    .post_view(slot, &req, q.view.writable)
+                    .map_err(|e| match e {
+                        Error::Unsupported => STATUS_MEDIA_WRITE_PROTECTED,
+                        _ => STATUS_INVALID_PARAMETER,
+                    })?;
+            q.taken |= 1 << slot;
+            // SAFETY: drops a wake-up meant for an earlier owner of the slot.
+            unsafe { KeClearEvent(answered(slot)) };
+            announce();
+            Ok((slot, req.sequence, expected))
         })?;
-        // The last write frame can submit up to 16 MiB to the engine.
-        let timeout = if matches!(op, Op::Flush | Op::Close | Op::WritePart) {
-            -100_000_000i64
-        } else {
-            -10_000_000i64
-        };
-        // SAFETY: bounded, non-alertable kernel wait on resident storage,
-        // after releasing the queue spin lock. Driver dispatch owns the IRP.
-        let wait = unsafe { KeWaitForSingleObject(event().cast(), 0, 0, false, &timeout) };
-        locked(|q| {
+        // SAFETY: bounded non-alertable wait on resident storage, outside the
+        // lock. The answer itself is checked below, whatever ended the wait.
+        unsafe { KeWaitForSingleObject(answered(slot).cast(), 0, 0, false, &PATIENCE) };
+        QUEUE.with(|q| {
+            q.taken &= !(1 << slot);
             if q.view.session != session {
                 return Err(STATUS_DEVICE_NOT_CONNECTED);
             }
-            if wait != STATUS_SUCCESS {
+            let Ok(bytes) = q.broker.take(session, sequence, FRAME) else {
                 q.disconnect();
                 return Err(STATUS_IO_TIMEOUT);
-            }
-            let bytes = q
-                .broker
-                .take(session, sequence, FRAME)
-                .map_err(|_| STATUS_DEVICE_NOT_CONNECTED)?;
+            };
             let reply = expected.decode(bytes).ok_or(STATUS_DATA_ERROR)?;
-            match reply.status {
-                Status::Ok => (),
-                Status::Missing => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
-                Status::Invalid => return Err(STATUS_INVALID_PARAMETER),
-                Status::Unsupported => return Err(STATUS_NOT_SUPPORTED),
-                Status::Io => return Err(STATUS_IO_DEVICE_ERROR),
-                Status::Exists => return Err(STATUS_OBJECT_NAME_COLLISION),
-                Status::NoSpace => return Err(STATUS_DISK_FULL),
-                Status::ReadOnly => return Err(STATUS_MEDIA_WRITE_PROTECTED),
-                Status::NotDir => return Err(STATUS_NOT_A_DIRECTORY),
-                Status::IsDir => return Err(STATUS_FILE_IS_A_DIRECTORY),
-                Status::NotEmpty => return Err(STATUS_DIRECTORY_NOT_EMPTY),
-                Status::Pending => return Err(STATUS_DELETE_PENDING),
-                Status::Sharing => return Err(STATUS_SHARING_VIOLATION),
-                Status::CrossDevice => return Err(STATUS_NOT_SAME_DEVICE),
+            if reply.status != Status::Ok {
+                return Err(ntstatus(reply.status));
             }
             let n = reply.payload.len();
             out.get_mut(..n)
@@ -339,26 +329,40 @@ mod exchange {
             Ok((reply.value, n))
         })
     }
-}
 
-fn locked<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    // SAFETY: callers run at or below DISPATCH_LEVEL. All code and data
-    // touched in this scope are resident. No unwinding in kernel builds.
-    unsafe {
-        let old = KeAcquireSpinLockRaiseToDpc(QUEUE.lock.get());
-        let result = f(&mut *QUEUE.state.get());
-        KeReleaseSpinLock(QUEUE.lock.get(), old);
-        result
+    fn ntstatus(status: Status) -> NTSTATUS {
+        match status {
+            Status::Ok => STATUS_SUCCESS,
+            Status::Missing => STATUS_OBJECT_NAME_NOT_FOUND,
+            Status::Invalid => STATUS_INVALID_PARAMETER,
+            Status::Unsupported => STATUS_NOT_SUPPORTED,
+            Status::Io => STATUS_IO_DEVICE_ERROR,
+            Status::Exists => STATUS_OBJECT_NAME_COLLISION,
+            Status::NoSpace => STATUS_DISK_FULL,
+            Status::ReadOnly => STATUS_MEDIA_WRITE_PROTECTED,
+            Status::NotDir => STATUS_NOT_A_DIRECTORY,
+            Status::IsDir => STATUS_FILE_IS_A_DIRECTORY,
+            Status::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+            Status::Pending => STATUS_DELETE_PENDING,
+            Status::Sharing => STATUS_SHARING_VIOLATION,
+            Status::CrossDevice => STATUS_NOT_SAME_DEVICE,
+            Status::NoPath => STATUS_OBJECT_PATH_NOT_FOUND,
+            Status::BadName => STATUS_OBJECT_NAME_INVALID,
+            Status::Denied => STATUS_ACCESS_DENIED,
+            Status::NoMatch => STATUS_NO_SUCH_FILE,
+            Status::End => STATUS_NO_MORE_FILES,
+            Status::TooSmall => STATUS_BUFFER_TOO_SMALL,
+        }
     }
 }
 
 pub fn cleanup(file: usize) {
-    locked(|q| {
-        q.broker.cleanup(file);
+    QUEUE.with(|q| {
         #[cfg(feature = "lab")]
-        if q.view.owner == file {
+        if file != 0 && q.view.owner == file {
             q.disconnect();
         }
+        q.broker.cleanup(file);
     });
 }
 
@@ -401,14 +405,10 @@ pub unsafe fn control(
         );
     }
     #[cfg(feature = "lab")]
-    if code == broker::LAB_WAIT {
-        // SAFETY: exact METHOD_BUFFERED code. Never retain an IRP buffer in the queue.
-        let status = wait_for_request(file, unsafe { core::slice::from_raw_parts(buf, input) });
-        if status != STATUS_SUCCESS {
-            return (status, 0);
-        }
+    if code == broker::LAB_WAIT && !wait_for_request() {
+        return (STATUS_DEVICE_BUSY, 0);
     }
-    locked(|q| {
+    QUEUE.with(|q| {
         // SAFETY: these exact METHOD_BUFFERED codes provide one resident buffer
         // of max(input, output) bytes. Only its input prefix is initialized.
         // The returned data borrows the broker, never the IRP. The immutable
@@ -439,26 +439,42 @@ pub unsafe fn control(
         };
         match q.broker.control(file, operation, bytes, output) {
             Ok(data) if data.len() <= output => {
+                #[cfg(feature = "lab")]
+                if code == broker::ANSWER && q.view.owner == file {
+                    let mut sequence = [0; 8];
+                    sequence.copy_from_slice(&bytes[16..24]);
+                    if let Some(slot) = q.broker.slot_of(u64::from_le_bytes(sequence)) {
+                        wake(slot);
+                    }
+                    return (STATUS_SUCCESS, 0);
+                }
                 // SAFETY: distinct static queue storage and I/O manager buffer.
                 unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len()) };
                 let n = data.len();
                 #[cfg(feature = "lab")]
                 match code {
                     broker::LAB_BIND | broker::LAB_BIND_WRITE | broker::LAB_BIND_CONSOLE_WRITE => {
-                        clear_posted();
-                        q.view.owner = file;
-                        q.view.writable = code != broker::LAB_BIND;
-                        q.view.console_writer = writer;
-                        q.view.session = unsafe { ptr::read_unaligned(buf.cast::<u64>()) };
+                        q.view = View {
+                            owner: file,
+                            // SAFETY: CONNECT returns exactly the session ID.
+                            session: unsafe { ptr::read_unaligned(buf.cast::<u64>()) },
+                            writable: code != broker::LAB_BIND,
+                            console_writer: writer,
+                            ..View::NONE
+                        };
                     }
-                    broker::LAB_WAIT | broker::FETCH if q.view.owner == file => clear_posted(),
-                    broker::ANSWER if q.view.owner == file => signal(),
                     broker::CANCEL if q.view.owner == file => q.disconnect(),
                     _ => {}
                 }
                 (STATUS_SUCCESS, n)
             }
-            Ok(_) | Err(Error::Short) => (STATUS_BUFFER_TOO_SMALL, 0),
+            Ok(_) | Err(Error::Short) => {
+                #[cfg(feature = "lab")]
+                if code == broker::LAB_WAIT {
+                    announce();
+                }
+                (STATUS_BUFFER_TOO_SMALL, 0)
+            }
             Err(Error::Denied) => (STATUS_ACCESS_DENIED, 0),
             Err(Error::Busy) => (STATUS_DEVICE_BUSY, 0),
             Err(Error::Unsupported) => (STATUS_INVALID_DEVICE_REQUEST, 0),

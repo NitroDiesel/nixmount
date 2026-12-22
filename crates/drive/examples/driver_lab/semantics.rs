@@ -5,51 +5,40 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::OpenOptionsExt,
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     thread,
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION},
+    Foundation::{ERROR_DISK_FULL, ERROR_SHARING_VIOLATION},
     Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ},
 };
 
 const CHUNK: usize = nixmount_protocol::reply::MAX_WRITE * 3 + 1;
 
 pub(super) fn run(fs: Box<dyn fscore::Filesystem>) -> io::Result<usize> {
-    // Hold the first write-through flush until another file has closed.
-    // Its cleanup has a shorter deadline than the barrier itself.
+    // Hold the first write-through flush until other files have been used.
     let (waiting, started) = mpsc::channel();
     let (resume, release) = mpsc::channel();
-    let (closed, observed) = mpsc::channel();
-    let mut first = true;
-    let mut closing = None;
+    let hold = Mutex::new(Some((waiting, release)));
     super::view::managed(
         fs,
         true,
         None,
         None,
-        move |frame| {
-            let req = Request::decode(frame).unwrap();
-            if first && req.op == Op::Flush {
-                first = false;
-                closing = Some(req.handle);
-                waiting.send(()).unwrap();
-                release
-                    .recv_timeout(Duration::from_secs(6))
-                    .expect("cleanup stalled");
-            } else if req.op == Op::Close && closing.is_some_and(|writer| writer != req.handle) {
-                closing = None;
-                closed.send(()).unwrap();
+        &|frame| {
+            if Request::decode(frame).unwrap().op == Op::Flush {
+                if let Some((waiting, release)) = hold.lock().unwrap().take() {
+                    waiting.send(()).unwrap();
+                    release
+                        .recv_timeout(Duration::from_secs(20))
+                        .expect("other requests stalled behind a flush");
+                }
             }
         },
         |drive, control, _| {
             check(drive, started, resume, || {
-                assert!(!control.seal(drive)?, "writer is still open");
-                observed
-                    .try_recv()
-                    .expect("deferred close was not drained by dismount");
-                println!("dismount drained deferred cleanup and preserved the active writer");
+                assert!(!control.seal()?, "writer is still open");
                 Ok(())
             })
         },
@@ -77,28 +66,43 @@ fn check(
             .recv_timeout(Duration::from_secs(4))
             .map_err(io::Error::other)?;
         drop(closing);
+        // Everything else goes on while the device is busy with the flush.
+        let other = drive.path("meanwhile.bin");
+        drive.verify()?;
+        fs::write(&other, vec![7; CHUNK])?;
+        assert_eq!(fs::read(&other)?, vec![7; CHUNK]);
+        fs::remove_file(&other)?;
+        assert!(!write.is_finished());
         resume.send(()).map_err(io::Error::other)?;
         write.join().unwrap()
     })?;
     probe()?;
     assert_eq!(fs::read(drive.path("hello.txt"))?, super::view::HELLO);
-    println!("slow write-through flush survived concurrent close");
-    let oversized = file.write(&vec![0x5d; 16 * 1024 * 1024 + 1]).unwrap_err();
-    assert_eq!(
-        oversized.raw_os_error(),
-        Some(ERROR_INVALID_PARAMETER as i32)
-    );
+    println!("other files stayed usable during a slow write-through flush");
+    // More than one filesystem operation. The tiny ext4 image cannot hold
+    // it, and then not even a part may remain.
+    let size = 16 * 1024 * 1024 + 1;
+    match file.write(&vec![0x5d; size]) {
+        Ok(n) => {
+            assert_eq!(n, size);
+            assert_eq!(file.metadata()?.len(), 7 + size as u64);
+            file.set_len(7)?;
+            file.seek(SeekFrom::Start(7))?;
+        }
+        Err(e) => assert_eq!(e.raw_os_error(), Some(ERROR_DISK_FULL as i32), "{e}"),
+    }
     assert_eq!(file.metadata()?.len(), 7);
     let hidden = drive.path("hidden.bin");
     drive.verify()?;
-    let denied = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .attributes(FILE_ATTRIBUTE_HIDDEN)
-        .open(&hidden)
-        .unwrap_err();
-    assert_eq!(denied.raw_os_error(), Some(ERROR_NOT_SUPPORTED as i32));
-    assert!(!hidden.try_exists()?);
+    // Linux has no such attribute. The file is still created.
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN)
+            .open(&hidden)?,
+    );
+    fs::remove_file(&hidden)?;
     let reader = File::open(&path)?;
     assert_eq!(reader.metadata()?.len(), 7);
     drive.verify()?;

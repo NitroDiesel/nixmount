@@ -1,0 +1,606 @@
+//! What Windows applications expect from a drive beyond plain files: every
+//! Linux name reachable under one spelling, long paths, byte-range locks,
+//! share modes, mapped files, running programs, atomic saves and several
+//! transfers at once. Everything happens in directories created here, on a
+//! fresh exclusive scratch image that the caller remounts and compares.
+use super::{
+    view::Mapping,
+    write::{create_new, guard, mkdir, on, pattern, reopen, same, win_ok, Node, Step, Tree},
+};
+use fscore::{Filesystem, NewNode, Owner};
+use nixmount_drive::names;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{FileExt, OpenOptionsExt},
+        io::AsRawHandle,
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    ptr,
+    sync::Barrier,
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_NAME,
+        ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
+    },
+    Storage::FileSystem::{
+        GetFinalPathNameByHandleW, LockFileEx, ReplaceFileW, UnlockFile, DELETE,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, VOLUME_NAME_NONE,
+    },
+    System::{
+        Memory::{
+            CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ,
+            FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY, PAGE_READWRITE,
+        },
+        Threading::CREATE_SUSPENDED,
+        IO::OVERLAPPED,
+    },
+};
+
+/// Created by the engine, as a Linux system would. Each file holds its name.
+const ODD: &str = "odd";
+const NAMES: [&[u8]; 20] = [
+    b"a:b",
+    b"back\\slash",
+    b"star*",
+    b"what?",
+    b"\"quoted\"",
+    b"<angle>",
+    b"p|q",
+    b"dot.",
+    b"dot",
+    b"space ",
+    b"space",
+    b"CON",
+    b"nul.txt",
+    b"tab\there",
+    b"\xff\xfe",
+    b"Case",
+    b"case",
+    b"CASE",
+    "na\u{ef}ve \u{65e5}\u{672c}\u{8a9e} \u{1f980}".as_bytes(),
+    "e\u{301}".as_bytes(),
+];
+const HOME: &str = "apps";
+
+pub(super) fn seed(fs: &dyn Filesystem, added: &mut Tree) -> io::Result<()> {
+    let owner = |mode| Owner {
+        mode,
+        uid: 0,
+        gid: 0,
+    };
+    let make = || -> fscore::Result<()> {
+        let dir = fs.create(fs.root(), ODD.as_bytes(), NewNode::Dir, owner(0o755))?;
+        for name in NAMES {
+            let ino = fs.create(dir, name, NewNode::File, owner(0o644))?;
+            fs.write_full(ino, 0, name)?;
+        }
+        fs.sync()
+    };
+    make().map_err(io::Error::other)?;
+    added.insert(ODD.into(), Node::Dir);
+    for name in NAMES {
+        let path = format!("{ODD}/{}", String::from_utf8_lossy(name));
+        added.insert(path, Node::File(name.to_vec()));
+    }
+    Ok(())
+}
+
+pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    mkdir(drive, HOME, added)?;
+    linux_names(drive)?;
+    long_paths(drive, added)?;
+    locks(drive, added)?;
+    sharing(drive)?;
+    mapped(drive, added)?;
+    program(drive, added)?;
+    saves(drive, added)?;
+    temporary(drive)?;
+    transfers(name, drive, added)
+}
+
+fn code<T>(result: io::Result<T>, want: &[u32], step: &str) -> io::Result<()> {
+    match result {
+        Ok(_) => Err(io::Error::other(format!("{step}: must be refused"))),
+        Err(e) if e.raw_os_error().is_some_and(|c| want.contains(&(c as u32))) => Ok(()),
+        Err(e) => Err(e).at(format_args!("{step}: not one of the codes {want:?}")),
+    }
+}
+
+/// The path as given, without Win32 rewriting reserved names or trailing dots.
+fn verbatim(path: &Path) -> PathBuf {
+    let mut out = std::ffi::OsString::from(r"\\?\");
+    out.push(path);
+    out.into()
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+fn shown(name: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from_wide(&names::to_windows(name))
+}
+
+fn linux_names(drive: &Mapping) -> io::Result<()> {
+    let dir = drive.path(ODD);
+    let mut listed: Vec<_> = fs::read_dir(&dir)?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<_>>()?;
+    let mut expected: Vec<_> = NAMES.iter().map(|n| shown(n)).collect();
+    listed.sort();
+    expected.sort();
+    ensure!(listed == expected, "listed {listed:?}, not {expected:?}");
+    for name in NAMES {
+        // The listed spelling works in ordinary paths, without \\?\.
+        let path = dir.join(shown(name));
+        let mut file = File::open(&path).at(format_args!("open {path:?}"))?;
+        let mut data = vec![];
+        file.read_to_end(&mut data)?;
+        same(&data, name, format_args!("{path:?}"))?;
+        let mut buf = [0u16; 512];
+        // SAFETY: open handle, buffer length in characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                VOLUME_NAME_NONE,
+            )
+        } as usize;
+        ensure!(n != 0, "{path:?}: {}", io::Error::last_os_error());
+        let full = std::ffi::OsString::from_wide(&buf[..n.min(buf.len())]);
+        ensure!(
+            Path::new(&full) == Path::new(r"\").join(ODD).join(shown(name)),
+            "{path:?} calls itself {full:?}"
+        );
+        // Needs the drive letter as well, which the mount manager supplies.
+        let real = fs::canonicalize(&path).at(format_args!("canonicalize {path:?}"))?;
+        ensure!(real == verbatim(&path), "{path:?} resolves to {real:?}");
+    }
+    // Spellings Windows was never given, and one that could be three files.
+    for raw in ["dot.", "space ", "CON", "nul.txt", "star*", "p|q"] {
+        code(
+            File::open(verbatim(&dir.join(raw))),
+            &[ERROR_INVALID_NAME],
+            raw,
+        )?;
+    }
+    code(
+        File::open(dir.join("cASE")),
+        &[ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS],
+        "ambiguous case",
+    )?;
+    println!("{} Linux names each had one working spelling", NAMES.len());
+    Ok(())
+}
+
+fn long_paths(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    // Each component is 255 bytes on Linux but far fewer characters here.
+    let part = "\u{65e5}".repeat(85);
+    guard(drive, "long paths")?;
+    let mut rel = format!("{HOME}/{}", "n".repeat(255));
+    let mut dirs = vec![rel.clone()];
+    for _ in 0..9 {
+        rel = format!("{rel}/{part}");
+        dirs.push(rel.clone());
+    }
+    fs::create_dir_all(verbatim(&on(drive, &rel))).at("create long path")?;
+    let file = format!("{rel}/end.txt");
+    let path = verbatim(&on(drive, &file));
+    ensure!(path.as_os_str().encode_wide().count() > 1000, "short path");
+    fs::write(&path, b"deep").at("write at a long path")?;
+    same(&fs::read(&path)?, b"deep", "long path")?;
+    let too_long = on(drive, &format!("{HOME}/{part}x"));
+    ensure!(
+        File::create_new(verbatim(&too_long)).is_err(),
+        "a 256-byte Linux name was accepted"
+    );
+    for dir in dirs {
+        added.insert(dir, Node::Dir);
+    }
+    added.insert(file, Node::File(b"deep".to_vec()));
+    println!("paths beyond 260 characters passed");
+    Ok(())
+}
+
+fn lock(file: &File, at: u32, len: u32, flags: u32) -> io::Result<()> {
+    let mut place = OVERLAPPED::default();
+    place.Anonymous.Anonymous.Offset = at;
+    // SAFETY: synchronous handle, so the request is over when this returns.
+    match unsafe { LockFileEx(file.as_raw_handle(), flags, 0, len, 0, &mut place) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+fn unlock(file: &File, at: u32, len: u32) -> io::Result<()> {
+    // SAFETY: an open handle.
+    win_ok(
+        unsafe { UnlockFile(file.as_raw_handle(), at, 0, len, 0) },
+        "UnlockFile",
+    )
+}
+
+fn open_rw(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
+}
+
+fn locks(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    const TRY: u32 = LOCKFILE_FAIL_IMMEDIATELY;
+    let rel = format!("{HOME}/locked.bin");
+    let mut model = pattern(40, 8192);
+    let a = create_new(drive, &rel)?;
+    a.seek_write(&model, 0)?;
+    let b = open_rw(&on(drive, &rel))?;
+    let mut buf = [0; 16];
+    let busy = &[ERROR_LOCK_VIOLATION];
+
+    lock(&a, 100, 100, LOCKFILE_EXCLUSIVE_LOCK | TRY)?;
+    code(b.seek_read(&mut buf, 190), busy, "read in a locked range")?;
+    code(b.seek_write(&buf, 90), busy, "write into a locked range")?;
+    code(lock(&b, 199, 1, TRY), busy, "conflicting lock")?;
+    b.seek_read(&mut buf, 200)?;
+    same(&buf, &model[200..216], "read beside a lock")?;
+    b.seek_write(b"beside", 94)?;
+    a.seek_write(b"owner", 120)?;
+    model[94..100].copy_from_slice(b"beside");
+    model[120..125].copy_from_slice(b"owner");
+
+    // Waits until the owner unlocks, and other requests go on meanwhile.
+    thread::scope(|scope| -> io::Result<()> {
+        let waiter = scope.spawn(|| lock(&b, 150, 10, LOCKFILE_EXCLUSIVE_LOCK));
+        thread::sleep(Duration::from_millis(300));
+        ensure!(!waiter.is_finished(), "a conflicting lock did not wait");
+        a.seek_read(&mut [0; 16], 0)?;
+        unlock(&a, 100, 100)?;
+        waiter.join().expect("lock thread panicked")
+    })?;
+    code(a.seek_read(&mut buf, 150), busy, "read after the handover")?;
+    unlock(&b, 150, 10)?;
+
+    lock(&a, 0, 50, TRY)?;
+    lock(&b, 0, 50, TRY).at("second shared lock")?;
+    b.seek_read(&mut buf, 0)?;
+    code(b.seek_write(&buf, 0), busy, "write into a shared range")?;
+    // Closing a handle releases its locks.
+    drop(a);
+    unlock(&b, 0, 50)?;
+    lock(&b, 0, 50, LOCKFILE_EXCLUSIVE_LOCK | TRY).at("lock after close")?;
+    drop(b);
+    reopen(drive, &rel, &model, "locks")?;
+    added.insert(rel, Node::File(model));
+    println!("byte-range locks passed");
+    Ok(())
+}
+
+fn sharing(drive: &Mapping) -> io::Result<()> {
+    let rel = format!("{HOME}/shared.bin");
+    let path = on(drive, &rel);
+    drop(create_new(drive, &rel)?);
+    let busy = &[ERROR_SHARING_VIOLATION];
+    let alone = OpenOptions::new().read(true).share_mode(0).open(&path)?;
+    code(File::open(&path), busy, "open beside an exclusive handle")?;
+    fs::metadata(&path).at("attributes beside an exclusive handle")?;
+    drop(alone);
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)?;
+    let second = File::open(&path)?;
+    code(open_rw(&path), busy, "write beside a read-sharing handle")?;
+    code(fs::remove_file(&path), busy, "delete beside it")?;
+    drop((reader, second));
+    let writer = open_rw(&path)?;
+    let strict = || {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+    };
+    code(strict(), busy, "deny-write open beside a writer")?;
+    drop(writer);
+    drop(strict()?);
+    fs::remove_file(&path)?;
+    println!("share modes passed");
+    Ok(())
+}
+
+/// A mapped view, removed when dropped.
+struct Mapped(MEMORY_MAPPED_VIEW_ADDRESS, usize);
+
+impl Mapped {
+    fn new(file: &File, len: usize, write: bool) -> io::Result<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        let (page, access) = if write {
+            (PAGE_READWRITE, FILE_MAP_WRITE)
+        } else {
+            (PAGE_READONLY, FILE_MAP_READ)
+        };
+        // SAFETY: an open file. The view keeps the section alive on its own,
+        // and its length is what the section was created with.
+        unsafe {
+            let section = CreateFileMappingW(
+                file.as_raw_handle(),
+                ptr::null(),
+                page,
+                0,
+                len as u32,
+                ptr::null(),
+            );
+            if section.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let section = OwnedHandle::from_raw_handle(section);
+            let view = MapViewOfFile(section.as_raw_handle(), access, 0, 0, len);
+            if view.Value.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(view, len))
+        }
+    }
+
+    fn copy(&self) -> Vec<u8> {
+        // SAFETY: `len` readable bytes until the view is dropped. No other
+        // thread writes to it.
+        unsafe { std::slice::from_raw_parts(self.0.Value.cast(), self.1) }.to_vec()
+    }
+
+    fn put(&self, at: usize, data: &[u8]) {
+        assert!(at + data.len() <= self.1);
+        // SAFETY: inside the writable view, checked above.
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), self.0.Value.cast::<u8>().add(at), data.len())
+        }
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        // SAFETY: a live view.
+        win_ok(
+            unsafe { FlushViewOfFile(self.0.Value, 0) },
+            "FlushViewOfFile",
+        )
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `new` and not used afterwards.
+        unsafe { UnmapViewOfFile(self.0) };
+    }
+}
+
+fn mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    let rel = format!("{HOME}/mapped.bin");
+    let mut model = pattern(41, 100_001);
+    let mut file = create_new(drive, &rel)?;
+    file.write_all(&model)?;
+    let view = Mapped::new(&file, model.len(), true).at("map for writing")?;
+    same(&view.copy(), &model, "mapped contents")?;
+    view.put(70_000, b"through memory");
+    model[70_000..70_014].copy_from_slice(b"through memory");
+    view.flush()?;
+    file.sync_all()?;
+    reopen(drive, &rel, &model, "after FlushViewOfFile")?;
+    code(
+        file.set_len(10),
+        &[ERROR_USER_MAPPED_FILE],
+        "truncate a mapped file",
+    )?;
+    // Unmapping is enough for the open file to see the last changes.
+    view.put(0, b"unflushed");
+    model[..9].copy_from_slice(b"unflushed");
+    drop(view);
+    let mut back = vec![];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut back)?;
+    same(&back, &model, "read after unmapping")?;
+    // And a new view sees what was written to the file in between.
+    file.seek(SeekFrom::Start(5000))?;
+    file.write_all(b"through the file")?;
+    model[5000..5016].copy_from_slice(b"through the file");
+    let view = Mapped::new(&file, model.len(), true).at("map again")?;
+    same(&view.copy(), &model, "second mapping")?;
+    // The last dirty page is written after the handle is gone.
+    view.put(99_999, b"zz");
+    model[99_999..].copy_from_slice(b"zz");
+    drop(file);
+    drop(view);
+    reopen(drive, &rel, &model, "after unmapping")?;
+    // A section larger than the file extends it.
+    let file = open_rw(&on(drive, &rel))?;
+    let view = Mapped::new(&file, 120_000, true).at("map beyond the end")?;
+    model.resize(120_000, 0);
+    same(&view.copy(), &model, "extended mapping")?;
+    view.put(119_990, b"the end");
+    model[119_990..119_997].copy_from_slice(b"the end");
+    drop(view);
+    drop(file);
+    let file = File::open(on(drive, &rel))?;
+    let view = Mapped::new(&file, model.len(), false).at("map read-only")?;
+    same(&view.copy(), &model, "read-only mapping")?;
+    drop((view, file));
+    reopen(drive, &rel, &model, "mapped file")?;
+    added.insert(rel, Node::File(model));
+    println!("mapped files passed");
+    Ok(())
+}
+
+/// Programs run from the drive and cannot be changed or removed meanwhile.
+fn program(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    let rel = format!("{HOME}/whoami.exe");
+    let path = on(drive, &rel);
+    let source = Path::new(r"C:\Windows\System32\whoami.exe");
+    guard(drive, "copy a program")?;
+    fs::copy(source, &path).at("copy a program")?;
+    let image = fs::read(source)?;
+    let mut held = Command::new(&path)
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .at("start a program")?;
+    let write = code(
+        open_rw(&path),
+        &[ERROR_SHARING_VIOLATION],
+        "write to a running program",
+    );
+    let delete = code(
+        fs::remove_file(&path),
+        &[ERROR_ACCESS_DENIED],
+        "delete a running program",
+    );
+    held.kill()?;
+    held.wait()?;
+    write?;
+    delete?;
+    let out = Command::new(&path).output().at("run a program")?;
+    ensure!(
+        out.status.success() && out.stdout.contains(&b'\\'),
+        "{:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    reopen(drive, &rel, &image, "after running")?;
+    added.insert(rel, Node::File(image));
+    println!("running a program passed");
+    Ok(())
+}
+
+/// The ways editors replace a document with a finished draft.
+fn saves(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    let doc = format!("{HOME}/document.txt");
+    let draft = format!("{HOME}/~draft.tmp");
+    let backup = format!("{HOME}/document.bak");
+    let put = |rel: &str, data: &[u8]| -> io::Result<()> {
+        let mut file = create_new(drive, rel)?;
+        file.write_all(data)?;
+        file.sync_all()
+    };
+    let replace = |backup: Option<&str>| {
+        let backup = backup.map(|rel| wide(&on(drive, rel)));
+        // SAFETY: NUL-terminated paths, reserved arguments null.
+        win_ok(
+            unsafe {
+                ReplaceFileW(
+                    wide(&on(drive, &doc)).as_ptr(),
+                    wide(&on(drive, &draft)).as_ptr(),
+                    backup.as_ref().map_or(ptr::null(), |b| b.as_ptr()),
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            },
+            "ReplaceFileW",
+        )
+    };
+    put(&doc, b"first")?;
+    put(&draft, b"second")?;
+    replace(Some(&backup)).at("with a backup")?;
+    reopen(drive, &doc, b"second", "saved")?;
+    reopen(drive, &backup, b"first", "backup")?;
+    put(&draft, b"third")?;
+    replace(None).at("without a backup")?;
+    reopen(drive, &doc, b"third", "saved again")?;
+    ensure!(!on(drive, &draft).try_exists()?, "the draft is still there");
+    added.insert(doc, Node::File(b"third".to_vec()));
+    added.insert(backup, Node::File(b"first".to_vec()));
+    println!("atomic saves passed");
+    Ok(())
+}
+
+fn temporary(drive: &Mapping) -> io::Result<()> {
+    let path = drive.path(HOME).join("temporary.tmp");
+    guard(drive, "delete on close")?;
+    let mut file = OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&path)
+        .at("temporary file")?;
+    file.write_all(b"short-lived")?;
+    drop(file);
+    ensure!(!path.try_exists()?, "delete-on-close left the file");
+    println!("delete-on-close passed");
+    Ok(())
+}
+
+/// Several copies in both directions at once, then the same amount one after
+/// another for comparison.
+fn transfers(name: &str, drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    const JOBS: usize = 4;
+    const CHUNK: usize = 1024 * 1024;
+    let size = if name == "ext4" { CHUNK / 4 } else { 8 * CHUNK };
+    let data: Vec<_> = (0..JOBS).map(|i| pattern(50 + i as u64, size)).collect();
+    guard(drive, "simultaneous transfers")?;
+    let write = |rel: &str, data: &[u8]| -> io::Result<()> {
+        let mut file = File::create_new(on(drive, rel))?;
+        for part in data.chunks(CHUNK) {
+            file.write_all(part)?;
+        }
+        file.sync_all()
+    };
+    let rel = |i: usize| format!("{HOME}/transfer-{i}.bin");
+    let rate = |t: Duration| (JOBS * size) as f64 / t.as_secs_f64() / CHUNK as f64;
+
+    let started = Instant::now();
+    for (i, data) in data.iter().enumerate() {
+        write(&rel(i), data).at("one transfer")?;
+    }
+    let alone = started.elapsed();
+    for i in 0..JOBS {
+        fs::remove_file(on(drive, &rel(i)))?;
+    }
+    let all = |job: &(dyn Fn(usize) -> io::Result<()> + Sync)| -> io::Result<Duration> {
+        let ready = Barrier::new(JOBS);
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let jobs: Vec<_> = (0..JOBS)
+                .map(|i| {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        ready.wait();
+                        job(i)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .try_for_each(|j| j.join().expect("transfer panicked"))
+        })?;
+        Ok(started.elapsed())
+    };
+    let together = all(&|i| write(&rel(i), &data[i]))?;
+    let read = all(&|i| same(&fs::read(on(drive, &rel(i)))?, &data[i], rel(i)))?;
+    // Readers beside writers, each checking what it can know.
+    let mixed = all(&|i| {
+        let path = on(drive, &rel(i));
+        if i % 2 == 0 {
+            let file = open_rw(&path)?;
+            for (n, part) in data[i].chunks(65_536).enumerate() {
+                file.seek_write(part, n as u64 * 65_536)?;
+            }
+            Ok(())
+        } else {
+            same(&fs::read(path)?, &data[i], "read beside writers")
+        }
+    })?;
+    println!(
+        "{name}: {JOBS} files of {size} bytes, MiB/s: {:.0} written in turn, {:.0} written at once, {:.0} read at once, {:.0} mixed",
+        rate(alone),
+        rate(together),
+        rate(read),
+        rate(mixed)
+    );
+    for (i, data) in data.into_iter().enumerate() {
+        reopen(drive, &rel(i), &data, "transfer")?;
+        added.insert(rel(i), Node::File(data));
+    }
+    Ok(())
+}

@@ -20,7 +20,7 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     num::NonZeroU64,
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -30,12 +30,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE},
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::{
-        DefineDosDeviceW, GetLogicalDrives, QueryDosDeviceW, DDD_EXACT_MATCH_ON_REMOVE,
-        DDD_NO_BROADCAST_SYSTEM, DDD_RAW_TARGET_PATH, DDD_REMOVE_DEFINITION, DELETE,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+        GetLogicalDrives, QueryDosDeviceW, DELETE, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_DELETE_ON_CLOSE,
     },
+    System::IO::DeviceIoControl,
 };
 
 /// The NT path of the lab view: one leading backslash, one separator.
@@ -52,21 +52,27 @@ pub fn run() -> io::Result<()> {
     disconnect_checks()
 }
 
-// Leave an open directory and an unanswered open request across service loss.
-// No fixture is needed. The root is local, every child needs a service reply.
+// Leave open directories and unanswered requests across service loss.
 fn disconnect_checks() -> io::Result<()> {
-    use nixmount_protocol::broker::{LAB_POST, LAB_TAKE};
+    use nixmount_protocol::broker::{LAB_POST, LAB_TAKE, SLOTS};
     use std::time::Instant;
+    use windows_sys::Win32::Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_SEM_TIMEOUT};
 
-    let mut owner = LabDevice::open()?;
-    let bind = |device: &mut LabDevice| -> io::Result<Vec<u8>> {
+    let (name, compressed) = FIXTURES[0];
+    let bind = || -> io::Result<(LabDevice, Vec<u8>, Session)> {
+        let mut device = LabDevice::open()?;
         let id = device.call(LAB_BIND, &VERSION.to_le_bytes())?;
-        assert_eq!(id.len(), 8);
         assert_eq!(device.call(LAB_POST, &[1]), Err(Refusal::Denied));
         assert_eq!(device.call(LAB_TAKE, &[1]), Err(Refusal::Denied));
-        Ok(id)
+        let session = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+        let session = NonZeroU64::new(session).unwrap();
+        Ok((
+            device,
+            id,
+            Session::new(fixture(name, compressed)?, session, false),
+        ))
     };
-    let mut id = bind(&mut owner)?;
+    let probe = |link: &mut LabDevice, session: &[u8]| link.call_with(LAB_QUIESCE, session, 0);
     let drive = Mapping::new()?;
     let open_root = || {
         fs::OpenOptions::new()
@@ -74,69 +80,98 @@ fn disconnect_checks() -> io::Result<()> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(drive.root())
     };
-    let handles = (0..64)
-        .map(|_| open_root())
-        .collect::<io::Result<Vec<_>>>()?;
-    assert_eq!(
-        open_root().unwrap_err().raw_os_error(),
-        Some(windows_sys::Win32::Foundation::ERROR_TOO_MANY_OPEN_FILES as i32)
-    );
-    drop(handles);
-    println!("64-handle limit and cleanup passed");
-    let probe = |link: &mut LabDevice, session: &[u8]| link.call_with(LAB_QUIESCE, session, 0);
+    let (mut owner, mut id, mut service) = bind()?;
     assert_eq!(probe(&mut LabDevice::open()?, &id), Err(Refusal::Denied));
     assert_eq!(probe(&mut owner, &[0; 8]), Err(Refusal::Invalid));
     assert_eq!(probe(&mut owner, &id[..7]), Err(Refusal::Invalid));
-    let held = open_root()?;
+    // Serves whatever a client does on another thread, then stops answering.
+    fn serving<T: Send>(
+        link: &LabDevice,
+        id: &[u8],
+        service: &Session,
+        client: impl FnOnce() -> T + Send,
+    ) -> T {
+        thread::scope(|scope| {
+            let client = scope.spawn(client);
+            let (mut request, mut response) = ([0; FRAME], [0; FRAME]);
+            while !client.is_finished() {
+                match link.exchange(LAB_WAIT, id, &mut request) {
+                    Ok(frame) => {
+                        let reply = service.serve(frame, &mut response).unwrap();
+                        link.exchange(ANSWER, reply, &mut []).unwrap();
+                    }
+                    Err(e) => assert_eq!(e, Refusal::Busy),
+                }
+            }
+            client.join().unwrap()
+        })
+    }
+    let handles = serving(&owner, &id, &service, || {
+        (0..500)
+            .map(|_| open_root())
+            .collect::<io::Result<Vec<_>>>()
+    })?;
     assert_eq!(probe(&mut owner, &id), Err(Refusal::Busy));
-    assert!(held.metadata()?.is_dir());
-    drop(held);
+    serving(&owner, &id, &service, move || drop(handles));
+    println!("500 open handles and their cleanup passed");
     for stall in [false, true] {
         drive.verify()?;
-        let root = open_root()?;
-        assert!(root.metadata()?.is_dir());
-        let child = drive.path("hello.txt");
+        let root = serving(&owner, &id, &service, || -> io::Result<_> {
+            let root = open_root()?;
+            assert!(root.metadata()?.is_dir());
+            Ok(root)
+        })?;
+        // More requests than the driver has slots, so some are still queued.
         let start = Instant::now();
-        let open = thread::spawn(move || fs::File::open(child));
-        loop {
-            match owner.call(FETCH, &id) {
-                Ok(_) => break,
-                Err(Refusal::Busy) if start.elapsed() < Duration::from_secs(3) => {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                other => return Err(io::Error::other(format!("waiting for open: {other:?}"))),
+        let opens: Vec<_> = (0..SLOTS * 2 + 8)
+            .map(|_| {
+                let child = drive.path("hello.txt");
+                thread::spawn(move || fs::File::open(child))
+            })
+            .collect();
+        let mut fetched = 0;
+        while fetched < SLOTS {
+            match owner.call(LAB_WAIT, &id) {
+                Ok(_) => fetched += 1,
+                Err(Refusal::Busy) if start.elapsed() < Duration::from_secs(5) => {}
+                other => return Err(io::Error::other(format!("waiting for opens: {other:?}"))),
             }
         }
-        // No slot has been published yet. The pending lookup alone must block dismount.
         assert_eq!(probe(&mut owner, &id), Err(Refusal::Busy));
-        let error = if stall {
-            let result = open.join().unwrap().unwrap_err();
-            assert_eq!(owner.call(FETCH, &id), Err(Refusal::Denied));
-            drop(owner);
-            result
-        } else {
-            drop(owner);
-            open.join().unwrap().unwrap_err()
-        };
-        use windows_sys::Win32::Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_SEM_TIMEOUT};
-        let expected = if stall {
-            ERROR_SEM_TIMEOUT
-        } else {
-            ERROR_DEVICE_NOT_CONNECTED
-        };
-        assert_eq!(error.raw_os_error(), Some(expected as i32));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        let mut old = Some(owner);
+        if !stall {
+            drop(old.take());
+        }
+        let errors: Vec<_> = opens
+            .into_iter()
+            .map(|open| open.join().unwrap().unwrap_err().raw_os_error().unwrap() as u32)
+            .collect();
+        let took = start.elapsed();
+        if let Some(old) = &mut old {
+            assert_eq!(old.call(FETCH, &id), Err(Refusal::Denied));
+            assert!(errors.contains(&ERROR_SEM_TIMEOUT));
+        }
+        drop(old);
+        let limit = if stall { 40 } else { 5 };
+        assert!(took < Duration::from_secs(limit), "{took:?}");
+        for error in &errors {
+            assert!(
+                *error == ERROR_DEVICE_NOT_CONNECTED || (stall && *error == ERROR_SEM_TIMEOUT),
+                "{error}"
+            );
+        }
         println!(
-            "pending open failed after {:?} (stall={stall}): {error}",
-            start.elapsed()
+            "{} pending opens failed after {took:?} (stall={stall})",
+            errors.len()
         );
         assert!(fs::File::open(drive.path("hello.txt")).is_err());
-        owner = LabDevice::open()?;
-        let fresh = bind(&mut owner)?;
-        assert_ne!(id, fresh);
-        assert_eq!(owner.call(FETCH, &id), Err(Refusal::Invalid));
+        let (fresh, fresh_id, fresh_service) = bind()?;
+        assert_ne!(id, fresh_id);
         assert!(root.metadata().is_err(), "old handle survived reconnect");
-        id = fresh;
+        (owner, service) = (fresh, fresh_service);
+        assert_eq!(owner.call(FETCH, &id), Err(Refusal::Invalid));
+        id = fresh_id;
+        drop(root);
     }
     probe(&mut owner, &id)?;
     probe(&mut owner, &id)?;
@@ -172,14 +207,9 @@ pub(super) fn check(
     writable: bool,
     checks: impl FnOnce(&Mapping) -> io::Result<()>,
 ) -> io::Result<usize> {
-    managed(
-        fs,
-        writable,
-        None,
-        None,
-        |_| {},
-        |drive, _, _| checks(drive),
-    )
+    managed(fs, writable, None, None, &|_| {}, |drive, _, _| {
+        checks(drive)
+    })
 }
 
 pub(super) struct Control {
@@ -203,23 +233,9 @@ impl Control {
         }
     }
 
-    pub(super) fn seal(&mut self, drive: &Mapping) -> io::Result<bool> {
-        if self.sealed || self.try_seal()? {
-            return Ok(true);
-        }
-        // A slow flush can leave cleanup deferred until the next passive
-        // dispatch. With no further application I/O the view would stay busy
-        // forever. A read-only root open drives that cleanup while the worker
-        // can still reply. Even a refused open is only a hint: the second
-        // kernel check alone determines whether the session can detach.
-        drive.verify()?;
-        drop(
-            fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .open(drive.root()),
-        );
-        self.try_seal()
+    /// Succeeds once no file is open any more. The workers must keep running.
+    pub(super) fn seal(&mut self) -> io::Result<bool> {
+        Ok(self.sealed || self.try_seal()?)
     }
 }
 
@@ -228,7 +244,7 @@ pub(super) fn managed(
     writable: bool,
     preferred: Option<char>,
     writer: Option<u64>,
-    before_reply: impl FnMut(&[u8]) + Send,
+    before_reply: &(dyn Fn(&[u8]) + Sync),
     checks: impl FnOnce(&Mapping, &mut Control, &AtomicBool) -> io::Result<()>,
 ) -> io::Result<usize> {
     let stop = AtomicBool::new(false);
@@ -249,8 +265,14 @@ pub(super) fn managed(
             println!("mapped {} to {TARGET}", drive.root().display());
             checks(&drive, &mut control, &stop)?;
             drive.verify()?;
-            if !control.seal(&drive)? {
-                return Err(io::Error::other("view busy at shutdown"));
+            // Windows can close a file object a moment after its last handle,
+            // for example while a virus scanner still holds a reference.
+            let patience = std::time::Instant::now() + Duration::from_secs(10);
+            while !control.seal()? {
+                if std::time::Instant::now() > patience {
+                    return Err(io::Error::other("view busy at shutdown"));
+                }
+                thread::sleep(Duration::from_millis(50));
             }
             drive.remove()
         })();
@@ -259,6 +281,9 @@ pub(super) fn managed(
         served
     })
 }
+
+/// Requests answered at the same time.
+const WORKERS: usize = 8;
 
 /// Binds the view, then answers every request the driver supplies until
 /// stopped. A protocol error ends the service. The session is cancelled, then
@@ -270,7 +295,7 @@ fn serve(
     writer: Option<u64>,
     stop: &AtomicBool,
     bound: mpsc::Sender<io::Result<Control>>,
-    mut before_reply: impl FnMut(&[u8]),
+    before_reply: &(dyn Fn(&[u8]) + Sync),
 ) -> io::Result<usize> {
     let bind = || -> io::Result<_> {
         if fs.info().read_only == writable {
@@ -307,7 +332,7 @@ fn serve(
         }
     };
     let id = session.to_le_bytes();
-    let mut service = Session::new(
+    let service = Session::new(
         fs,
         NonZeroU64::new(session).ok_or(io::Error::other("session 0"))?,
         writable,
@@ -319,42 +344,56 @@ fn serve(
         session,
         sealed: false,
     }));
-    let mut request = [0; FRAME];
-    let mut response = [0; FRAME];
-    let mut served = 0;
-    // LAB_WAIT idles in the driver for a short bounded time. Busy means
-    // nothing arrived, so the stop flag is due for a look.
-    let result = loop {
-        match link.exchange(LAB_WAIT, &id, &mut request) {
-            Ok(frame) => {
-                let reply = if writable {
-                    service.serve_lab_write(frame, &mut response)
-                } else {
-                    service.serve_read_only(frame, &mut response)
-                };
-                let reply = match reply {
-                    Ok(reply) => reply,
-                    Err(e) => {
-                        break Err(io::Error::other(format!(
-                            "serve request {}: {e:?}",
-                            served + 1
-                        )))
-                    }
-                };
-                before_reply(frame);
-                if let Err(e) = link.exchange(ANSWER, reply, &mut []) {
-                    break Err(io::Error::other(format!(
-                        "answer request {}: {e:?}",
-                        served + 1
-                    )));
+    let answer = || -> io::Result<usize> {
+        // One failed thread stops the others.
+        let mut request = [0; FRAME];
+        let mut response = [0; FRAME];
+        let mut served = 0;
+        // LAB_WAIT idles in the driver for a short bounded time. Busy means
+        // nothing arrived, so the stop flag is due for a look.
+        loop {
+            match link.exchange(LAB_WAIT, &id, &mut request) {
+                Ok(frame) => {
+                    let reply = service
+                        .serve(frame, &mut response)
+                        .map_err(|e| io::Error::other(format!("serve: {e:?}")))?;
+                    before_reply(frame);
+                    link.exchange(ANSWER, reply, &mut [])
+                        .map_err(|e| io::Error::other(format!("answer: {e:?}")))?;
+                    served += 1;
                 }
-                served += 1;
+                Err(Refusal::Busy) if stop.load(Ordering::Acquire) => return Ok(served),
+                Err(Refusal::Busy) => {}
+                Err(e) => return Err(io::Error::other(format!("LAB_WAIT: {e:?}"))),
             }
-            Err(Refusal::Busy) if stop.load(Ordering::Acquire) => break Ok(served),
-            Err(Refusal::Busy) => {}
-            Err(e) => break Err(io::Error::other(format!("LAB_WAIT: {e:?}"))),
         }
     };
+    let result = thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let result = answer();
+                    if result.is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    result
+                })
+            })
+            .collect();
+        scope.spawn(|| {
+            let mut ticks = 0;
+            while !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(100));
+                ticks += 1;
+                if ticks % 10 == 0 {
+                    service.tick();
+                }
+            }
+        });
+        workers.into_iter().try_fold(0, |all, worker| {
+            Ok::<_, io::Error>(all + worker.join().expect("worker panicked")?)
+        })
+    });
     // The final unmount, and a writable engine's last write.
     let detached = service
         .detach()
@@ -392,8 +431,79 @@ fn targets(name: &str) -> io::Result<Vec<String>> {
         .collect())
 }
 
-/// A drive letter defined for the lab view alone. Dropping it removes exactly
-/// this definition.
+/// The volume name that Windows gives every disk volume. There is one lab
+/// volume, so its name is fixed.
+const VOLUME: &str = "Volume{4e69784d-6f75-4e74-8c61-620000000001}";
+const CREATE_POINT: u32 = 0x6d_c000;
+const DELETE_POINTS: u32 = 0x6d_c004;
+const VOLUME_ARRIVAL: u32 = 0x6d_402c;
+
+/// The mount manager owns drive letters. Going through it, rather than only
+/// defining a DOS name, lets Windows find the letter of an open file.
+fn mount_manager(code: u32, input: &[u8]) -> io::Result<()> {
+    let manager = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\MountPointManager")?;
+    let mut out = [0u32; 1024];
+    let mut n = 0;
+    // SAFETY: synchronous handle, both buffers outlive the call.
+    let ok = unsafe {
+        DeviceIoControl(
+            manager.as_raw_handle(),
+            code,
+            input.as_ptr().cast(),
+            input.len() as u32,
+            out.as_mut_ptr().cast(),
+            size_of_val(&out) as u32,
+            &mut n,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn utf16(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// MOUNTMGR_CREATE_POINT_INPUT.
+fn create_point(link: &str) -> io::Result<()> {
+    let (link, device) = (utf16(link), utf16(TARGET));
+    let mut input = vec![];
+    for field in [8, link.len(), 8 + link.len(), device.len()] {
+        input.extend((field as u16).to_le_bytes());
+    }
+    input.extend(link);
+    input.extend(device);
+    mount_manager(CREATE_POINT, &input)
+}
+
+/// Every name of the lab volume, including any that a killed worker left. A
+/// name holds the volume device, so the driver cannot unload before this.
+/// MOUNTMGR_MOUNT_POINT with only the unique identifier filled in, which
+/// works even when the device itself is already gone.
+fn delete_points() -> io::Result<()> {
+    let id = utf16(TARGET);
+    let mut input = vec![0; 24];
+    input[8..12].copy_from_slice(&24u32.to_le_bytes());
+    input[12..14].copy_from_slice(&(id.len() as u16).to_le_bytes());
+    input.extend(id);
+    loop {
+        match mount_manager(DELETE_POINTS, &input) {
+            // The device is gone: one name was deleted, there may be more.
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {}
+            // The mount manager does not know the volume.
+            Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(()),
+            result => return result,
+        }
+    }
+}
+
+/// A drive letter for the lab view alone. Dropping it removes it again.
 pub(super) struct Mapping {
     letter: char,
     active: bool,
@@ -405,6 +515,8 @@ impl Mapping {
     }
 
     fn preferred(preferred: Option<char>) -> io::Result<Self> {
+        // The caller holds the only session, so nothing uses these names.
+        delete_points()?;
         // SAFETY: no arguments.
         let used = unsafe { GetLogicalDrives() };
         if used == 0 {
@@ -418,25 +530,23 @@ impl Mapping {
             if used & (1 << (letter as u32 - 'A' as u32)) != 0 || !targets(&name)?.is_empty() {
                 continue;
             }
-            let (device, target) = (wide(&name), wide(TARGET));
-            // SAFETY: NUL-terminated strings.
-            if unsafe {
-                DefineDosDeviceW(
-                    DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
-                    device.as_ptr(),
-                    target.as_ptr(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
             let mapping = Self {
                 letter,
                 active: true,
             };
-            // Another definition stacked beneath ours means the letter was
-            // taken meanwhile: removing only ours restores it.
+            // Named before it arrives, so that it is not given another letter.
+            create_point(&format!(r"\DosDevices\{name}"))?;
+            create_point(&format!(r"\??\{VOLUME}"))?;
+            let device = utf16(TARGET);
+            let mut arrival = (device.len() as u16).to_le_bytes().to_vec();
+            arrival.extend(device);
+            mount_manager(VOLUME_ARRIVAL, &arrival)?;
             mapping.verify()?;
+            for other in ('A'..='Z').filter(|other| *other != letter) {
+                if targets(&format!("{other}:"))?.iter().any(|t| t == TARGET) {
+                    return Err(io::Error::other(format!("also mapped to {other}:")));
+                }
+            }
             return Ok(mapping);
         }
         Err(io::Error::new(
@@ -472,21 +582,7 @@ impl Mapping {
         if !self.active {
             return Ok(());
         }
-        let (device, target) = (wide(&self.name()), wide(TARGET));
-        // SAFETY: NUL-terminated strings naming the exact definition we added.
-        let ok = unsafe {
-            DefineDosDeviceW(
-                DDD_RAW_TARGET_PATH
-                    | DDD_REMOVE_DEFINITION
-                    | DDD_EXACT_MATCH_ON_REMOVE
-                    | DDD_NO_BROADCAST_SYSTEM,
-                device.as_ptr(),
-                target.as_ptr(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        delete_points()?;
         self.active = false;
         if targets(&self.name())?.iter().any(|target| target == TARGET) {
             return Err(io::Error::other("lab mapping still present after removal"));
@@ -543,7 +639,7 @@ fn names(dir: &Path) -> io::Result<Vec<(String, fs::FileType)>> {
 
 fn listing(drive: &Mapping) -> io::Result<()> {
     use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW},
     };
     // The Shell probes individual children through a directory search.
@@ -693,12 +789,8 @@ fn refusals(drive: &Mapping) -> io::Result<()> {
             "{rest}"
         );
     }
-    for rest in [
-        "HELLO.TXT",
-        "Hello.txt",
-        "h\u{e9}llo.txt",
-        "hello.txt:stream",
-    ] {
+    assert_eq!(fs::read(drive.path("HELLO.TXT"))?, HELLO);
+    for rest in ["h\u{e9}llo.txt", "hello.txt:stream"] {
         match fs::File::open(drive.path(rest)) {
             Ok(_) => panic!("unsupported path {rest} opened"),
             Err(e) => println!("open of {rest} refused: {e}"),

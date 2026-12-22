@@ -1,7 +1,7 @@
 use nixmount_protocol::{
-    broker::{Broker, Error::*, ANSWER, CANCEL, CONNECT, FETCH, LAB_POST, LAB_TAKE},
-    reply::{Expected, Status, FRAME, HEADER, MAX_ENTRIES, MAX_READ},
-    request::{Op, Request, ROOT},
+    broker::{Broker, Error::*, ANSWER, CANCEL, CONNECT, FETCH, LAB_POST, LAB_TAKE, SLOTS},
+    reply::{Expected, FileInfo, Status, FILE, FRAME, HEADER, MAX_READ, OPENED},
+    request::{ListArgs, Op, OpenArgs, Request, OPEN, READ_DATA, ROOT, WRITE_DATA},
     VERSION,
 };
 
@@ -12,6 +12,26 @@ fn connect(q: &mut Broker, owner: usize) -> u64 {
             .try_into()
             .unwrap(),
     )
+}
+
+const READ_ONLY: OpenArgs = OpenArgs {
+    rights: READ_DATA,
+    attributes: 0,
+    share: 7,
+    disposition: OPEN,
+    flags: 0,
+};
+
+fn read(session: u64, sequence: u64) -> Request<'static> {
+    Request {
+        op: Op::Read,
+        session,
+        sequence,
+        handle: 2,
+        offset: 0,
+        length: 3,
+        data: &[],
+    }
 }
 
 fn request(op: Op, session: u64, length: u32) -> Vec<u8> {
@@ -70,8 +90,54 @@ fn only_the_control_file_can_exchange_and_only_once() {
     assert_eq!(q.take(session, 2, FRAME), Err(Stale));
     assert_eq!(q.take(session, 1, reply.len() - 1), Err(Short));
     assert_eq!(q.take(session, 1, FRAME).unwrap(), reply);
-    assert_eq!(q.take(session, 1, FRAME), Err(Busy));
+    assert_eq!(q.take(session, 1, FRAME), Err(Stale));
     assert_eq!(q.post(&r), Err(Stale));
+}
+
+#[test]
+fn many_requests_are_delivered_in_order_and_answered_in_any_order() {
+    let mut q = Broker::new();
+    let session = connect(&mut q, 1);
+    let id = session.to_le_bytes();
+    // Slots fill in an order unrelated to their index.
+    for n in 0..SLOTS {
+        let slot = (n * 5 + 3) % SLOTS;
+        q.post_view(slot, &read(session, n as u64 + 1), true)
+            .unwrap();
+        assert_eq!(q.slot_of(n as u64 + 1), Some(slot));
+    }
+    for slot in 0..SLOTS {
+        let next = read(session, SLOTS as u64 + 1);
+        assert_eq!(q.post_view(slot, &next, true).unwrap_err(), Busy);
+    }
+    let mut frames = vec![];
+    for n in 1..=SLOTS as u64 {
+        let frame = q.control(1, FETCH, &id, FRAME).unwrap().to_vec();
+        assert_eq!(Request::decode(&frame).unwrap().sequence, n);
+        frames.push(frame);
+    }
+    assert_eq!(q.control(1, FETCH, &id, FRAME), Err(Busy));
+    for (n, frame) in frames.iter().enumerate().rev() {
+        let reply = response(frame, Status::Ok, 0, &[n as u8; 3]);
+        assert_eq!(q.take(session, n as u64 + 1, FRAME), Err(Busy));
+        q.control(1, ANSWER, &reply, 0).unwrap();
+        // Later requests are still waiting, yet this one can finish and its
+        // slot can carry new work.
+        assert_eq!(q.take(session, n as u64 + 1, FRAME).unwrap(), reply);
+        assert_eq!(q.slot_of(n as u64 + 1), None);
+    }
+    assert_eq!(q.next_sequence(), SLOTS as u64 + 1);
+    // An answer for a finished request cannot reach the slot's next user.
+    let slot = 3;
+    q.post_view(slot, &read(session, q.next_sequence()), true)
+        .unwrap();
+    q.control(1, FETCH, &id, FRAME).unwrap();
+    let old = response(&frames[0], Status::Ok, 0, b"old");
+    assert_eq!(q.control(1, ANSWER, &old, 0), Err(Invalid));
+    q.cleanup(1);
+    for n in 1..=SLOTS as u64 + 1 {
+        assert_eq!(q.take(session, n, FRAME), Err(Stale));
+    }
 }
 
 #[test]
@@ -147,25 +213,24 @@ fn malformed_replies_cannot_complete_or_replace_pending_work() {
 fn reject_every_mutator_before_consuming_a_sequence_number() {
     let mut q = Broker::new();
     let session = connect(&mut q, 1);
-    for op in [
-        Op::Create,
-        Op::Mkdir,
-        Op::Remove,
-        Op::Rename,
-        Op::Write,
-        Op::Truncate,
-        Op::Flush,
+    let writable = OpenArgs {
+        rights: WRITE_DATA,
+        ..READ_ONLY
+    };
+    for (op, data, offset) in [
+        (Op::Open, &b"a\0"[..], writable.pack()),
+        (Op::Write, b"a", 0),
+        (Op::Truncate, b"", 0),
+        (Op::Flush, b"", 0),
+        (Op::Move, b"a\0", 0),
+        (Op::Disposition, b"", 1),
+        (Op::SetInfo, &[0; 28], 0),
     ] {
-        let (data, offset): (&[u8], u64) = match op {
-            Op::Truncate | Op::Flush => (&[], 0),
-            Op::Rename => (b"a\0b", ROOT),
-            _ => (b"a", 0),
-        };
         let r = Request {
             op,
             session,
             sequence: 1,
-            handle: ROOT,
+            handle: 2,
             offset,
             length: data.len() as u32,
             data,
@@ -178,10 +243,6 @@ fn reject_every_mutator_before_consuming_a_sequence_number() {
         q.post(&request(Op::Read, session, MAX_READ as u32 + 1)),
         Err(Unsupported)
     );
-    assert_eq!(
-        q.post(&request(Op::List, session, MAX_ENTRIES as u32 + 1)),
-        Err(Unsupported)
-    );
     let r = request(Op::Read, session, MAX_READ as u32);
     q.post(&r).unwrap();
     q.control(1, FETCH, &session.to_le_bytes(), FRAME).unwrap();
@@ -191,37 +252,56 @@ fn reject_every_mutator_before_consuming_a_sequence_number() {
 }
 
 #[test]
-fn reject_bad_names_kinds_truncated_pages_and_unusable_handles() {
-    let r = request(Op::List, 2, 1);
-    let page = Expected::for_request(&Request::decode(&r).unwrap()).unwrap();
-    for data in [
-        b"\x01\x02..".as_slice(),
-        b"\x02\x01/",
-        b"\x01\x00",
-        b"\x01\x02x",
-        b"\x05\x01x",
-        b"\x01\x01x\x01\x01y",
-        b"",
-    ] {
-        assert!(page.decode(&response(&r, Status::Ok, 2, data)).is_none());
-    }
-    assert!(page
-        .decode(&response(&r, Status::Ok, 2, b"\x01\x01a"))
-        .is_some());
+fn replies_cannot_exceed_the_buffer_or_name_an_unusable_handle() {
     let mut buf = [0; FRAME];
-    let req = Request {
-        op: Op::Open,
+    let mut req = Request {
+        op: Op::List,
         session: 1,
         sequence: 1,
         handle: ROOT,
-        offset: 0,
-        length: 1,
-        data: b"a",
+        offset: ListArgs {
+            class: 3,
+            restart: true,
+            single: false,
+            capacity: 100,
+        }
+        .pack(),
+        length: 2,
+        data: b"*\0",
     };
     let size = req.encode(&mut buf).unwrap();
-    for value in [0, ROOT] {
-        let bad = response(&buf[..size], Status::Ok, value, b"");
-        assert!(Expected::for_request(&req).unwrap().decode(&bad).is_none());
+    let page = Expected::for_request(&req).unwrap();
+    for (len, good) in [(0, false), (1, true), (100, true), (101, false)] {
+        let reply = response(&buf[..size], Status::Ok, 0, &vec![0; len]);
+        assert_eq!(page.decode(&reply).is_some(), good, "{len}");
+    }
+    req.op = Op::Open;
+    req.offset = READ_ONLY.pack();
+    let size = req.encode(&mut buf).unwrap();
+    let open = Expected::for_request(&req).unwrap();
+    let mut payload = vec![OPENED, 0, 0, 0, 0, 0, 0, 0];
+    payload.extend(info().encode());
+    for (value, good) in [(0, false), (ROOT, false), (2, true)] {
+        let reply = response(&buf[..size], Status::Ok, value, &payload);
+        assert_eq!(open.decode(&reply).is_some(), good);
+    }
+    for (index, bad) in [(0, 0), (0, 3), (1, 1), (8, 3)] {
+        let mut payload = payload.clone();
+        payload[index] = bad;
+        let reply = response(&buf[..size], Status::Ok, 2, &payload);
+        assert!(open.decode(&reply).is_none(), "{index}");
+    }
+}
+
+fn info() -> FileInfo {
+    FileInfo {
+        kind: FILE,
+        read_only: true,
+        links: 2,
+        object: 3,
+        size: 17,
+        allocated: 4096,
+        times: [4, 5, 6, 7],
     }
 }
 
@@ -255,6 +335,13 @@ fn multi_frame_write_bounds_and_permissions() {
         }
         .encode(&mut frame)
         .is_none());
+        if valid {
+            let append = Request {
+                offset: nixmount_protocol::request::APPEND,
+                ..start
+            };
+            assert!(append.encode(&mut frame).is_some());
+        }
         for r in [
             start,
             Request {
@@ -287,7 +374,8 @@ fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
     let mut frame = [0; FRAME];
     assert_eq!(write.encode(&mut frame), Some(FRAME));
     assert_eq!(q.control(7, LAB_POST, &frame, 0), Err(Unsupported));
-    assert_eq!(q.post_view(&write, false).unwrap_err(), Unsupported);
+    assert_eq!(q.post_view(0, &write, false).unwrap_err(), Unsupported);
+    assert_eq!(q.post_view(SLOTS, &write, true).unwrap_err(), Invalid);
     for bad in [
         Request {
             handle: ROOT,
@@ -311,9 +399,9 @@ fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
             ..write
         },
     ] {
-        assert!(q.post_view(&bad, true).is_err());
+        assert!(q.post_view(0, &bad, true).is_err());
     }
-    let expected = q.post_view(&write, true).unwrap();
+    let expected = q.post_view(0, &write, true).unwrap();
     assert_eq!(
         q.control(7, FETCH, &session.to_le_bytes(), FRAME).unwrap(),
         frame
@@ -322,7 +410,8 @@ fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
     for (status, value, len) in [
         (Status::Ok, 0, HEADER),
         (Status::Ok, 1, HEADER),
-        (Status::Ok, MAX_WRITE as u64 + 1, HEADER),
+        (Status::Ok, MAX_WRITE as u64 - 1, HEADER),
+        (Status::Ok, i64::MAX as u64 + 1, HEADER),
         (Status::Ok, 1, HEADER + 1),
         (Status::Io, 1, HEADER),
     ] {
@@ -340,9 +429,9 @@ fn only_view_producer_can_post_writes_and_only_for_the_bound_session() {
             .value,
         MAX_WRITE as u64
     );
-    assert_eq!(q.post_view(&write, true).unwrap_err(), Stale);
+    assert_eq!(q.post_view(0, &write, true).unwrap_err(), Stale);
     q.cleanup(7);
-    assert_eq!(q.post_view(&write, true).unwrap_err(), Denied);
+    assert_eq!(q.post_view(0, &write, true).unwrap_err(), Denied);
 }
 
 #[test]
@@ -356,8 +445,8 @@ fn namespace_changes_require_writable_view_and_open_nonroot_handle() {
         op: Op::Move,
         handle: 2,
         offset: ROOT,
-        length: 3,
-        data: b"new",
+        length: 6,
+        data: b"n\0e\0w\0",
     };
     let delete = Request {
         op: Op::Disposition,
@@ -376,22 +465,14 @@ fn namespace_changes_require_writable_view_and_open_nonroot_handle() {
     ] {
         let len = r.encode(&mut frame).unwrap();
         assert_eq!(q.control(1, LAB_POST, &frame[..len], 0), Err(Unsupported));
-        assert_eq!(q.post_view(&r, false).unwrap_err(), Unsupported);
-        assert!(q.post_view(&Request { handle: ROOT, ..r }, true).is_err());
-    }
-    for name in [b"CON", b"x:y", b"x/y", b"x. "] {
+        assert_eq!(q.post_view(0, &r, false).unwrap_err(), Unsupported);
         assert!(q
-            .post_view(
-                &Request {
-                    data: name,
-                    ..rename
-                },
-                true
-            )
+            .post_view(0, &Request { handle: ROOT, ..r }, true)
             .is_err());
     }
     assert!(q
         .post_view(
+            0,
             &Request {
                 offset: 2,
                 ..delete
@@ -399,25 +480,18 @@ fn namespace_changes_require_writable_view_and_open_nonroot_handle() {
             true
         )
         .is_err());
-    assert!(q.post_view(&delete, true).is_ok());
+    assert!(q.post_view(0, &delete, true).is_ok());
 }
 
 #[test]
 fn view_metadata_is_exact_and_rejects_unusable_identity() {
-    use nixmount_protocol::reply::{FileInfo, FILE};
-    let info = FileInfo {
-        kind: FILE,
-        links: 2,
-        object: 3,
-        allocated: 4096,
-        times: [4, 5, 6, 7],
-    };
+    let info = info();
     let good = info.encode();
     assert_eq!(FileInfo::decode(&good), Some(info));
     for i in 0..good.len() {
         assert!(FileInfo::decode(&good[..i]).is_none());
     }
-    for i in [0, 1, 8, 23, 31, 39, 47, 55] {
+    for i in [0, 1, 2, 8, 23, 31, 39, 47, 55, 63] {
         let mut bad = good;
         bad[i] = if i == 8 { 0 } else { 0xff };
         assert!(FileInfo::decode(&bad).is_none());

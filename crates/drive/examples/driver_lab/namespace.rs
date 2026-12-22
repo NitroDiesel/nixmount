@@ -16,7 +16,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION,
+    },
     Storage::FileSystem::{MoveFileExW, FILE_SHARE_READ},
 };
 
@@ -225,8 +227,15 @@ impl Ns<'_> {
     fn rename_file(&mut self) -> io::Result<()> {
         let (a, b) = (self.rel("name-a.txt"), self.rel("name-b.txt"));
         self.file(&a, RENAMED)?;
+        // Both spellings open the same file, so only a listing tells them apart.
         let mixed = self.rel("NAME-A.txt");
-        self.rename(&a, &mixed, "case-only rename")?;
+        let step = "case-only rename";
+        fs::rename(self.guarded(&a, step)?, self.at(&mixed)?).at(step)?;
+        let node = self.added.remove(&a).expect("just created");
+        self.added.insert(mixed.clone(), node);
+        self.touched.insert(mixed.clone());
+        self.listing(&self.root.clone())?;
+        reopen(self.drive, &a, RENAMED, step)?;
         self.rename(&mixed, &b, "rename a file")?;
         self.file(&a, REUSED)?;
         self.holds(&b, "after reusing the old name")?;
@@ -430,17 +439,18 @@ impl Ns<'_> {
         held.read_to_end(&mut back).at("read the held handle")?;
         same(&back, SHARED, "shared.txt on the held handle")?;
         drop(held);
-        // Even a compatible reader must survive until true unlink-while-open
-        // support is available. The worker must reject the mark itself.
-        let compatible = fs::File::open(self.at(&rel)?)?;
-        refused(
-            fs::remove_file(self.guarded(&rel, "delete with compatible reader")?),
-            ERROR_SHARING_VIOLATION,
-            "delete while another handle shares delete",
-        )?;
-        drop(compatible);
         self.holds(&rel, "after the held handle closed")?;
-        self.remove(&rel, "delete after the handle closed")?;
+        // A reader that shares delete keeps the file until it is done.
+        let mut reader = fs::File::open(self.at(&rel)?)?;
+        let step = "delete while another handle shares delete";
+        fs::remove_file(self.guarded(&rel, step)?).at(step)?;
+        refused(fs::File::open(self.at(&rel)?), ERROR_ACCESS_DENIED, step)?;
+        let mut back = vec![];
+        reader.read_to_end(&mut back).at(step)?;
+        same(&back, SHARED, "shared.txt after its deletion")?;
+        drop(reader);
+        self.gone(&rel, step)?;
+        self.added.remove(&rel);
         self.file(&rel, AGAIN)?;
         println!("sharing refusals, delete after close and name reuse passed");
         Ok(())

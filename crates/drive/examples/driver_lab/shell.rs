@@ -243,14 +243,10 @@ pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Resul
         touched: BTreeSet::new(),
     };
     // create_dir refuses an existing name, so nothing already there is used.
-    // The shell resolves the letter like any other drive. Record what it
-    // sees, so a refused parse below is attributable.
     let letter = list(&[&drive.root()], "drive type")?;
     // SAFETY: NUL-terminated root path.
     let kind = unsafe { GetDriveTypeW(letter.as_ptr()) };
-    println!("{name}: GetDriveTypeW({}) = {kind}", drive.root().display());
-    // A temporary DOS alias can report DRIVE_UNKNOWN despite a usable
-    // directory. Check the actual root before exercising the shell.
+    ensure!(kind == 3, "drive type {kind}, not DRIVE_FIXED");
     guard(drive, "shell root")?;
     ensure!(fs::metadata(drive.root())?.is_dir(), "missing shell root");
     let root = sh.root.clone();
@@ -270,6 +266,13 @@ pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Resul
     sh.delete()?;
     sh.delete_held()?;
     sh.delete_missing()?;
+    // The shell prepares a recycle bin on every fixed drive, even though the
+    // deletions above did not use it.
+    let bin = drive.root().join("$RECYCLE.BIN");
+    if bin.try_exists()? {
+        guard(drive, "remove the recycle bin")?;
+        fs::remove_dir_all(bin).at("remove the recycle bin")?;
+    }
     sh.matches(&root, "final shell tree")?;
     sh.report(name);
     println!("shell checks passed through {}", drive.root().display());

@@ -51,6 +51,7 @@ pub enum Mode {
     Disk,
     Namespace,
     Shell,
+    Windows,
 }
 
 pub fn run(mode: Mode) -> io::Result<()> {
@@ -146,12 +147,19 @@ fn scratch(name: &str, bytes: &[u8]) -> io::Result<FileDev> {
 fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
     let bytes = decompress(compressed)?;
     let pristine = walk(&*mount(name, Arc::new(Fixture(bytes.clone())), false)?)?;
-    let dev: Arc<dyn BlockDev> = if matches!(mode, Mode::Disk | Mode::Namespace | Mode::Shell) {
+    let dev: Arc<dyn BlockDev> = if matches!(
+        mode,
+        Mode::Disk | Mode::Namespace | Mode::Shell | Mode::Windows
+    ) {
         Arc::new(scratch(name, &bytes)?)
     } else {
         Arc::new(MemDev::new(bytes))
     };
     let fs = mount(name, dev.clone(), true)?;
+    let mut added = Tree::new();
+    if mode == Mode::Windows {
+        super::apps::seed(&*fs, &mut added)?;
+    }
     let info = fs.info();
     ensure!(
         !info.read_only,
@@ -162,7 +170,6 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
         "{name}: disposable copy writable, {} of {} bytes free",
         info.free_bytes, info.total_bytes
     );
-    let mut added = Tree::new();
     let served = if mode == Mode::Semantics {
         super::semantics::run(fs)?
     } else {
@@ -177,6 +184,7 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
             }
             Mode::Namespace => super::namespace::checks(name, drive, &mut added),
             Mode::Shell => super::shell::checks(name, drive, &mut added),
+            Mode::Windows => super::apps::checks(name, drive, &mut added),
         })?
     };
     ensure!(
@@ -196,6 +204,7 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
         // The namespace checks already printed what the image must hold.
         Mode::Namespace => capture(name, &format!("{name}-namespace"), &image, &added, || {})?,
         Mode::Shell => capture(name, &format!("{name}-shell"), &image, &added, || {})?,
+        Mode::Windows => capture(name, &format!("{name}-windows"), &image, &added, || {})?,
         Mode::Copy | Mode::Semantics | Mode::Pressure => {}
     }
     Ok(())
@@ -617,7 +626,7 @@ fn handle(f: &fs::File) -> HANDLE {
     f.as_raw_handle()
 }
 
-fn win_ok(ok: i32, step: impl Display) -> io::Result<()> {
+pub(super) fn win_ok(ok: i32, step: impl Display) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error()).at(step)
     } else {

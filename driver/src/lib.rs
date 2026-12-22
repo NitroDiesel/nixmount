@@ -8,6 +8,8 @@ compile_error!("Only the x64 Windows MSVC driver layout has been checked.");
 mod queue;
 #[cfg(feature = "lab")]
 mod view;
+#[cfg(feature = "lab")]
+mod volume;
 
 use core::{mem::offset_of, ptr};
 use nixmount_protocol::{CONTROL_ONLY, DEVICE_TYPE, GET_CAPABILITIES, HELLO_SIZE};
@@ -136,6 +138,16 @@ unsafe extern "system" fn unload(driver: *const DRIVER_OBJECT) {
     // SAFETY: unload runs after the last file and dispatch reference is gone.
     unsafe {
         let mut device = (*driver).DeviceObject;
+        #[cfg(feature = "lab")]
+        {
+            let mut volume = device;
+            while !volume.is_null() {
+                if (*volume).DeviceType == volume::TYPE {
+                    volume::unmount(volume);
+                }
+                volume = (*volume).NextDevice;
+            }
+        }
         while !device.is_null() {
             let next = (*device).NextDevice;
             IoDeleteDevice(device);
@@ -146,8 +158,7 @@ unsafe extern "system" fn unload(driver: *const DRIVER_OBJECT) {
 
 #[cfg(feature = "lab")]
 unsafe extern "system" fn dispatch(device: *const DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
-    // SAFETY: Windows supplies a live device and current stack location for
-    // each synchronous dispatch. Control and file requests use separate devices.
+    // SAFETY: Windows supplies a live device and current stack location. Control and file requests use separate devices.
     unsafe {
         let sp = (*irp)
             .Tail
@@ -156,10 +167,10 @@ unsafe extern "system" fn dispatch(device: *const DEVICE_OBJECT, irp: *mut IRP) 
             .Anonymous
             .CurrentStackLocation;
         if (*device).DeviceType == view::TYPE {
-            return match view::request(irp, sp) {
-                Ok(n) => complete(irp, STATUS_SUCCESS, n),
-                Err(e) => complete(irp, e, 0),
-            };
+            return view::request(irp, sp);
+        }
+        if (*device).DeviceType == volume::TYPE {
+            return volume::request(irp, sp);
         }
         match (*sp).MajorFunction as u32 {
             IRP_MJ_CREATE | IRP_MJ_CLOSE | IRP_MJ_CLEANUP => accept(device, irp),
@@ -213,9 +224,7 @@ pub unsafe extern "system" fn DriverEntry(
         }
         #[cfg(feature = "lab")]
         {
-            use windows_sys::Wdk::{
-                Storage::FileSystem::DO_BUFFERED_IO, System::SystemServices::*,
-            };
+            use windows_sys::Wdk::{Storage::FileSystem::DO_DIRECT_IO, System::SystemServices::*};
             for major in [
                 IRP_MJ_CREATE,
                 IRP_MJ_CLEANUP,
@@ -228,17 +237,16 @@ pub unsafe extern "system" fn DriverEntry(
                 IRP_MJ_QUERY_INFORMATION,
                 IRP_MJ_QUERY_VOLUME_INFORMATION,
                 IRP_MJ_SET_INFORMATION,
-                IRP_MJ_SET_SECURITY,
+                IRP_MJ_LOCK_CONTROL,
             ] {
                 (*driver).MajorFunction[major as usize] = Some(dispatch);
             }
             let mut volume = ptr::null_mut();
-            RtlInitUnicodeString(&mut name, w!("\\Device\\NixMountLabView"));
+            RtlInitUnicodeString(&mut name, volume::NAME);
             // Only the fixture view accepts desktop requests, including DELETE
             // and CopyFile's WRITE_DAC, but not WRITE_OWNER. The create path
             // enforces the binding's logon policy and never grants security
-            // rights on the device itself. Security changes on its files are
-            // denied. Control stays SY/BA only.
+            // rights on the device itself. Control stays SY/BA only.
             RtlInitUnicodeString(
                 &mut acl,
                 w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1701ff;;;IU)"),
@@ -248,7 +256,7 @@ pub unsafe extern "system" fn DriverEntry(
                 driver,
                 0,
                 &name,
-                view::TYPE,
+                volume::TYPE,
                 FILE_DEVICE_SECURE_OPEN,
                 0,
                 &acl,
@@ -259,7 +267,17 @@ pub unsafe extern "system" fn DriverEntry(
                 IoDeleteDevice(device);
                 return status;
             }
-            (*volume).Flags = ((*volume).Flags | DO_BUFFERED_IO) & !DO_DEVICE_INITIALIZING;
+            // Reached only through the volume, which has the access rules.
+            let mut files = ptr::null_mut();
+            let status = IoCreateDevice(driver, 0, ptr::null(), view::TYPE, 0, false, &mut files);
+            if status < 0 {
+                IoDeleteDevice(volume);
+                IoDeleteDevice(device);
+                return status;
+            }
+            volume::mount(volume, files);
+            (*files).Flags = ((*files).Flags | DO_DIRECT_IO) & !DO_DEVICE_INITIALIZING;
+            (*volume).Flags = ((*volume).Flags | DO_DIRECT_IO) & !DO_DEVICE_INITIALIZING;
         }
         (*driver).DriverUnload = Some(unload);
         (*device).Flags &= !DO_DEVICE_INITIALIZING;

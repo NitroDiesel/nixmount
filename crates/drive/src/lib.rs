@@ -1,64 +1,129 @@
-//! Serial, per-volume service dispatcher. It owns the engine for the lifetime
-//! of the session. Only an explicitly writable lab binding accepts write frames.
+//! Per-volume service dispatcher. It owns the engine for the lifetime of the
+//! session and may serve several requests at once. Only an explicitly writable
+//! binding accepts write frames. The driver checks each handle's access rights.
+//! Everything about names, sharing and pending deletions is decided here.
 #![forbid(unsafe_code)]
+mod list;
+pub mod names;
 mod transport;
-use fscore::{FileKind, Filesystem, FsError, Ino, NewNode, Owner, Result, SetAttr, Stat, Time};
-use nixmount_protocol::request::{Op, Request, ROOT};
+use fscore::{FileKind, Filesystem, FsError, Ino, NewNode, Owner, SetAttr, Time};
+use nixmount_protocol::{
+    reply::{FileInfo, Status, CREATED, DIRECTORY, DOES_NOT_EXIST, EXISTS, FILE, OPENED},
+    request::*,
+};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     num::NonZeroU64,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        Mutex, MutexGuard, RwLock,
+    },
 };
 
-const PENDING: &str = "delete pending";
-const SHARING: &str = "other handles open";
+const MAX_HANDLES: usize = 65536;
+/// Directory entries remembered for case-insensitive lookups.
+const MAX_FOLDED: usize = 500_000;
+/// Data accepted but not yet part of a complete write.
+const MAX_STAGED: usize = 256 * 1024 * 1024;
+const SEPARATOR: u16 = b'\\' as u16;
+const READ_ONLY_ATTRIBUTE: u32 = 1;
+const WRITE_BITS: u32 = 0o222;
 
-const MAX_HANDLES: usize = 4096;
-const MAX_OBJECTS: usize = 65536;
-const BAD_HANDLE: FsError = FsError::Invalid("invalid file handle");
-
+/// A refusal the client sees as such, or an engine error.
 #[derive(Debug)]
-pub enum Reply {
-    Done,
-    Handle(u64),
-    /// Bytes actually read or written. Only reads return payload bytes.
-    Count(usize),
-    Metadata(Stat),
-    Capacity {
-        total: u64,
-        free: u64,
-    },
-    Directory {
-        entries: Vec<(Vec<u8>, FileKind)>,
-        next: Option<u64>,
-    },
+enum Fail {
+    Status(Status),
+    Fs(FsError),
 }
 
-struct OpenFile {
-    ino: Ino,
-    object: u64,
-    parent: Ino,
-    name: Vec<u8>,
-}
-
-fn from_filetime(bytes: &[u8]) -> Result<Option<Time>> {
-    let ticks = i64::from_le_bytes(
-        bytes
-            .try_into()
-            .map_err(|_| FsError::Invalid("bad timestamp"))?,
-    );
-    // Control values for automatic updates carry no timestamp to store.
-    match ticks {
-        -2..=0 => Ok(None),
-        1.. => Ok(Some(Time {
-            sec: ticks / 10_000_000 - 11_644_473_600,
-            nsec: ((ticks % 10_000_000) * 100) as u32,
-        })),
-        _ => Err(FsError::Invalid("negative timestamp")),
+impl From<FsError> for Fail {
+    fn from(e: FsError) -> Self {
+        Fail::Fs(e)
     }
 }
 
-// At most one bounded allocation per serialized session. Staged bytes are
-// never visible through the filesystem, including on disconnect.
+type Result<T> = std::result::Result<T, Fail>;
+
+fn refuse<T>(status: Status) -> Result<T> {
+    Err(Fail::Status(status))
+}
+
+impl Fail {
+    fn status(&self) -> Status {
+        match self {
+            Fail::Status(s) => *s,
+            Fail::Fs(e) => match e {
+                FsError::NotFound => Status::Missing,
+                FsError::NotEmpty => Status::NotEmpty,
+                FsError::CrossDevice => Status::CrossDevice,
+                FsError::Invalid(_) => Status::Invalid,
+                FsError::NotDir => Status::NotDir,
+                FsError::IsDir => Status::IsDir,
+                FsError::Exists => Status::Exists,
+                FsError::NoSpace => Status::NoSpace,
+                FsError::ReadOnly => Status::ReadOnly,
+                FsError::NameTooLong => Status::BadName,
+                FsError::Unsupported(_) => Status::Unsupported,
+                _ => Status::Io,
+            },
+        }
+    }
+}
+
+struct Open {
+    /// None once the last link is gone, so a surviving file mapping can never
+    /// reach an unrelated file that reuses the inode number.
+    ino: Option<Ino>,
+    parent: Ino,
+    name: Vec<u8>,
+    /// Below the volume root, with a leading separator except for the root.
+    path: Vec<u16>,
+    rights: u32,
+    share: u8,
+    delete_on_close: bool,
+    /// The application still holds this handle.
+    live: bool,
+    scan: Mutex<list::Scan>,
+}
+
+impl Open {
+    fn uses(&self) -> u8 {
+        sharing(self.rights)
+    }
+}
+
+/// FILE_SHARE_READ, WRITE and DELETE bits another handle must permit.
+fn sharing(rights: u32) -> u8 {
+    u8::from(rights & (READ_DATA | EXECUTE) != 0)
+        | u8::from(rights & (WRITE_DATA | APPEND_DATA) != 0) << 1
+        | u8::from(rights & DELETE != 0) << 2
+}
+
+#[derive(Default)]
+struct State {
+    handles: HashMap<u64, Open>,
+    /// Live handles of each inode.
+    live: HashMap<Ino, Vec<u64>>,
+    /// Inodes to unlink with their last live handle, by the marked link.
+    pending: HashMap<Ino, (Ino, Vec<u8>)>,
+}
+
+impl State {
+    fn get(&self, handle: u64) -> Result<(&Open, Ino)> {
+        let Some(open) = self.handles.get(&handle) else {
+            return refuse(Status::Invalid);
+        };
+        match open.ino {
+            Some(ino) => Ok((open, ino)),
+            None => refuse(Status::Missing),
+        }
+    }
+}
+
+/// Directory names by folded key. Filled from one scan, then kept current by
+/// this session, the only writer.
+type Folded = HashMap<Vec<u16>, Vec<Vec<u8>>>;
+
 struct StagedWrite {
     handle: u64,
     offset: u64,
@@ -67,465 +132,781 @@ struct StagedWrite {
 }
 
 pub struct Session {
-    staged: Option<StagedWrite>,
     fs: Box<dyn Filesystem>,
     id: NonZeroU64,
-    sequence: u64,
-    handles: HashMap<u64, OpenFile>,
-    pending: HashSet<Ino>,
-    // Stable across directory queries and close/reopen, scoped to this mount.
-    // Ino includes the subvolume, so equal Btrfs inode numbers cannot collide.
-    objects: HashMap<Ino, u64>,
-    last_handle: u64,
     writable: bool,
-    failed: bool,
+    /// Shared by data and metadata requests, exclusive for anything that
+    /// opens, closes or moves a name.
+    state: RwLock<State>,
+    folded: Mutex<HashMap<Ino, Folded>>,
+    staged: Mutex<HashMap<u64, StagedWrite>>,
+    /// Orders appends with every other change of a file's size.
+    writes: Mutex<()>,
+    last_id: AtomicU64,
+    failed: AtomicBool,
+    dirty: AtomicBool,
+    /// Changes so far, and how many ticks have seen uncommitted ones.
+    changes: AtomicU64,
+    waited: Mutex<(u64, u32)>,
+}
+
+fn io(message: &'static str) -> FsError {
+    FsError::Io(std::io::Error::other(message))
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn units(bytes: &[u8]) -> Vec<u16> {
+    let pairs = bytes.as_chunks::<2>().0.iter();
+    pairs.map(|p| u16::from_le_bytes(*p)).collect()
+}
+
+fn from_filetime(bytes: &[u8]) -> Result<Option<Time>> {
+    let ticks = i64::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| Fail::Status(Status::Invalid))?,
+    );
+    // Control values for automatic updates carry no timestamp to store.
+    match ticks {
+        -2..=0 => Ok(None),
+        1.. => Ok(Some(Time {
+            sec: ticks / 10_000_000 - 11_644_473_600,
+            nsec: ((ticks % 10_000_000) * 100) as u32,
+        })),
+        _ => refuse(Status::Invalid),
+    }
+}
+
+fn filetime(t: Time) -> u64 {
+    let ticks = (i128::from(t.sec) + 11_644_473_600) * 10_000_000 + i128::from(t.nsec / 100);
+    ticks.clamp(0, i128::from(i64::MAX)) as u64
+}
+
+/// Exact, or refused: two inodes may never share a Windows file ID.
+fn object(ino: Ino) -> Result<u64> {
+    if ino.id == 0 || ino.id >> 40 != 0 || ino.tree >> 24 != 0 {
+        return refuse(Status::Unsupported);
+    }
+    Ok(ino.tree << 40 | ino.id)
 }
 
 impl Session {
     /// The transport must issue a fresh ID on each attach. Write permission
     /// comes from service policy and the opened engine, never a request flag.
     pub fn new(fs: Box<dyn Filesystem>, id: NonZeroU64, allow_write: bool) -> Self {
-        let writable = allow_write && !fs.info().read_only;
-        let handles = HashMap::from([(
+        let root = fs.root();
+        let mut state = State::default();
+        state.handles.insert(
             ROOT,
-            OpenFile {
-                ino: fs.root(),
-                object: ROOT,
-                parent: fs.root(),
-                name: Vec::new(),
+            Open {
+                ino: Some(root),
+                parent: root,
+                name: vec![],
+                path: vec![],
+                rights: 0,
+                share: 7,
+                delete_on_close: false,
+                live: true,
+                scan: Mutex::default(),
             },
-        )]);
-        let objects = HashMap::from([(fs.root(), ROOT)]);
+        );
         Self {
-            staged: None,
+            writable: allow_write && !fs.info().read_only,
             fs,
             id,
-            sequence: 0,
-            handles,
-            pending: HashSet::new(),
-            objects,
-            last_handle: ROOT,
-            writable,
-            failed: false,
+            state: RwLock::new(state),
+            folded: Mutex::default(),
+            staged: Mutex::default(),
+            writes: Mutex::default(),
+            last_id: AtomicU64::new(ROOT),
+            failed: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            changes: AtomicU64::new(0),
+            waited: Mutex::default(),
         }
     }
 
-    fn get(&self, handle: u64) -> Result<Ino> {
-        self.handles.get(&handle).map(|f| f.ino).ok_or(BAD_HANDLE)
+    pub fn writable(&self) -> bool {
+        self.writable
     }
 
-    fn directory(&self, ino: Ino) -> Result<Stat> {
-        if self.pending.contains(&ino) {
-            return Err(FsError::Invalid(PENDING));
-        }
-        let st = self.fs.stat(ino)?;
-        if st.kind != FileKind::Dir {
-            return Err(FsError::NotDir);
-        }
-        Ok(st)
-    }
-
-    // Never reconstruct a source path from caller text. Pin the exact link we
-    // opened and recheck it at commit, including the Btrfs subvolume identity.
-    fn exclusive_link(&self, handle: u64) -> Result<&OpenFile> {
-        let f = self.handles.get(&handle).ok_or(BAD_HANDLE)?;
-        if handle == ROOT
-            || f.ino == self.fs.root()
-            || f.ino.tree != f.parent.tree
-            || !nixmount_protocol::request::view_component(&f.name)
-        {
-            return Err(FsError::Unsupported("protected root or name".into()));
-        }
-        if self
-            .handles
-            .iter()
-            .any(|(&id, open)| id != handle && open.ino == f.ino)
-        {
-            return Err(FsError::Invalid(SHARING));
-        }
-        if self.fs.lookup(f.parent, &f.name)? != f.ino {
-            return Err(BAD_HANDLE);
-        }
-        Ok(f)
-    }
-
-    fn delete_on_close(&mut self, handle: u64) -> Result<()> {
-        let f = self.exclusive_link(handle)?;
-        let st = self.fs.stat(f.ino)?;
-        let ino = f.ino;
-        match st.kind {
-            FileKind::Dir => self.fs.rmdir(f.parent, &f.name)?,
-            FileKind::File => self.fs.unlink(f.parent, &f.name)?,
-            _ => return Err(BAD_HANDLE),
-        }
-        if st.kind == FileKind::Dir || st.nlink == 1 {
-            self.objects.remove(&ino);
-        }
-        self.fs.sync()
-    }
-
-    /// Returns only on completion. A valid request consumes its sequence even
-    /// on engine error so a partial mutation can never be replayed.
-    pub fn dispatch(&mut self, frame: &[u8], output: &mut [u8]) -> Result<Reply> {
-        let r = Request::decode(frame).ok_or(FsError::Invalid("invalid request"))?;
-        self.accept(&r)?;
-        self.execute(r, output)
-    }
-
-    fn accept(&mut self, r: &Request<'_>) -> Result<()> {
-        if self.id.get() != r.session || self.sequence.checked_add(1) != Some(r.sequence) {
-            return Err(FsError::Invalid("wrong session or request sequence"));
-        }
-        self.sequence = r.sequence;
-        Ok(())
-    }
-
-    fn execute(&mut self, r: Request<'_>, output: &mut [u8]) -> Result<Reply> {
-        let deleting = r.op == Op::Close && self.pending.contains(&self.get(r.handle)?);
-        let mutation = deleting
-            || matches!(
-                r.op,
-                Op::Create
-                    | Op::Mkdir
-                    | Op::Write
-                    | Op::BeginWrite
-                    | Op::WritePart
-                    | Op::Truncate
-                    | Op::Remove
-                    | Op::Rename
-                    | Op::SetTimes
-                    | Op::Move
-                    | Op::Replace
-                    | Op::Disposition
-            );
+    /// Returns the reply value and the payload length. An engine error may
+    /// leave a partial change, so it is never retried here.
+    fn execute(&self, r: &Request<'_>, out: &mut [u8]) -> Result<(u64, usize)> {
+        use Op::*;
+        let mutation = match r.op {
+            Open => OpenArgs::unpack(r.offset).is_none_or(OpenArgs::mutating),
+            _ => !matches!(r.op, Read | List | Info | Name | Volume | Cleanup | Close),
+        };
         if mutation && !self.writable {
-            return Err(FsError::ReadOnly);
+            return Err(FsError::ReadOnly.into());
         }
-        if self.failed && (mutation || r.op == Op::Flush) {
-            return Err(FsError::Io(std::io::Error::other(
-                "prior write or flush failed",
-            )));
+        if mutation && self.failed.load(SeqCst) {
+            return Err(io("a prior write or flush failed").into());
         }
-        let result = self.perform(r, output);
+        let result = match r.op {
+            Open | Move | Replace | Disposition | Cleanup | Close => {
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                self.exclusive(&mut state, r, out)
+            }
+            _ => {
+                let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+                self.shared(&state, r, out)
+            }
+        };
+        let fatal = matches!(&result, Err(Fail::Fs(FsError::Io(_) | FsError::Corrupt(_))));
         // A late flush must never turn an earlier media failure into a
         // successful durability acknowledgement.
-        if ((r.op == Op::Flush || deleting) && result.is_err())
-            || (mutation && matches!(&result, Err(FsError::Io(_) | FsError::Corrupt(_))))
-        {
-            self.failed = true;
+        if (fatal && (mutation || r.op == Cleanup)) || (r.op == Flush && result.is_err()) {
+            self.failed.store(true, SeqCst);
         }
         result
     }
 
-    fn perform(&mut self, r: Request<'_>, output: &mut [u8]) -> Result<Reply> {
-        use Op::*;
-        // Any intervening operation or wrong continuation discards the draft.
-        let staged = self.staged.take();
-        let ino = self.get(r.handle)?;
+    fn changed(&self) {
+        self.changes.fetch_add(1, SeqCst);
+        self.dirty.store(true, SeqCst);
+    }
+
+    fn sync(&self) -> Result<()> {
+        // Cleared first: a change made meanwhile needs another commit.
+        self.dirty.store(false, SeqCst);
+        Ok(self.fs.sync()?)
+    }
+
+    /// Call once a second. Commits after a second without changes, or after
+    /// five seconds of continuous ones, so that finished work soon survives
+    /// an unplugged drive even if the application never asked for a flush.
+    pub fn tick(&self) {
+        let changes = self.changes.load(SeqCst);
+        let mut waited = lock(&self.waited);
+        if !self.dirty.load(SeqCst) || self.failed.load(SeqCst) {
+            *waited = (changes, 0);
+            return;
+        }
+        waited.1 += 1;
+        if waited.0 != changes && waited.1 < 5 {
+            waited.0 = changes;
+            return;
+        }
+        *waited = (changes, 0);
+        if self.sync().is_err() {
+            self.failed.store(true, SeqCst);
+        }
+    }
+
+    fn info(&self, ino: Ino) -> Result<FileInfo> {
+        let st = self.fs.stat(ino)?;
+        let kind = match st.kind {
+            FileKind::File => FILE,
+            FileKind::Dir => DIRECTORY,
+            _ => return refuse(Status::Unsupported),
+        };
+        Ok(FileInfo {
+            kind,
+            // Windows gives this attribute no such meaning on directories.
+            read_only: kind == FILE && st.mode & WRITE_BITS == 0,
+            links: st.nlink,
+            object: object(ino)?,
+            size: if kind == FILE { st.size } else { 0 },
+            allocated: st.alloc,
+            times: [st.crtime, st.atime, st.mtime, st.ctime].map(filetime),
+        })
+    }
+
+    fn file(&self, ino: Ino) -> Result<u64> {
+        let st = self.fs.stat(ino)?;
+        match st.kind {
+            FileKind::File => Ok(st.size),
+            _ => refuse(Status::IsDir),
+        }
+    }
+
+    /// Writes everything or nothing and returns the end of the written range.
+    fn write(&self, ino: Ino, offset: u64, data: &[u8]) -> Result<(u64, usize)> {
+        let _order = lock(&self.writes);
+        let size = self.file(ino)?;
+        let at = if offset == APPEND { size } else { offset };
+        let end = at.checked_add(data.len() as u64);
+        let Some(end) = end.filter(|&end| end <= i64::MAX as u64) else {
+            return refuse(Status::Invalid);
+        };
+        self.changed();
+        self.fs.write_full(ino, at, data)?;
+        Ok((end, 0))
+    }
+
+    fn shared(&self, state: &State, r: &Request<'_>, out: &mut [u8]) -> Result<(u64, usize)> {
+        if r.op == Op::WritePart {
+            return self.write_part(state, r);
+        }
+        let (open, ino) = state.get(r.handle)?;
         match r.op {
-            WritePart => {
-                let mut w = staged.ok_or(FsError::Invalid("missing write start"))?;
-                if r.handle != w.handle
-                    || r.offset != w.offset + w.data.len() as u64
-                    || r.data.len()
-                        != (w.total - w.data.len()).min(nixmount_protocol::reply::MAX_WRITE)
+            Op::Read => {
+                self.file(ino)?;
+                let out = out.get_mut(..r.length as usize);
+                let out = out.ok_or(Fail::Status(Status::Invalid))?;
+                Ok((0, self.fs.read(ino, r.offset, out)?))
+            }
+            Op::Write => self.write(ino, r.offset, r.data),
+            Op::WriteBack => {
+                let _order = lock(&self.writes);
+                let left = self.file(ino)?.saturating_sub(r.offset);
+                let data = &r.data[..left.min(r.data.len() as u64) as usize];
+                if !data.is_empty() {
+                    self.changed();
+                    self.fs.write_full(ino, r.offset, data)?;
+                }
+                Ok((0, 0))
+            }
+            Op::BeginWrite => {
+                self.file(ino)?;
+                let total = r.write_size().ok_or(Fail::Status(Status::Invalid))?;
+                let mut staged = lock(&self.staged);
+                let mut data = vec![];
+                if staged.values().map(|w| w.total).sum::<usize>() + total > MAX_STAGED
+                    || data.try_reserve_exact(total).is_err()
                 {
-                    return Err(FsError::Invalid("invalid write continuation"));
+                    return refuse(Status::NoSpace);
                 }
-                w.data.extend_from_slice(r.data);
-                if w.data.len() < w.total {
-                    self.staged = Some(w);
-                    return Ok(Reply::Done);
-                }
-                self.fs.write_full(ino, w.offset, &w.data)?;
-                return Ok(Reply::Count(w.total));
-            }
-            Open | Create | Mkdir => {
-                let dir = self.directory(ino)?;
-                if self.handles.len() >= MAX_HANDLES || self.last_handle == u64::MAX {
-                    return Err(FsError::Invalid("handle limit reached"));
-                }
-                self.handles.try_reserve(1).map_err(|_| FsError::NoSpace)?;
-                if self.objects.len() < MAX_OBJECTS {
-                    self.objects.try_reserve(1).map_err(|_| FsError::NoSpace)?;
-                } else if r.op != Open {
-                    // Check capacity before creating a persistent directory entry.
-                    return Err(FsError::NoSpace);
-                }
-                let child = if r.op == Open {
-                    let child = self.fs.lookup(ino, r.data)?;
-                    if self.pending.contains(&child) {
-                        return Err(FsError::Invalid(PENDING));
-                    }
-                    if self.objects.len() >= MAX_OBJECTS && !self.objects.contains_key(&child) {
-                        return Err(FsError::NoSpace);
-                    }
-                    if !matches!(self.fs.stat(child)?.kind, FileKind::File | FileKind::Dir) {
-                        return Err(FsError::Invalid("unsupported file type"));
-                    }
-                    child
-                } else {
-                    let (node, mode) = if r.op == Mkdir {
-                        (NewNode::Dir, 0o700)
-                    } else {
-                        (NewNode::File, 0o600)
-                    };
-                    self.fs.create(
-                        ino,
-                        r.data,
-                        node,
-                        Owner {
-                            uid: dir.uid,
-                            gid: dir.gid,
-                            mode,
-                        },
-                    )?
+                let token = self.last_id.fetch_add(1, SeqCst) + 1;
+                let write = StagedWrite {
+                    handle: r.handle,
+                    offset: r.offset,
+                    total,
+                    data,
                 };
-                self.last_handle += 1;
-                let object = *self.objects.entry(child).or_insert(self.last_handle);
-                self.handles.insert(
-                    self.last_handle,
-                    OpenFile {
-                        ino: child,
-                        object,
-                        parent: ino,
-                        name: r.data.to_vec(),
-                    },
-                );
-                return Ok(Reply::Handle(self.last_handle));
+                staged.insert(token, write);
+                Ok((token, 0))
             }
-            Read | Write | BeginWrite | Truncate => {
-                if self.fs.stat(ino)?.kind != FileKind::File {
-                    return Err(FsError::IsDir);
-                }
-                match r.op {
-                    Read => {
-                        let out = output
-                            .get_mut(..r.length as usize)
-                            .ok_or(FsError::Invalid("short read buffer"))?;
-                        return self.fs.read(ino, r.offset, out).map(Reply::Count);
-                    }
-                    Write => {
-                        self.fs.write_full(ino, r.offset, r.data)?;
-                        return Ok(Reply::Count(r.data.len()));
-                    }
-                    BeginWrite => {
-                        let total = r
-                            .write_size()
-                            .ok_or(FsError::Invalid("invalid write size"))?;
-                        let mut data = Vec::new();
-                        data.try_reserve_exact(total)
-                            .map_err(|_| FsError::NoSpace)?;
-                        self.staged = Some(StagedWrite {
-                            handle: r.handle,
-                            offset: r.offset,
-                            total,
-                            data,
-                        });
-                    }
-                    _ => {
-                        self.fs.set_attr(
-                            ino,
-                            &SetAttr {
-                                size: Some(r.offset),
-                                ..Default::default()
-                            },
-                        )?;
-                    }
-                }
-            }
-            List => {
-                self.directory(ino)?;
-                let mut entries = Vec::with_capacity(r.length as usize);
-                let mut cookie = r.offset;
-                let mut invalid = false;
-                let mut more = false;
-                self.fs.read_dir(ino, r.offset, &mut |next, entry| {
-                    if entries.len() == r.length as usize {
-                        more = true;
-                        return false;
-                    }
-                    if next <= cookie || !nixmount_protocol::request::component(&entry.name) {
-                        invalid = true;
-                        return false;
-                    }
-                    cookie = next;
-                    entries.push((entry.name, entry.kind));
-                    true
-                })?;
-                if invalid {
-                    return Err(FsError::Invalid(
-                        "unrepresentable directory entry or cookie",
-                    ));
-                }
-                return Ok(Reply::Directory {
-                    entries,
-                    next: more.then_some(cookie),
-                });
-            }
-            Stat | Info => return self.fs.stat(ino).map(Reply::Metadata),
-            Volume => {
-                let info = self.fs.info();
-                return Ok(Reply::Capacity {
-                    total: info.total_bytes,
-                    free: info.free_bytes,
-                });
-            }
-            SetTimes => {
+            Op::Truncate => {
+                let _order = lock(&self.writes);
+                self.file(ino)?;
+                self.changed();
                 let attr = SetAttr {
-                    crtime: from_filetime(&r.data[..8])?,
-                    atime: from_filetime(&r.data[8..16])?,
-                    mtime: from_filetime(&r.data[16..])?,
+                    size: Some(r.offset),
                     ..Default::default()
                 };
                 self.fs.set_attr(ino, &attr)?;
+                Ok((0, 0))
             }
-            Move | Replace => {
-                if self.pending.contains(&ino) {
-                    return Err(FsError::Invalid(PENDING));
-                }
-                let f = self.exclusive_link(r.handle)?;
-                let to = if r.offset == 0 {
-                    f.parent
-                } else {
-                    self.get(r.offset)?
+            Op::SetInfo => {
+                let (times, attributes) = r.data.split_at(24);
+                let mut attr = SetAttr {
+                    crtime: from_filetime(&times[..8])?,
+                    atime: from_filetime(&times[8..16])?,
+                    mtime: from_filetime(&times[16..])?,
+                    ..Default::default()
                 };
-                self.directory(to)?;
-                if to == f.parent && r.data == f.name {
-                    return Ok(Reply::Done);
+                let attributes = u32::from_le_bytes(attributes.try_into().unwrap_or_default());
+                let st = self.fs.stat(ino)?;
+                let read_only = attributes & READ_ONLY_ATTRIBUTE != 0;
+                // Zero means unchanged. Linux has no counterpart for the rest.
+                if attributes != 0
+                    && st.kind == FileKind::File
+                    && read_only != (st.mode & WRITE_BITS == 0)
+                {
+                    attr.mode = Some(if read_only {
+                        st.mode & !WRITE_BITS
+                    } else {
+                        st.mode | 0o200
+                    });
                 }
-                // Keep both checks and the engine rename in the same serialized
-                // dispatch. The target is never unlinked in a separate operation.
-                let mut retired = None;
-                let replace = match self.fs.lookup(to, r.data) {
-                    Err(FsError::NotFound) => false,
-                    Err(e) => return Err(e),
-                    Ok(target) => {
-                        // A second hard link to the source would be a no-op in
-                        // the engine. Never rebind our open handle to that link.
-                        if r.op != Replace || target == ino {
-                            return Err(FsError::Exists);
-                        }
-                        if target.tree != to.tree || target == self.fs.root() {
-                            return Err(FsError::CrossDevice);
-                        }
-                        if self.pending.contains(&target) {
-                            return Err(FsError::Invalid(PENDING));
-                        }
-                        if self.handles.values().any(|open| open.ino == target) {
-                            return Err(FsError::Invalid(SHARING));
-                        }
-                        let victim = self.fs.stat(target)?;
-                        if victim.kind != FileKind::File
-                            || self.fs.stat(ino)?.kind != FileKind::File
-                        {
-                            return Err(FsError::Unsupported(
-                                "only regular files can be replaced".into(),
-                            ));
-                        }
-                        if victim.nlink == 1 {
-                            retired = Some(target);
-                        }
-                        true
-                    }
-                };
-                let new_name = r.data.to_vec();
-                self.fs.rename(f.parent, &f.name, to, &new_name, replace)?;
-                if let Some(old) = retired {
-                    self.objects.remove(&old);
-                }
-                let f = self.handles.get_mut(&r.handle).ok_or(BAD_HANDLE)?;
-                f.parent = to;
-                f.name = new_name;
+                self.changed();
+                self.fs.set_attr(ino, &attr)?;
+                Ok((0, 0))
             }
-            Disposition => {
-                if r.offset == 0 {
-                    self.pending.remove(&ino);
+            Op::Flush => self.sync().map(|()| (0, 0)),
+            Op::List => self.list(open, ino, r, out).map(|n| (0, n)),
+            Op::Info => {
+                let info = self.info(ino)?.encode();
+                out[..info.len()].copy_from_slice(&info);
+                Ok((0, info.len()))
+            }
+            Op::Name => {
+                let path = if open.path.is_empty() {
+                    &[SEPARATOR]
                 } else {
-                    self.exclusive_link(r.handle)?;
-                    if self.fs.stat(ino)?.kind == FileKind::Dir {
-                        let mut empty = true;
-                        self.fs.read_dir(ino, 0, &mut |_, _| {
-                            empty = false;
-                            false
-                        })?;
-                        if !empty {
-                            return Err(FsError::NotEmpty);
-                        }
-                    }
-                    self.pending.insert(ino);
-                }
-            }
-            Close => {
-                if r.handle == ROOT {
-                    return Err(BAD_HANDLE);
-                }
-                let result = if self.pending.remove(&ino) {
-                    self.delete_on_close(r.handle)
-                } else {
-                    Ok(())
+                    &open.path[..]
                 };
-                self.handles.remove(&r.handle);
-                result?;
+                if path.len() * 2 > nixmount_protocol::reply::MAX_READ {
+                    return refuse(Status::BadName);
+                }
+                for (dst, unit) in out.as_chunks_mut::<2>().0.iter_mut().zip(path) {
+                    *dst = unit.to_le_bytes();
+                }
+                Ok((0, path.len() * 2))
             }
-            Flush => self.fs.sync()?,
-            Remove => {
-                self.directory(ino)?;
-                let target = self.fs.lookup(ino, r.data)?;
-                // No delete sharing until the engine can pin unlinked inodes.
-                if self.handles.values().any(|v| v.ino == target) {
-                    return Err(FsError::Invalid("entry still open"));
-                }
-                let st = self.fs.stat(target)?;
-                match st.kind {
-                    FileKind::Dir => self.fs.rmdir(ino, r.data)?,
-                    FileKind::File => self.fs.unlink(ino, r.data)?,
-                    _ => return Err(FsError::Invalid("unsupported file type")),
-                }
-                if st.kind == FileKind::Dir || st.nlink == 1 {
-                    self.objects.remove(&target);
-                }
+            Op::Volume => {
+                let info = self.fs.info();
+                out[..8].copy_from_slice(&info.free_bytes.to_le_bytes());
+                Ok((info.total_bytes, 8))
             }
-            Rename => {
-                let (old, new) = r.names().ok_or(FsError::Invalid("invalid rename"))?;
-                let to = self.get(r.offset)?;
-                self.directory(ino)?;
-                self.directory(to)?;
-                let source = self.fs.lookup(ino, old)?;
-                if self.pending.contains(&source) {
-                    return Err(FsError::Invalid(PENDING));
-                }
-                if matches!(self.fs.lookup(to, new), Ok(other) if other == source) {
-                    return Ok(Reply::Done);
-                }
-                self.fs.rename(ino, old, to, new, false)?;
-                for f in self.handles.values_mut() {
-                    if f.ino == source && f.parent == ino && f.name == old {
-                        f.parent = to;
-                        f.name = new.to_vec();
-                    }
-                }
-            }
+            _ => refuse(Status::Unsupported),
         }
-        Ok(Reply::Done)
     }
 
-    pub fn detach(self) -> Result<()> {
+    /// Any wrong continuation discards the write. Staged bytes are never
+    /// visible through the filesystem.
+    fn write_part(&self, state: &State, r: &Request<'_>) -> Result<(u64, usize)> {
+        let complete = {
+            let mut staged = lock(&self.staged);
+            let Some(mut w) = staged.remove(&r.handle) else {
+                return refuse(Status::Invalid);
+            };
+            let left = w.total - w.data.len();
+            if r.offset != w.data.len() as u64
+                || r.data.len() != left.min(nixmount_protocol::reply::MAX_WRITE)
+            {
+                return refuse(Status::Invalid);
+            }
+            w.data.extend_from_slice(r.data);
+            if w.data.len() < w.total {
+                staged.insert(r.handle, w);
+                return Ok((0, 0));
+            }
+            w
+        };
+        self.write(
+            state.get(complete.handle)?.1,
+            complete.offset,
+            &complete.data,
+        )
+    }
+
+    fn exclusive(
+        &self,
+        state: &mut State,
+        r: &Request<'_>,
+        out: &mut [u8],
+    ) -> Result<(u64, usize)> {
+        match r.op {
+            Op::Open => {
+                let (handle, result, info) = self.open(state, r)?;
+                out[..8].fill(0);
+                out[0] = result;
+                let info = info.encode();
+                out[8..8 + info.len()].copy_from_slice(&info);
+                return Ok((handle, 8 + info.len()));
+            }
+            Op::Move | Op::Replace => self.rename(state, r)?,
+            Op::Disposition => self.disposition(state, r)?,
+            _ => {
+                if r.op == Op::Close {
+                    if let Some(f) = state.handles.get_mut(&r.handle) {
+                        f.delete_on_close = false;
+                    }
+                }
+                let result = self.cleanup(state, r.handle);
+                if r.op == Op::Close {
+                    state.handles.remove(&r.handle);
+                }
+                result?;
+            }
+        }
+        Ok((0, 0))
+    }
+
+    fn directory(&self, state: &State, ino: Ino) -> Result<()> {
+        if state.pending.contains_key(&ino) {
+            return refuse(Status::Pending);
+        }
+        match self.fs.stat(ino)?.kind {
+            FileKind::Dir => Ok(()),
+            _ => refuse(Status::NotDir),
+        }
+    }
+
+    /// The stored name and inode behind a Windows name: the exact match, else
+    /// the only one that differs in case. More than one is never guessed.
+    fn resolve(&self, dir: Ino, name: &[u16]) -> Result<Option<(Vec<u8>, Ino)>> {
+        let Some(exact) = names::from_windows(name) else {
+            return refuse(Status::BadName);
+        };
+        match self.fs.lookup(dir, &exact) {
+            Ok(ino) => return Ok(Some((exact, ino))),
+            Err(FsError::NotFound | FsError::NameTooLong) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut cache = lock(&self.folded);
+        if !cache.contains_key(&dir) {
+            let mut all = Folded::new();
+            self.fs.read_dir(dir, 0, &mut |_, e| {
+                let key = names::fold(&names::to_windows(&e.name));
+                all.entry(key).or_default().push(e.name);
+                true
+            })?;
+            if cache.values().map(HashMap::len).sum::<usize>() + all.len() > MAX_FOLDED {
+                cache.clear();
+            }
+            cache.insert(dir, all);
+        }
+        let found = cache.get(&dir).and_then(|all| all.get(&names::fold(name)));
+        match found.map(Vec::as_slice) {
+            None | Some([]) => Ok(None),
+            Some([one]) => Ok(Some((one.clone(), self.fs.lookup(dir, one)?))),
+            Some(_) => refuse(Status::Exists),
+        }
+    }
+
+    fn name_added(&self, dir: Ino, name: &[u8]) {
+        if let Some(all) = lock(&self.folded).get_mut(&dir) {
+            let key = names::fold(&names::to_windows(name));
+            all.entry(key).or_default().push(name.to_vec());
+        }
+    }
+
+    fn name_removed(&self, dir: Ino, name: &[u8]) {
+        if let Some(all) = lock(&self.folded).get_mut(&dir) {
+            let key = names::fold(&names::to_windows(name));
+            if let Some(same) = all.get_mut(&key) {
+                same.retain(|n| n != name);
+                if same.is_empty() {
+                    all.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn open(&self, state: &mut State, r: &Request<'_>) -> Result<(u64, u8, FileInfo)> {
+        let args = OpenArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
+        let (base, mut dir) = state.get(r.handle)?;
+        if state.handles.len() >= MAX_HANDLES {
+            return refuse(Status::NoSpace);
+        }
+        let mut path = units(r.data);
+        if path.first() == Some(&SEPARATOR) {
+            path.remove(0);
+        }
+        let trailing = path.last() == Some(&SEPARATOR);
+        if trailing {
+            path.pop();
+        }
+        let wants_dir = args.flags & DIRECTORY_FILE != 0;
+        let not_dir = args.flags & NON_DIRECTORY_FILE != 0;
+        if wants_dir && (not_dir || args.overwrites()) {
+            return refuse(Status::Invalid);
+        }
+        let mut full = base.path.clone();
+        let (mut parent, mut name) = (base.parent, base.name.clone());
+        let mut target = Some(dir);
+        let mut parts = path.split(|&c| c == SEPARATOR).peekable();
+        if path.is_empty() {
+            if args.flags & TARGET_PARENT != 0 || !matches!(args.disposition, OPEN | OPEN_IF) {
+                return refuse(Status::Denied);
+            }
+            parts.next();
+        }
+        while let Some(part) = parts.next() {
+            let last = parts.peek().is_none();
+            match self.directory(state, dir) {
+                Err(Fail::Status(Status::NotDir)) => return refuse(Status::NoPath),
+                other => other?,
+            }
+            let found = self.resolve(dir, part)?;
+            if last && args.flags & TARGET_PARENT != 0 {
+                let result = if found.is_some() {
+                    EXISTS
+                } else {
+                    DOES_NOT_EXIST
+                };
+                return self.publish(state, dir, parent, name, full, args, result);
+            }
+            if found.is_none() && !last {
+                return refuse(Status::NoPath);
+            }
+            parent = dir;
+            (name, target) = match found {
+                Some((name, ino)) => (name, Some(ino)),
+                None => match names::from_windows(part) {
+                    Some(name) => (name, None),
+                    None => return refuse(Status::BadName),
+                },
+            };
+            full.push(SEPARATOR);
+            full.extend(names::to_windows(&name));
+            dir = target.unwrap_or(dir);
+        }
+        let Some(ino) = target else {
+            if matches!(args.disposition, OPEN | OVERWRITE) {
+                return refuse(Status::Missing);
+            }
+            if trailing && !wants_dir {
+                return refuse(Status::NotDir);
+            }
+            let ino = self.create(parent, &name, wants_dir, args.attributes)?;
+            return self.publish(state, ino, parent, name, full, args, CREATED);
+        };
+        let info = self.info(ino)?;
+        if trailing && (info.kind == FILE || not_dir) {
+            return refuse(if info.kind == FILE {
+                Status::NotDir
+            } else {
+                Status::IsDir
+            });
+        }
+        if args.disposition == CREATE {
+            return refuse(Status::Exists);
+        }
+        if state.pending.contains_key(&ino) {
+            return refuse(Status::Pending);
+        }
+        if info.kind == DIRECTORY && (not_dir || args.overwrites()) {
+            return refuse(Status::IsDir);
+        }
+        if info.kind == FILE && wants_dir {
+            return refuse(Status::NotDir);
+        }
+        let changes = args.rights & (WRITE_DATA | APPEND_DATA) != 0
+            || args.overwrites()
+            || args.flags & DELETE_ON_CLOSE != 0;
+        if info.read_only && changes {
+            return refuse(Status::Denied);
+        }
+        self.publish(state, ino, parent, name, full, args, OPENED)
+    }
+
+    fn create(&self, dir: Ino, name: &[u8], is_dir: bool, attributes: u16) -> Result<Ino> {
+        let owner = self.fs.stat(dir)?;
+        let (node, mut mode) = if is_dir {
+            (NewNode::Dir, 0o700)
+        } else {
+            (NewNode::File, 0o600)
+        };
+        if !is_dir && u32::from(attributes) & READ_ONLY_ATTRIBUTE != 0 {
+            mode &= !WRITE_BITS;
+        }
+        self.changed();
+        let owner = Owner {
+            uid: owner.uid,
+            gid: owner.gid,
+            mode,
+        };
+        let ino = self.fs.create(dir, name, node, owner)?;
+        self.name_added(dir, name);
+        Ok(ino)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &self,
+        state: &mut State,
+        ino: Ino,
+        parent: Ino,
+        name: Vec<u8>,
+        path: Vec<u16>,
+        args: OpenArgs,
+        result: u8,
+    ) -> Result<(u64, u8, FileInfo)> {
+        let info = self.info(ino)?;
+        // Overwriting changes the data even if the handle cannot write.
+        let uses = sharing(args.rights) | u8::from(args.overwrites()) << 1;
+        for other in state.live.get(&ino).into_iter().flatten() {
+            let Some(other) = state.handles.get(other) else {
+                continue;
+            };
+            let theirs = other.uses();
+            if uses != 0 && theirs != 0 && (uses & !other.share != 0 || theirs & !args.share != 0) {
+                return refuse(Status::Sharing);
+            }
+        }
+        let handle = self.last_id.fetch_add(1, SeqCst) + 1;
+        state.live.entry(ino).or_default().push(handle);
+        let open = Open {
+            ino: Some(ino),
+            parent,
+            name,
+            path,
+            rights: args.rights,
+            share: args.share,
+            delete_on_close: args.flags & DELETE_ON_CLOSE != 0,
+            live: true,
+            scan: Mutex::default(),
+        };
+        state.handles.insert(handle, open);
+        Ok((handle, result, info))
+    }
+
+    /// Never reconstruct a source path from caller text. Recheck the exact
+    /// link we opened, including the Btrfs subvolume it belongs to.
+    fn link<'a>(&self, state: &'a State, handle: u64) -> Result<(&'a Open, Ino)> {
+        let (f, ino) = state.get(handle)?;
+        if ino == self.fs.root() || ino.tree != f.parent.tree {
+            return refuse(Status::Unsupported);
+        }
+        if self.fs.lookup(f.parent, &f.name)? != ino {
+            return refuse(Status::Invalid);
+        }
+        Ok((f, ino))
+    }
+
+    fn disposition(&self, state: &mut State, r: &Request<'_>) -> Result<()> {
+        if r.offset == 0 {
+            let (_, ino) = state.get(r.handle)?;
+            state.pending.remove(&ino);
+            return Ok(());
+        }
+        let (f, ino) = self.link(state, r.handle)?;
+        if r.offset & 2 == 0 && self.info(ino)?.read_only {
+            return refuse(Status::Denied);
+        }
+        if self.fs.stat(ino)?.kind == FileKind::Dir {
+            let mut empty = true;
+            self.fs.read_dir(ino, 0, &mut |_, _| {
+                empty = false;
+                false
+            })?;
+            if !empty {
+                return refuse(Status::NotEmpty);
+            }
+        }
+        let link = (f.parent, f.name.clone());
+        state.pending.insert(ino, link);
+        Ok(())
+    }
+
+    /// The last live handle completes a pending delete. The handle stops
+    /// counting for sharing even if that fails.
+    fn cleanup(&self, state: &mut State, handle: u64) -> Result<()> {
+        let Some(f) = state.handles.get_mut(&handle).filter(|_| handle != ROOT) else {
+            return refuse(Status::Invalid);
+        };
+        if !std::mem::replace(&mut f.live, false) {
+            return Ok(());
+        }
+        let Some(ino) = f.ino else { return Ok(()) };
+        if f.delete_on_close {
+            let link = (f.parent, f.name.clone());
+            state.pending.entry(ino).or_insert(link);
+        }
+        if let Some(live) = state.live.get_mut(&ino) {
+            live.retain(|&h| h != handle);
+            if !live.is_empty() {
+                return Ok(());
+            }
+        }
+        state.live.remove(&ino);
+        let Some((parent, name)) = state.pending.remove(&ino) else {
+            return Ok(());
+        };
+        if self.failed.load(SeqCst) {
+            return Err(io("a prior write or flush failed").into());
+        }
+        if self.fs.lookup(parent, &name)? != ino {
+            return refuse(Status::Invalid);
+        }
+        let st = self.fs.stat(ino)?;
+        self.changed();
+        if st.kind == FileKind::Dir {
+            self.fs.rmdir(parent, &name)?;
+            lock(&self.folded).remove(&ino);
+        } else {
+            self.fs.unlink(parent, &name)?;
+        }
+        self.name_removed(parent, &name);
+        if st.kind == FileKind::Dir || st.nlink == 1 {
+            for other in state.handles.values_mut().filter(|f| f.ino == Some(ino)) {
+                other.ino = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn rename(&self, state: &mut State, r: &Request<'_>) -> Result<()> {
+        let (f, ino) = self.link(state, r.handle)?;
+        if state.pending.contains_key(&ino) {
+            return refuse(Status::Pending);
+        }
+        let (from, old) = (f.parent, f.name.clone());
+        let (to, mut path) = if r.offset == 0 {
+            let end = f.path.iter().rposition(|&c| c == SEPARATOR).unwrap_or(0);
+            (from, f.path[..end].to_vec())
+        } else {
+            let (dir, to) = state.get(r.offset)?;
+            (to, dir.path.clone())
+        };
+        self.directory(state, to)?;
+        let wanted = units(r.data);
+        let Some(mut new) = names::from_windows(&wanted) else {
+            return refuse(Status::BadName);
+        };
+        let is_dir = self.fs.stat(ino)?.kind == FileKind::Dir;
+        let mut below = f.path.clone();
+        below.push(SEPARATOR);
+        if is_dir
+            && state
+                .handles
+                .values()
+                .any(|o| o.live && o.path.starts_with(&below))
+        {
+            return refuse(Status::Sharing);
+        }
+        // The destination check and the engine rename share one exclusive
+        // section. The target is never unlinked in a separate operation.
+        let mut replace = false;
+        if let Some((name, target)) = self.resolve(to, &wanted)? {
+            if to == from && name == old {
+                if new == old {
+                    return Ok(());
+                }
+                // Only the case changes.
+            } else {
+                // Another link to the source would make the rename a no-op.
+                if r.op != Op::Replace || target == ino {
+                    return refuse(Status::Exists);
+                }
+                if target.tree != to.tree || target == self.fs.root() {
+                    return refuse(Status::CrossDevice);
+                }
+                if state.pending.contains_key(&target) {
+                    return refuse(Status::Pending);
+                }
+                // Includes file mappings that outlived their handle.
+                if state.handles.values().any(|o| o.ino == Some(target)) {
+                    return refuse(Status::Sharing);
+                }
+                if is_dir || self.fs.stat(target)?.kind != FileKind::File {
+                    return refuse(Status::Unsupported);
+                }
+                if self.info(target)?.read_only {
+                    return refuse(Status::Denied);
+                }
+                // One atomic step needs the stored spelling of the target.
+                new = name;
+                replace = true;
+            }
+        }
+        self.changed();
+        self.fs.rename(from, &old, to, &new, replace)?;
+        self.name_removed(from, &old);
+        if !replace {
+            self.name_added(to, &new);
+        }
+        path.push(SEPARATOR);
+        path.extend(names::to_windows(&new));
+        let same = |f: &&mut Open| f.ino == Some(ino) && f.parent == from && f.name == old;
+        for f in state.handles.values_mut().filter(same) {
+            f.parent = to;
+            f.name = new.clone();
+            f.path = path.clone();
+        }
+        Ok(())
+    }
+
+    pub fn detach(self) -> fscore::Result<()> {
         self.fs.unmount()?;
-        if self.staged.is_some() {
-            return Err(FsError::Io(std::io::Error::other(
-                "detached during a write",
-            )));
+        let state = self.state.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !lock(&self.staged).is_empty() {
+            return Err(io("detached during a write"));
         }
-        if !self.pending.is_empty() {
-            return Err(FsError::Io(std::io::Error::other(
-                "detached with pending deletions",
-            )));
+        if !state.pending.is_empty() {
+            return Err(io("detached with pending deletions"));
         }
-        if self.failed {
-            return Err(FsError::Io(std::io::Error::other(
-                "prior write or flush failed",
-            )));
+        if self.failed.into_inner() {
+            return Err(io("a prior write or flush failed"));
         }
         Ok(())
     }

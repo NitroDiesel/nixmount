@@ -1,5 +1,5 @@
-//! One bounded exchange at a time. The driver
-//! serializes access. No kernel pointers are ever serialized into these frames.
+//! A bounded set of exchanges. The driver serializes access to the table, not
+//! to the exchanges. No kernel pointers are ever serialized into these frames.
 use crate::{
     reply::{Expected, FRAME},
     request::Request,
@@ -71,6 +71,9 @@ pub enum Error {
 }
 type Result<T> = core::result::Result<T, Error>;
 
+/// Requests in flight at once. Each owns one frame of storage.
+pub const SLOTS: usize = 16;
+
 #[derive(Clone, Copy)]
 enum Phase {
     Idle,
@@ -79,13 +82,29 @@ enum Phase {
     Answered,
 }
 
+struct Slot {
+    sequence: u64,
+    phase: Phase,
+    len: usize,
+    buffer: [u8; FRAME],
+}
+
+impl Slot {
+    const EMPTY: Self = Self {
+        sequence: 0,
+        phase: Phase::Idle,
+        len: 0,
+        buffer: [0; FRAME],
+    };
+}
+
+/// Sequence numbers identify requests. The service may answer them in any
+/// order, but receives and answers each one exactly once.
 pub struct Broker {
     owner: usize,
     session: u64,
     sequence: u64,
-    phase: Phase,
-    buffer: [u8; FRAME],
-    len: usize,
+    slots: [Slot; SLOTS],
 }
 
 impl Default for Broker {
@@ -100,9 +119,7 @@ impl Broker {
             owner: 0,
             session: 0,
             sequence: 0,
-            phase: Phase::Idle,
-            buffer: [0; FRAME],
-            len: 0,
+            slots: [Slot::EMPTY; SLOTS],
         }
     }
 
@@ -112,69 +129,138 @@ impl Broker {
         if owner != 0 && self.owner == owner {
             self.owner = 0;
             self.sequence = 0;
-            self.phase = Phase::Idle;
-            self.buffer.fill(0);
-            self.len = 0;
+            for slot in &mut self.slots {
+                // Rewriting only used bytes keeps the locked section short.
+                slot.buffer[..slot.len].fill(0);
+                slot.sequence = 0;
+                slot.phase = Phase::Idle;
+                slot.len = 0;
+            }
         }
     }
 
-    /// Kernel-side producer. A short buffer or invalid response never consumes
-    /// the request. A cancelled, already-delivered request ends the whole session
-    /// since the service may have changed its handle table.
+    /// Test functions only. Raw frames use slot 0 and never change a volume.
     pub fn post(&mut self, frame: &[u8]) -> Result<()> {
         if self.owner == 0 {
             return Err(Error::Denied);
         }
-        if !matches!(self.phase, Phase::Idle) {
+        if !matches!(self.slots[0].phase, Phase::Idle) {
             return Err(Error::Busy);
         }
         let req = Request::decode(frame).ok_or(Error::Invalid)?;
-        if self.session != req.session || self.sequence.checked_add(1) != Some(req.sequence) {
-            return Err(Error::Stale);
-        }
-        let expected = Expected::for_request(&req).ok_or(Error::Unsupported)?;
-        self.buffer
-            .get_mut(..frame.len())
-            .ok_or(Error::Invalid)?
-            .copy_from_slice(frame);
-        self.len = frame.len();
-        self.sequence = req.sequence;
-        self.phase = Phase::Queued(expected);
-        Ok(())
+        self.post_view(0, &req, false).map(|_| ())
     }
 
-    /// Kernel producer only. Encode directly into nonpaged storage instead
-    /// of placing a full write frame on the kernel stack. LAB_POST remains
-    /// read-only, even on a broker that also serves writable views.
-    pub fn post_view(&mut self, req: &Request<'_>, writable: bool) -> Result<Expected> {
+    /// The sequence the next posted request must carry.
+    pub fn next_sequence(&self) -> u64 {
+        self.sequence + 1
+    }
+
+    /// Kernel producer only. The caller owns the slot until it takes the reply.
+    /// A short buffer or invalid response never consumes the request. A
+    /// cancelled, already-delivered request ends the whole session since the
+    /// service may have changed its handle table. Encode directly into nonpaged
+    /// storage instead of placing a full write frame on the kernel stack.
+    pub fn post_view(
+        &mut self,
+        slot: usize,
+        req: &Request<'_>,
+        writable: bool,
+    ) -> Result<Expected> {
         if self.owner == 0 {
             return Err(Error::Denied);
         }
-        if !matches!(self.phase, Phase::Idle) {
+        let entry = self.slots.get_mut(slot).ok_or(Error::Invalid)?;
+        if !matches!(entry.phase, Phase::Idle) {
             return Err(Error::Busy);
         }
         if self.session != req.session || self.sequence.checked_add(1) != Some(req.sequence) {
             return Err(Error::Stale);
         }
         let expected = Expected::for_view(req, writable).ok_or(Error::Unsupported)?;
-        self.len = req.encode(&mut self.buffer).ok_or(Error::Invalid)?;
+        entry.len = req.encode(&mut entry.buffer).ok_or(Error::Invalid)?;
+        entry.sequence = req.sequence;
+        entry.phase = Phase::Queued(expected);
         self.sequence = req.sequence;
-        self.phase = Phase::Queued(expected);
         Ok(expected)
     }
 
+    fn find(&mut self, sequence: u64) -> Option<&mut Slot> {
+        let i = self.slot_of(sequence)?;
+        self.slots.get_mut(i)
+    }
+
     pub fn take(&mut self, session: u64, sequence: u64, capacity: usize) -> Result<&[u8]> {
-        if self.owner == 0 || session != self.session || sequence != self.sequence {
+        if self.owner == 0 || session != self.session {
             return Err(Error::Stale);
         }
-        if !matches!(self.phase, Phase::Answered) {
-            return Err(Error::Busy);
+        let slot = self.find(sequence).ok_or(Error::Stale)?;
+        match slot.phase {
+            Phase::Answered if capacity < slot.len => Err(Error::Short),
+            Phase::Answered => {
+                slot.phase = Phase::Idle;
+                slot.sequence = 0;
+                slot.buffer.get(..slot.len).ok_or(Error::Invalid)
+            }
+            _ => Err(Error::Busy),
         }
-        if capacity < self.len {
+    }
+
+    fn fetch(&mut self, capacity: usize) -> Result<&[u8]> {
+        let mut oldest: Option<(&mut Slot, Expected)> = None;
+        for slot in &mut self.slots {
+            if let Phase::Queued(expected) = slot.phase {
+                match &oldest {
+                    Some((s, _)) if s.sequence < slot.sequence => {}
+                    _ => oldest = Some((slot, expected)),
+                }
+            }
+        }
+        let (slot, expected) = oldest.ok_or(Error::Busy)?;
+        if capacity < slot.len {
             return Err(Error::Short);
         }
-        self.phase = Phase::Idle;
-        self.buffer.get(..self.len).ok_or(Error::Invalid)
+        slot.phase = Phase::Delivered(expected);
+        slot.buffer.get(..slot.len).ok_or(Error::Invalid)
+    }
+
+    fn answer(&mut self, input: &[u8]) -> Result<()> {
+        let mut waiting = false;
+        for slot in &self.slots {
+            waiting |= matches!(slot.phase, Phase::Delivered(_));
+        }
+        if !waiting {
+            return Err(Error::Busy);
+        }
+        let bytes = input.get(16..24).ok_or(Error::Invalid)?;
+        let sequence = u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Invalid)?);
+        let slot = self.find(sequence).ok_or(Error::Invalid)?;
+        let Phase::Delivered(expected) = slot.phase else {
+            return Err(Error::Invalid);
+        };
+        expected.decode(input).ok_or(Error::Invalid)?;
+        slot.buffer
+            .get_mut(..input.len())
+            .ok_or(Error::Invalid)?
+            .copy_from_slice(input);
+        slot.len = input.len();
+        slot.phase = Phase::Answered;
+        Ok(())
+    }
+
+    /// Slot holding a request, so the driver can wake exactly the thread that
+    /// waits for its answer.
+    pub fn slot_of(&self, sequence: u64) -> Option<usize> {
+        // A plain loop: iterator adapters can pull the user-mode C++ exception
+        // handler into MSVC kernel builds.
+        let mut i = 0;
+        while i < SLOTS {
+            if sequence != 0 && self.slots[i].sequence == sequence {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Returned bytes must be copied into the buffered IRP before unlocking.
@@ -201,8 +287,9 @@ impl Broker {
             }
             self.session = self.session.checked_add(1).ok_or(Error::Stale)?;
             self.owner = owner;
-            self.buffer[..8].copy_from_slice(&self.session.to_le_bytes());
-            return Ok(&self.buffer[..8]);
+            let reply = &mut self.slots[0].buffer[..8];
+            reply.copy_from_slice(&self.session.to_le_bytes());
+            return Ok(reply);
         }
         if self.owner != owner {
             return Err(Error::Denied);
@@ -212,27 +299,9 @@ impl Broker {
                 if input != self.session.to_le_bytes() {
                     return Err(Error::Stale);
                 }
-                let Phase::Queued(expected) = self.phase else {
-                    return Err(Error::Busy);
-                };
-                if capacity < self.len {
-                    return Err(Error::Short);
-                }
-                self.phase = Phase::Delivered(expected);
-                return self.buffer.get(..self.len).ok_or(Error::Invalid);
+                return self.fetch(capacity);
             }
-            ANSWER => {
-                let Phase::Delivered(expected) = self.phase else {
-                    return Err(Error::Busy);
-                };
-                expected.decode(input).ok_or(Error::Invalid)?;
-                self.buffer
-                    .get_mut(..input.len())
-                    .ok_or(Error::Invalid)?
-                    .copy_from_slice(input);
-                self.len = input.len();
-                self.phase = Phase::Answered;
-            }
+            ANSWER => self.answer(input)?,
             CANCEL => {
                 if input != self.session.to_le_bytes() {
                     return Err(Error::Stale);
