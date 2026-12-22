@@ -407,7 +407,7 @@ fn only_admins_change(file: &File, path: &Path, owner: Option<&str>) -> Result<(
     match changed_by_others(file, owner) {
         Ok(false) => Ok(()),
         Ok(true) => Err("other people can change this image, and it would be opened with nobody watching. \
-                         To mount it automatically, keep it in a folder only administrators can change"
+                         To mount it automatically, change the file's permissions so that only administrators can"
             .into()),
         Err(e) => Err(format!("the image's permissions can't be read: {e}")),
     }

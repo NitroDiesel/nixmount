@@ -109,7 +109,12 @@ pub enum Request {
     Scan,
     /// `key` unlocks an encrypted volume. The passphrase itself never reaches the service.
     Mount { mount: MountRequest, key: Option<Secret> },
-    Unmount { point: String },
+    /// Only administrators may use `force`, which cuts off whatever has files open there.
+    Unmount {
+        point: String,
+        #[serde(default)]
+        force: bool,
+    },
     Sync,
     Scrub { point: String },
     /// `job` is the number that starting it gave.
@@ -139,6 +144,8 @@ pub struct ScrubState {
 pub enum Response {
     Ok,
     Error(String),
+    /// Files are open there, so it wasn't unmounted. An administrator can force it.
+    InUse(String),
     Status {
         mounts: Vec<MountStatus>,
         host_available: bool,
@@ -315,10 +322,9 @@ fn check_server(p: &Pipe, carries_key: bool) -> Result<(), String> {
     }
 }
 
-/// Opens the client end of a pipe. Between connections the server briefly has no free
-/// instance, which shows up as busy, and a service that is starting has none at all, so those
-/// are retried. `lend` allows the
-/// server to open files as this user, which it needs to for an image.
+/// Opens the client end of a pipe. The server can be busy with too many others, and a service
+/// that is starting has no pipe at all, so both are tried again. `lend` allows the server to open
+/// files as this user, which it needs to for an image.
 fn connect(name: &str, lend: bool) -> std::io::Result<Pipe> {
     use windows_sys::Win32::Storage::FileSystem::{
         SECURITY_CONTEXT_TRACKING, SECURITY_IDENTIFICATION, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
@@ -576,8 +582,8 @@ mod server_tests {
     #[test]
     fn a_request_and_its_answer_cross_the_pipe() {
         let (server, client) = pair("crossing", &format!("D:P(A;;GA;;;{})", me()));
-        client.send(&Request::Unmount { point: "X:".into() }).unwrap();
-        assert!(matches!(server.receive(MAX_REQUEST).unwrap(), Request::Unmount { point } if point == "X:"));
+        client.send(&Request::Unmount { point: "X:".into(), force: false }).unwrap();
+        assert!(matches!(server.receive(MAX_REQUEST).unwrap(), Request::Unmount { point, force: false } if point == "X:"));
         server.send(&Response::Ok).unwrap();
         assert!(matches!(client.receive(MAX_RESPONSE).unwrap(), Response::Ok));
     }

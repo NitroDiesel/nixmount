@@ -273,14 +273,14 @@ pub fn scan_disks() -> Vec<Volume> {
 
 /// Describes an image file for the volume list.
 pub fn describe_image(path: &Path) -> Volume {
-    describe_opened(path, FileDev::stable(path, false))
+    describe_opened(path, FileDev::stable(path, false).map(|f| Arc::new(f) as _))
 }
 
 /// The same for one that was opened already, or couldn't be.
-pub fn describe_opened(path: &Path, file: Result<FileDev>) -> Volume {
+pub fn describe_opened(path: &Path, file: Result<Arc<dyn BlockDev>>) -> Volume {
     let mut v = unread(&Target::Image { path: path.to_path_buf(), partition: None }, "image");
-    v.size = file.as_ref().map_or(0, BlockDev::len);
-    enrich(&mut v, file.and_then(|f| image_devices(Arc::new(f), None)));
+    v.size = file.as_ref().map_or(0, |f| f.len());
+    enrich(&mut v, file.and_then(|f| image_devices(f, None)));
     if v.error.is_some() {
         v.mountable = false;
     }

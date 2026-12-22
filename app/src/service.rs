@@ -1,10 +1,10 @@
 //! The Windows service: owns all mounts, so they outlive the interface, reach every
 //! logon session, and shut down cleanly with the machine.
-use crate::attempt::{within, LOOK_LIMIT};
+use crate::attempt::{within, Attempt, LOOK_LIMIT};
 use crate::caller::Caller;
 use crate::config::{Automount, Config};
 use crate::ipc::{self, Request, Response, ScrubState, Secret};
-use crate::mounts::{Found, MountRequest, Mounts};
+use crate::mounts::{Found, MountRequest, Mounts, NEEDS_ADMIN};
 use crate::volumes;
 use crate::wide;
 use fscore::{FileDev, Filesystem, FsError};
@@ -199,7 +199,8 @@ fn automount(mounts: &Arc<Mounts>) -> bool {
 /// they can open themselves and drives they mounted. `Mounts` checks whose those are.
 fn for_everyone(r: &Request) -> bool {
     match r {
-        Request::Status { .. } | Request::Scan | Request::Unmount { .. } | Request::Scrub { .. } | Request::ScrubProgress { .. } => true,
+        Request::Status { .. } | Request::Scan | Request::Scrub { .. } | Request::ScrubProgress { .. } => true,
+        Request::Unmount { force, .. } => !force,
         Request::Mount { mount, key } => key.is_none() && matches!(mount.target, volumes::Target::Image { .. }),
         Request::Sync
         | Request::Snapshot { .. }
@@ -213,7 +214,7 @@ fn handle(who: &Caller, r: Request) -> Response {
     let Some(s) = STATE.get() else { return Response::Error("service is starting".into()) };
     let done = |r: Result<(), String>| r.map_or_else(Response::Error, |()| Response::Ok);
     if !who.admin && !for_everyone(&r) {
-        return Response::Error("administrator rights are needed for that".into());
+        return Response::Error(NEEDS_ADMIN.into());
     }
     match r {
         Request::Status { seen } => {
@@ -255,7 +256,7 @@ fn handle(who: &Caller, r: Request) -> Response {
         Request::Mount { mount, key } => {
             s.mounts.mount(mount, key.map(Secret::into_key), who).map_or_else(Response::Error, Response::Mounted)
         }
-        Request::Unmount { point } => {
+        Request::Unmount { point, force } => {
             let found = match s.mounts.find(&point, who) {
                 Ok(found) => found,
                 Err(e) => return Response::Error(e),
@@ -266,11 +267,17 @@ fn handle(who: &Caller, r: Request) -> Response {
             if let Some(u) = &uuid {
                 dismissed().insert(u.clone());
             }
-            let result = s.mounts.unmount(found);
-            if let (Err(_), Some(u)) = (&result, &uuid) {
+            let result = s.mounts.unmount(found, force);
+            if let (Err(_) | Ok(false), Some(u)) = (&result, &uuid) {
                 dismissed().remove(u);
             }
-            done(result)
+            match result {
+                Ok(false) => {
+                    let e = format!("files on {point} are still open. Close the programs and folders that use it, then try again");
+                    if who.admin { Response::InUse(e) } else { Response::Error(e) }
+                }
+                other => done(other.map(drop)),
+            }
         }
         Request::Sync => done(s.mounts.sync_all()),
         Request::Scrub { point } => {
@@ -299,9 +306,9 @@ fn handle(who: &Caller, r: Request) -> Response {
 
 /// Describes an image for `who`, as far as they may read it.
 fn look_at(path: &Path, who: &Caller) -> volumes::Volume {
-    let look = || {
+    let look = |attempt: &Arc<Attempt>| {
         let file = who.look_at_image(path).map_err(FsError::Unsupported).and_then(|f| FileDev::from_file(f, false));
-        Ok(volumes::describe_opened(path, file))
+        Ok(volumes::describe_opened(path, file.map(|f| attempt.guard(Arc::new(f)))))
     };
     within(LOOK_LIMIT, look).unwrap_or_else(|e| volumes::describe_opened(path, Err(FsError::Unsupported(e))))
 }
@@ -310,14 +317,14 @@ fn look_at(path: &Path, who: &Caller) -> volumes::Volume {
 fn may_automount(m: &MountRequest, who: &Caller, mounts: &Mounts) -> Result<(), String> {
     m.check_host(false)?;
     let encrypted = match &m.target {
-        volumes::Target::Image { path, partition } => within(LOOK_LIMIT, || {
+        volumes::Target::Image { path, partition } => within(LOOK_LIMIT, |attempt| {
             who.check_automatic(path)?;
             // One that is mounted can't be opened again, and has no secrets either.
             if mounts.has(&m.target) {
                 return Ok(false);
             }
             let file = FileDev::from_file(who.look_at_image(path)?, false).map_err(|e| e.to_string())?;
-            let devs = volumes::image_devices(Arc::new(file), *partition).map_err(|e| e.to_string())?;
+            let devs = volumes::image_devices(attempt.guard(Arc::new(file)), *partition).map_err(|e| e.to_string())?;
             Ok(volumes::luks_on(&devs).is_some())
         })?,
         disk => volumes::luks_header(disk).is_some(),
@@ -715,11 +722,12 @@ mod permission_tests {
         let point = || String::from("X:");
         assert!(for_everyone(&mount(image(), false)));
         assert!(for_everyone(&Request::Status { seen: 0 }) && for_everyone(&Request::Scan));
-        assert!(for_everyone(&Request::Unmount { point: point() }));
+        assert!(for_everyone(&Request::Unmount { point: point(), force: false }));
         for r in [
             mount(image(), true),
             mount(volumes::Target::Partition { disk: 0, part: 1 }, false),
             mount(volumes::Target::Group { members: vec![(0, 1)] }, false),
+            Request::Unmount { point: point(), force: true },
             Request::Sync,
             Request::Snapshot { point: point(), name: "s".into(), read_only: true },
             Request::CreateSubvolume { point: point(), name: "s".into() },

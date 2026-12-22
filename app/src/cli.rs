@@ -26,6 +26,7 @@ Usage:
   nixmount import <target> <local-file> </new/path> --rw --uuid <UUID>
                                   Create one new file on an offline volume
   nixmount unmount <X:>           Commit and detach, or cancel a mount under way
+      --force                     Even if files are open there. Needs administrator rights
   nixmount automount on|off <target> [X:]   Mount whenever the volume is present
   nixmount sync                   Commit all mounted volumes now
   nixmount ls <target> [path]     List a directory without mounting
@@ -403,7 +404,11 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             }
         }
         "unmount" => {
-            call(&Request::Unmount { point: arg(0)? })?;
+            let force = take_flag(&mut args, "--force");
+            let point = args.first().cloned().ok_or(USAGE)?;
+            if let Response::InUse(e) = call(&Request::Unmount { point, force })? {
+                return Err(format!("{e}. With --force it is unmounted anyway, and programs lose what they haven't saved there"));
+            }
             println!("Unmounted.");
         }
         "automount" => {

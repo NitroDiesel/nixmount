@@ -338,6 +338,8 @@ enum Msg {
     /// The user unmounted what was at `point`.
     /// `volume` was written to, so it is read again before this arrives.
     Unmounted { point: String, note: String, volume: Option<Box<Volume>> },
+    /// Files are open there, which an administrator can ignore. `done` is for when it is unmounted.
+    InUse { what: String, error: String, done: Box<Msg> },
     /// The automatic mount of `volume` was saved with these options.
     AutoSaved { volume: Box<Volume>, choice: Choice },
     Failed(String),
@@ -1020,6 +1022,7 @@ impl App {
                     };
                     Msg::Done { note: Some(text) }
                 }
+                Ok(Response::InUse(error)) => Msg::InUse { what, error, done: Box::new(done) },
                 Ok(Response::Error(e)) => Msg::Failed(format!("{what}: {e}")),
                 Ok(_) => Msg::Failed(format!("{what}: {WRONG_ANSWER}")),
                 Err(e) => Msg::Failed(format!("{what}: the service didn't answer: {e}")),
@@ -1081,7 +1084,7 @@ impl App {
                 let label = if writable { "Saving the last changes and detaching…" } else { "Detaching…" };
                 let what = format!("Couldn't detach {name}");
                 let volume = self.current().filter(|v| writable && is_image(v) && !v.encrypted).cloned().map(Box::new);
-                self.request(label, what, Request::Unmount { point: point.clone() }, Msg::Unmounted { point, note, volume });
+                self.request(label, what, Request::Unmount { point: point.clone(), force: false }, Msg::Unmounted { point, note, volume });
             }
             Act::OpenFolder => {
                 if let Some(point) = self.mount_point() {
@@ -1171,9 +1174,9 @@ impl App {
         let Some(point) = self.opening().map(|m| m.mount_point.clone()) else { return };
         let call = self.host.call.clone();
         self.wnd().work(Msg::Cancelled(Some(CRASHED.into())), move |_| {
-            Some(Msg::Cancelled(match call(&Request::Unmount { point }) {
+            Some(Msg::Cancelled(match call(&Request::Unmount { point, force: false }) {
                 Ok(Response::Ok) => None,
-                Ok(Response::Error(e)) => Some(e),
+                Ok(Response::Error(e) | Response::InUse(e)) => Some(e),
                 Ok(_) => Some(WRONG_ANSWER.into()),
                 Err(e) => Some(format!("the service didn't answer: {e}")),
             }))
@@ -1631,6 +1634,18 @@ impl App {
                 self.banner = Some((false, note));
                 self.mounts.retain(|m| m.mount_point != point);
                 self.refresh_status();
+            }
+            Msg::InUse { what, error, done } => {
+                self.busy = None;
+                let point = match &*done { Msg::Unmounted { point, .. } => point.clone(), _ => String::new() };
+                let text = "Files there are still open. Whoever uses them loses what they haven't saved yet, and their \
+                            programs get errors until they open the files again.";
+                if self.confirm((format!("Unmount {point} anyway?"), text.into())) {
+                    self.request("Detaching…", what, Request::Unmount { point, force: true }, *done);
+                } else {
+                    self.banner = Some((true, format!("{what}: {error}")));
+                    self.refresh_status();
+                }
             }
             Msg::AutoSaved { volume, choice } => {
                 self.busy = None;
@@ -3553,6 +3568,28 @@ mod tests {
             pump(&mut a);
         }
         assert_eq!(a.banner, Some((false, "fedora-root is detached from L:".into())));
+    }
+
+    /// The service offers that to administrators only, and it takes a second yes.
+    #[test]
+    fn a_drive_in_use_can_be_unmounted_anyway() {
+        for yes in [true, false] {
+            let mut a = staged(true, "image-mounted", 1000, 640, 1.0);
+            let log = connect(&mut a, |r| match r {
+                Request::Unmount { force: true, .. } => Response::Ok,
+                Request::Unmount { .. } => Response::InUse("files on L: are still open".into()),
+                _ => answer(vec![]),
+            });
+            if !yes {
+                a.host.ask = |_, _, _| false;
+            }
+            a.act(Act::Unmount);
+            finish(&mut a);
+            let forced = log.lock().unwrap().iter().filter(|r| r["Unmount"]["force"] == true).count();
+            let (bad, text) = a.banner.clone().unwrap();
+            assert_eq!((forced == 1, bad), (yes, !yes), "{text}");
+            assert!(text.contains(if yes { "detached" } else { "still open" }), "{text}");
+        }
     }
 
     #[test]

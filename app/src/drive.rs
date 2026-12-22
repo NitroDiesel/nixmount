@@ -16,8 +16,8 @@ pub const MISSING: &str = "the NixMount driver isn't running, so there are no wr
 const ELSEWHERE: &str = "the NixMount driver is in use by another program";
 pub const FAILED: &str = "Its image can't be reached any more. The disk it is on may have been unplugged";
 
-/// The right to the driver's one drive. Held from before the image is opened until after it is
-/// closed again, so two people asking at once can't both get past the check.
+/// The right to the driver's one drive. Held from before the volume in the image is opened, which
+/// can already change it, until after it is closed again.
 pub struct Claim(Arc<AtomicBool>);
 
 impl Claim {

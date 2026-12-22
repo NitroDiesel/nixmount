@@ -25,6 +25,8 @@ const LATE: &str = "another program is holding on to the image. Close it and try
 #[derive(Default)]
 pub struct Attempt {
     cancelled: AtomicBool,
+    /// The time for what is under way is over.
+    late: AtomicBool,
     /// What was opened is in use now, so its reads and writes are no longer interrupted.
     settled: AtomicBool,
     lock: Mutex<()>,
@@ -78,7 +80,7 @@ impl Attempt {
         }
         let shortage = |e: std::io::Error| format!("Windows is short of something: {e}");
         let thread = this_thread().map_err(shortage)?;
-        let (over, late) = (AtomicBool::new(false), AtomicBool::new(false));
+        let over = AtomicBool::new(false);
         let deadline = limit.map(|l| Instant::now() + l);
         let result = std::thread::scope(|scope| {
             let watch = || {
@@ -86,14 +88,14 @@ impl Attempt {
                 while !over.load(Ordering::Acquire) {
                     let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
                     if self.cancelled() || left.is_some_and(|l| l.is_zero()) {
-                        late.store(!self.cancelled(), Ordering::Release);
+                        self.late.store(!self.cancelled(), Ordering::Release);
                         // Under the lock, so never once the work is over. And again and again:
                         // it only ends what is being waited for at this moment.
                         // SAFETY: a valid thread handle. If nothing is under way it does nothing.
                         unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
                     }
                     let nap = match left {
-                        _ if self.cancelled() || late.load(Ordering::Acquire) => Some(Duration::from_millis(20)),
+                        _ if self.cancelled() || self.late.load(Ordering::Acquire) => Some(Duration::from_millis(20)),
                         left => left,
                     };
                     guard = match nap {
@@ -106,9 +108,11 @@ impl Attempt {
             let _over = Over(self, &over);
             f()
         });
+        // It may have worked out at the last moment.
+        let late = self.late.swap(false, Ordering::AcqRel);
         result.map_err(|e| match () {
             () if self.cancelled() => CANCELLED.into(),
-            () if late.load(Ordering::Acquire) => LATE.into(),
+            () if late => LATE.into(),
             () => e,
         })
     }
@@ -118,16 +122,17 @@ impl Attempt {
         self.settled.store(true, Ordering::Release);
     }
 
-    /// `dev`, which fails once this attempt is cancelled. Reads that Windows has the answer to
-    /// right away would otherwise go on.
+    /// `dev`, which fails once this attempt is cancelled or out of time. Reads that Windows has
+    /// the answer to right away would otherwise go on.
     pub fn guard(self: &Arc<Self>, dev: Arc<dyn BlockDev>) -> Arc<dyn BlockDev> {
         Arc::new(Guarded { dev, attempt: self.clone() })
     }
 }
 
-/// As [`Attempt::run`], for something nobody can cancel.
-pub fn within<T>(limit: Duration, f: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, String> {
-    Attempt::default().run(Some(limit), f)
+/// As [`Attempt::run`], for something nobody can cancel. `f` gets the attempt, to guard devices.
+pub fn within<T>(limit: Duration, f: impl FnOnce(&Arc<Attempt>) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
+    let attempt = Arc::<Attempt>::default();
+    attempt.run(Some(limit), || f(&attempt))
 }
 
 struct Guarded {
@@ -137,8 +142,14 @@ struct Guarded {
 
 impl Guarded {
     fn check(&self) -> Result<()> {
-        if self.attempt.cancelled() && !self.attempt.settled.load(Ordering::Acquire) {
+        if self.attempt.settled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.attempt.cancelled() {
             return Err(FsError::Unsupported(CANCELLED.into()));
+        }
+        if self.attempt.late.load(Ordering::Acquire) {
+            return Err(FsError::Unsupported("it took too long to read".into()));
         }
         Ok(())
     }
@@ -224,11 +235,26 @@ pub mod tests {
         let p = scratch("held");
         let held = Held::new(&p);
         let start = Instant::now();
-        assert_eq!(within(Duration::from_millis(300), || open(&p)).unwrap_err(), LATE);
+        assert_eq!(within(Duration::from_millis(300), |_| open(&p)).unwrap_err(), LATE);
         assert!(start.elapsed() >= Duration::from_millis(300) && start.elapsed() < Duration::from_secs(5));
         drop(held);
-        within(Duration::from_secs(5), || open(&p)).unwrap();
+        within(Duration::from_secs(5), |_| open(&p)).unwrap();
         std::fs::remove_file(&p).unwrap();
+    }
+
+    /// Windows has what is read here at once, so there is nothing to interrupt.
+    #[test]
+    fn work_without_waiting_ends_in_time_too() {
+        let start = Instant::now();
+        let r = within(Duration::from_millis(100), |attempt| -> std::result::Result<(), String> {
+            let dev = attempt.guard(Arc::new(fscore::MemDev::new(vec![0; 4096])));
+            while start.elapsed() < Duration::from_secs(20) {
+                dev.read_at(0, &mut [0; 512]).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+        assert_eq!(r.unwrap_err(), LATE);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
