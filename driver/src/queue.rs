@@ -133,6 +133,7 @@ mod exchange {
     static mut FREE: MaybeUninit<KSEMAPHORE> = MaybeUninit::uninit();
     static mut POSTED: MaybeUninit<KSEMAPHORE> = MaybeUninit::uninit();
     static mut LARGE: MaybeUninit<KSEMAPHORE> = MaybeUninit::uninit();
+    static mut CLOSING: MaybeUninit<KSEMAPHORE> = MaybeUninit::uninit();
 
     fn answered(slot: usize) -> *mut KEVENT {
         (&raw mut ANSWERED)
@@ -149,6 +150,7 @@ mod exchange {
             KeInitializeSemaphore((&raw mut FREE).cast(), SLOTS as i32, SLOTS as i32);
             KeInitializeSemaphore((&raw mut POSTED).cast(), 0, i32::MAX);
             KeInitializeSemaphore((&raw mut LARGE).cast(), LARGE_WRITES, LARGE_WRITES);
+            KeInitializeSemaphore((&raw mut CLOSING).cast(), 1, 1);
         }
     }
 
@@ -166,6 +168,11 @@ mod exchange {
 
         pub(crate) fn large_write() -> Self {
             Self::take((&raw mut LARGE).cast())
+        }
+
+        /// To close idle files, one thread at a time.
+        pub(crate) fn closing() -> Self {
+            Self::take((&raw mut CLOSING).cast())
         }
     }
 

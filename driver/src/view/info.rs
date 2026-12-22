@@ -421,7 +421,7 @@ impl Context<'_> {
         match self.rpc(op, to, name, &mut []) {
             Ok(_) => Ok(()),
             // The target may only be open because of pages left from an
-            // earlier mapping.
+            // earlier mapping, which another thread may be closing already.
             Err(STATUS_SHARING_VIOLATION) if op == Op::Replace => {
                 close_idle(|session| session == self.fcb.session);
                 self.rpc(op, to, name, &mut []).map(|_| ())

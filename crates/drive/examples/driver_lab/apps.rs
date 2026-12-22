@@ -116,6 +116,7 @@ pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Resul
     hard_links(drive)?;
     program(drive, added)?;
     saves(drive, added)?;
+    parallel_saves(drive)?;
     temporary(drive)?;
     transfers(name, drive, added)
 }
@@ -622,6 +623,36 @@ fn times_while_mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
     step("after unmapping")?;
     added.insert(rel, Node::File(model));
     println!("times of a mapped file passed");
+    Ok(())
+}
+
+/// Windows keeps files open that were mapped until a moment ago. Saves that
+/// replace such files at the same time all have to wait until they are closed.
+fn parallel_saves(drive: &Mapping) -> io::Result<()> {
+    let save = |i: u64| -> io::Result<()> {
+        let rel = |what: &str| format!("{HOME}/{what}-{i}");
+        let (draft, target) = (rel("side draft"), rel("side target"));
+        create_new(drive, &target)?.write_all(&pattern(i, 30_000))?;
+        for round in 0..60 {
+            let old = open_rw(&on(drive, &target))?;
+            let view = Mapped::new(&old, 30_000, true)?;
+            view.put(100, b"changed");
+            drop((view, old));
+            let model = pattern(100 + i + round, 30_000);
+            create_new(drive, &draft)?.write_all(&model)?;
+            fs::rename(on(drive, &draft), on(drive, &target))
+                .at(format_args!("replace {target} in round {round}"))?;
+            same(&fs::read(on(drive, &target))?, &model, "saved file")?;
+        }
+        fs::remove_file(on(drive, &target))
+    };
+    thread::scope(|scope| {
+        let threads: Vec<_> = (0..8).map(|i| scope.spawn(move || save(i))).collect();
+        threads
+            .into_iter()
+            .try_for_each(|t| t.join().expect("saving panicked"))
+    })?;
+    println!("simultaneous saves over mapped files passed");
     Ok(())
 }
 

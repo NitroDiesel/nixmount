@@ -9,7 +9,7 @@ mod info;
 mod open;
 pub(crate) use open::open_device;
 
-use crate::queue::{end_open, live_session, rpc, Locked};
+use crate::queue::{end_open, live_session, rpc, Locked, Permit};
 use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
@@ -37,7 +37,7 @@ use windows_sys::{
 // This object serves files, not raw disk sectors. Windows uses its type to
 // classify file handles, including FileStream opens from managed applications.
 pub const TYPE: u32 = 0x0000_0008; // FILE_DEVICE_DISK_FILE_SYSTEM
-type Result<T> = core::result::Result<T, NTSTATUS>;
+type Result<T, E = NTSTATUS> = core::result::Result<T, E>;
 /// Status and byte count. A warning still returns its bytes.
 type Done = (NTSTATUS, usize);
 
@@ -250,8 +250,9 @@ impl Fcb {
     /// of an ended session have nowhere to go. They are discarded, or else
     /// Windows would keep the file to try again.
     fn close_sections(&self) {
-        // SAFETY: at PASSIVE_LEVEL without locks. The caller's reference keeps
-        // the section pointers alive.
+        // SAFETY: at PASSIVE_LEVEL. At most the lock of this file is held,
+        // which these calls may take again. The caller's reference keeps the
+        // section pointers alive.
         unsafe {
             if self.mapped() {
                 if live_session() == self.session {
@@ -271,7 +272,15 @@ impl Fcb {
 /// Files whose handles are all closed stay open while Windows remembers their
 /// mapped pages, for example after a program has exited. This lets go of them
 /// in the chosen sessions. The choice is made under a spin lock.
+///
+/// One thread at a time: whoever comes second also needs the files that the
+/// first is still closing. The first never waits for the second, only for
+/// answers of the service, and those end with its session at the latest.
 pub(crate) fn close_idle(chosen: impl Fn(u64) -> bool) {
+    // SAFETY: left again below. Otherwise a suspended thread could keep the
+    // permit forever.
+    unsafe { KeEnterCriticalRegion() };
+    let permit = Permit::closing();
     let pass = FILES.with(|t| {
         t.pass = t.pass.wrapping_add(1);
         t.pass
@@ -284,9 +293,7 @@ pub(crate) fn close_idle(chosen: impl Fn(u64) -> bool) {
                 // SAFETY: entries stay alive while the table is locked.
                 unsafe {
                     while !f.is_null() {
-                        // Not yet seen by this pass or a later one, which may
-                        // run at the same time.
-                        let unseen = ((*f).pass.wrapping_sub(pass) as i32) < 0;
+                        let unseen = (*f).pass != pass;
                         if chosen((*f).session) && (*f).handles == 0 && unseen {
                             (*f).pass = pass;
                             (*f).refs += 1;
@@ -300,7 +307,7 @@ pub(crate) fn close_idle(chosen: impl Fn(u64) -> bool) {
             ptr::null_mut()
         });
         if found.is_null() {
-            return;
+            break;
         }
         // SAFETY: the reference taken above.
         unsafe {
@@ -308,6 +315,9 @@ pub(crate) fn close_idle(chosen: impl Fn(u64) -> bool) {
             Fcb::release(found);
         }
     }
+    drop(permit);
+    // SAFETY: entered above.
+    unsafe { KeLeaveCriticalRegion() };
 }
 
 /// Everything about one request on an open file.
