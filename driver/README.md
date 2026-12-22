@@ -6,8 +6,9 @@ translates Windows requests for it. Neither WinFsp nor WinBtrfs is involved.
 
 **Development only.** The normal driver creates a restricted control device and
 reports zero mount and write capabilities. The separate lab build adds a drive
-letter, which serves disposable test images in an isolated VM. Neither build opens
-physical disks. Both are excluded from installation and release.
+letter, for test images in an isolated VM. The [desktop app](../docs/guide.md#two-kinds-of-drive-letters)
+uses it for image files when it finds it running. Neither build opens physical disks.
+Both are excluded from installation and release, and the app never installs or starts them.
 
 ## Build and inspect
 
@@ -132,6 +133,12 @@ scripts, [`explorer-transfer.ps1`](explorer-transfer.md) for File Explorer and
 [`check-apps.sh`](check-apps.sh) and [`check-desktop.sh`](check-desktop.sh) verify what
 they left.
 
+### Desktop app
+
+Start the lab driver, install the app in the VM and use it as the unelevated desktop user.
+[`access-check.ps1`](access-check.ps1) and [`explorer-transfer.ps1`](explorer-transfer.md)
+work on its drives too. Unmount before stopping the driver.
+
 ### Results of 2026-12-22
 
 - All modes in the table passed on ext4 and Btrfs in a Windows 11 VM. So did the
@@ -143,6 +150,12 @@ they left.
 - Twelve images whose service was killed, whose disk was detached or which failed
   themselves were replayed by the Linux kernel. Every file that had been flushed was intact, and `e2fsck` and
   `btrfs check` found no errors. Interrupted requests failed within 0.3 seconds.
+- The desktop app's window, worked through UI Automation by the unelevated user, mounted
+  ext4 and Btrfs images for writing. What Explorer and Command Prompt wrote was the same after
+  mounting again, and Linux found no errors. A second user, a network logon and a
+  low-integrity program could not write, and the service refused images they may not open.
+  Unplugging the image's disk, stopping and killing the service each removed the letter within
+  three seconds with a message. The write test also passed with Driver Verifier.
 - Writing 32 MiB to Btrfs in 4 MiB calls, flushing each one, took a median of 351 ms
   (91 MiB/s) over six runs. This measures the guest, filesystem and virtual disk
   together.

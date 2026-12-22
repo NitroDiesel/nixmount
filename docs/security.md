@@ -7,17 +7,22 @@ Filesystem parsers are a classic target, because the data is complex, attacker-c
 traditionally parsed in the kernel.
 
 The second threat is **an unprivileged local user** trying to use NixMount's privileged service
-to gain access they shouldn't have.
+to gain access they shouldn't have, or a sandboxed program trying to use its user's access. The
+service takes requests from everyone signed in, so it must never do for them what they couldn't
+do themselves.
 
 NixMount doesn't defend against an administrator, or against someone with physical access to an
 unencrypted disk. Linux permissions aren't enforced on Windows.
 
 ## Hostile disks
 
-- **User-mode parsing.** The desktop app loads no NixMount kernel driver. Even in
-  the [isolated driver lab](../driver/README.md), the filesystem engines run in
-  user mode. The lab driver handles Windows I/O and validates protocol messages.
-  Its kernel code is experimental and should only run in a disposable VM.
+- **User-mode parsing.** The filesystem engines run in user mode, also for a drive served
+  through the [driver](../driver/README.md). That handles Windows I/O and validates protocol
+  messages. The desktop app never installs or loads it. Its kernel code is experimental and
+  should only run in a disposable VM.
+- **Parsing as SYSTEM.** Anyone signed in can have the service open an image of theirs while
+  the driver runs. A flaw in an engine would then be a flaw in a SYSTEM process. The next
+  three points are what stands against that.
 - **Lab writes.** The lab client accepts no caller-supplied device or image paths.
   Its writable sources are copies of the two embedded fixtures, kept in memory
   or in new files under `C:\NixMount-Lab`. The control device accepts only SYSTEM
@@ -46,10 +51,29 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
 
 The service runs as SYSTEM, so its boundaries matter:
 
-- Its named pipe admits only SYSTEM and Administrators, and rejects remote clients. Claiming the
-  first instance detects an existing pipe. Clients verify privileged ownership, refuse
-  impersonation and check the service manager's process ID before sending a key.
-- Messages are size-limited and decoded with a schema, not parsed by hand.
+- **Who can ask.** Its named pipe admits SYSTEM, administrators and people signed in to this PC.
+  It turns away remote clients, network and batch logons, app containers and programs below medium
+  integrity. Claiming the first instance detects an existing pipe, and clients may not create
+  another. Clients verify privileged ownership before they send anything, let the service act as
+  them only for a mount, and check the service manager's process ID before sending a key.
+- **What they can ask.** The service looks at the sender of every request. Without administrator
+  rights they can mount an unencrypted image file, and see, verify and unmount their own drives.
+  Everything else, such as disks, automatic mounts and snapshots, is refused. A letter that
+  belongs to somebody else gets the same answer as one that isn't mounted.
+- **Images are opened as the person who asked.** So the service reaches no file they couldn't,
+  and writing needs their permission to change it. A path must be a plain `C:\folder\file`. Shares,
+  devices, raw volumes, streams and `\\?\` forms are refused before anything is opened. What was
+  opened is checked again: it must be a real file, not a link, on a fixed or removable volume of
+  this PC. The service uses that handle from then on and never opens the name a second time, so
+  swapping the file changes nothing. The handle is exclusive for writing.
+- **Who can write.** The write grant names the one logon that asked, and no mount writes unless
+  the request says so. Everybody else can only read, see
+  [the driver's rules](../driver/README.md#who-may-do-what). A drive outlives a sign-out, but
+  the grant does not.
+- **Nobody can tie it up.** One sign-in has at most 16 connections, a request has at most 64 KiB,
+  and a client that stalls for 10 seconds is dropped. Messages are decoded with a schema, not
+  parsed by hand. The driver serves one drive, so a person who keeps one mounted does keep others
+  from mounting. An administrator can unmount it.
 - It runs from `Program Files`, not from wherever it was downloaded, and its path is quoted. A
   service binary in a user-writable folder would be a privilege-escalation hole.
 - The settings decide what the service mounts, so they live in `settings` beside the installed
@@ -62,8 +86,10 @@ The service runs as SYSTEM, so its boundaries matter:
   earlier install locked it. A folder anyone else made is neither believed nor touched.
 - The native provider loads ProjectedFSLib from System32. Local projection caches are
   readable by signed-in users. Encrypted volumes cannot be projected.
-- The separate development driver restricts its control device to SYSTEM and Administrators.
-  The desktop installer never installs or starts the driver.
+- The driver's control device accepts only SYSTEM and administrators. For everyone else the
+  service is the only way to it. The desktop installer never installs or starts the driver.
+- The window remembers added images in a list in the user's own profile. A window opened as
+  administrator reads the same list, and treats what is on it as an untrusted image.
 
 ## Encrypted volumes
 
@@ -90,6 +116,8 @@ makes installers a classic target:
 
 ## Data safety
 
+- A drive that loses its image or its service disappears at once, and its owner is told. Programs
+  get an error and are not left waiting.
 - Volumes mount read-only by default, and read-only mounts open the device without write access.
 - Offline import locks the partition so nothing else can write to it at the same time.
 - Unknown features are never ignored: an unknown incompatible feature refuses the mount, and an
@@ -100,7 +128,7 @@ makes installers a classic target:
 
 | Problem in the original | NixMount |
 |---|---|
-| `Ext2Srv` asked for a pipe DACL granting full control to Guests and Anonymous | Pipe limited to SYSTEM and Administrators |
+| `Ext2Srv` asked for a pipe DACL granting full control to Guests and Anonymous | Pipe limited to people signed in, and every request checked against its sender |
 | Parsing untrusted disks in kernel mode | Safe user-mode code |
 | A setting forced writing past safety checks (Ext3ForceWriting) | No override exists |
 | Read-only mounts could replay a journal to disk | Recovery happens in memory |
@@ -108,7 +136,8 @@ makes installers a classic target:
 
 ## Limits to be aware of
 
-- Volume-level permissions: every signed-in user can read a mounted volume. See the
+- Volume-level permissions: every signed-in user can read a mounted volume, including an image
+  only its owner could read as a file. The window says so before mounting. See the
   [guide](guide.md#permissions).
 - `NixMount-Setup.exe` isn't code-signed, so Windows can't vouch for it. Check it against the
   published SHA-256 hash, or build it from source.

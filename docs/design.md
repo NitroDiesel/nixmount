@@ -3,7 +3,7 @@
 ## Why user mode
 
 The filesystem engines run in user mode. They use safe Rust and share the same traits
-on Windows and Linux. The desktop executable currently uses Windows ProjFS.
+on Windows and Linux. The desktop executable uses two hosts for drive letters.
 
 * The provider dynamically loads ProjectedFSLib from System32. Windows asks it
   for sorted directory entries, placeholder metadata and aligned byte ranges. Each
@@ -13,10 +13,15 @@ on Windows and Linux. The desktop executable currently uses Windows ProjFS.
   the exact drive mapping and stops callbacks before removing the cache.
 * The [independent driver](../driver/README.md) builds separately. Its control
   device owns a bounded queue. Only the lab build exposes a file namespace.
-  A temporary DOS drive letter routes Windows requests to a user-mode worker
-  serving embedded images. Writable sessions require a separate lab binding,
-  explicit worker permission and an engine that accepted a writable mount.
-  The desktop application continues to use ProjFS.
+  Its drive letter routes Windows requests to a user-mode worker. While it runs,
+  the service is that worker for image files. A writable session needs a request
+  for it, an image its owner may change and an engine that accepted a writable mount.
+
+An image goes to the driver if it runs, and everything else to ProjFS. ProjFS keeps
+its place because it needs no driver and serves disks and several volumes at once.
+Falling back from one to the other is never silent for writing: such a request fails
+without the driver. Mounts at startup stay with ProjFS, as a write grant names one
+desktop logon.
 
 ## Setup
 
@@ -34,20 +39,24 @@ crates/luks     LUKS1/LUKS2 unlocking and sector encryption   #![forbid(unsafe_c
 crates/image    Portable read-only tool and shared export logic
 crates/drive-protocol  Shared no_std request format
 crates/drive    User-mode drive session and file handles
+                  host.rs     Client of the driver's control device
 driver          Separate x64 kernel control device
 app             The Windows executable:
                   projected.rs  Native read-only provider
                   import.rs   Offline creation of new files
                   driver.rs   Driver status probe
                   service.rs  Owns the mounts, as a Windows service
+                  mounts.rs   The mounts and whose they are   drive.rs  Those through the driver
                   ipc.rs      Named-pipe protocol between the interface and the service
+                  caller.rs   Who sent a request, and opening an image as them
                   disk.rs     Raw partition access and enumeration
                   gui.rs      The interface     canvas.rs  Its software renderer
+                  access.rs   The interface for screen readers
                   cli.rs      The command line
 ```
 
-The Windows app and kernel driver use `unsafe` for OS calls. The drive dispatcher
-and its shared protocol forbid unsafe Rust.
+The Windows app, the kernel driver and the driver's client in `host.rs` use `unsafe` for
+OS calls. The rest of the drive dispatcher and its shared protocol contain none.
 
 Engines know nothing about Windows. They see a `BlockDev` (read, write, flush) and expose a
 `Filesystem` keyed by inode. Everything else is built on those two traits, including the crash
@@ -129,8 +138,9 @@ The window is plain Win32. Shapes are rasterized into a DIB by `canvas.rs` and t
 GDI, with no GPU context or toolkit. It repaints only when state changes: nothing animates, and
 with nothing mounted there are no timers at all. Slow work runs on threads that post results back.
 
-The custom drawing has a cost: screen readers can't see the window. Everything it does is
-available from the command line, which they can.
+Screen readers can't see painted text, so `access.rs` describes what was painted last through
+`IAccessible`, which Windows passes on to UI Automation. A test checks that everything painted
+can be read, and everything clickable pressed, by name. The VM tests work the window this way.
 
 ## Verification
 

@@ -6,16 +6,19 @@ Neither driver is required.
 
 ## Current status
 
-**Writable Windows drive letters are in development.** The [independent Rust driver](driver/README.md)
-serves ext4 and Btrfs test images in an isolated Windows 11 VM. There, File Explorer,
-7-Zip, Command Prompt, PowerShell and other programs read and write on the letter
-without elevation, and flushed files survive losing the service or the disk. Linux
-independently verified the images. The desktop app does not load the lab driver or
-offer writable mounts.
+**Writable Windows drive letters work in the lab and are not released.** While the
+[independent Rust driver](driver/README.md) runs, the desktop app mounts an ext4 or
+Btrfs image file as a real drive, without administrator rights. Writing is off until
+you allow it for that mount. This was tested in an isolated Windows 11 VM, with File
+Explorer, Command Prompt and other programs, and Linux verified the images afterwards.
+
+**NixMount never installs or starts that driver.** It is only test-signed, so an
+ordinary PC cannot load it, and the app says so and offers what works without it.
+Physical disks and encrypted volumes have no writable drive letters.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|
-| Native (default) | Experimental read-only drive letters using Windows ProjFS | Browse, export, verify images and import a new file offline |
+| Native (default) | Experimental read-only drive letters using Windows ProjFS. With the lab driver, writable ones for image files | Browse, export, verify images and import a new file offline |
 | `nixmount-image` | None | Portable read-only image inspection, verification and export |
 
 **The native build contains no WinFsp driver or installer.** Its optional Explorer integration
@@ -38,8 +41,8 @@ Use a recent stable Rust toolchain and the Windows SDK to build the desktop prog
 .\target\x86_64-pc-windows-msvc\release\nixmount-image.exe export backup.img /home/me/report.pdf report.pdf
 ```
 
-Run `target/x86_64-pc-windows-msvc/release/nixmount.exe` to browse without installing. For drive letters enable
-Windows Projected File System and select **Install**. Installing over 0.2.4 replaces its service and removes access
+Run `target/x86_64-pc-windows-msvc/release/nixmount.exe` to browse without installing. For read-only drive letters
+enable Windows Projected File System and select **Install**. Installing over 0.2.4 replaces its service and removes access
 to writable mounts. Keep the older installation if you depend on those mounts.
 
 ## How far to trust it
