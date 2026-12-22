@@ -30,6 +30,10 @@ Use offline import for new files. Writable drive letters are [in development](..
 | `encrypt` | Listing only: file contents stay encrypted | Read-only |
 | External journal | Yes, if already clean | Read-only |
 
+Volumes whose block groups have fewer than 256 blocks don't mount. `mke2fs` makes none. A folder with
+more than 128 MiB of entries, which is millions of files, can't be listed in one go or searched
+without its `dir_index`.
+
 Ext4Fsd could not mount `inline_data`, `ea_inode`, `casefold`, `encrypt`, `mmp` or `large_dir`
 volumes at all, and did not journal its writes.
 

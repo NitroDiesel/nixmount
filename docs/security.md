@@ -37,10 +37,12 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
   or an error, and offsets and sizes from the disk are range-checked before use.
 - **Bounded work.** Tree walks, directory walks, journal scans, partition chains and decompression
   all have limits, so a crafted loop or decompression bomb ends in an error. Memory has them too:
-  an ext4 image with an absurd number of block groups or an endless journal is refused, and a
-  block that a tree leads to twice is an error. Within the limits a crafted image can still
-  take a while: the slowest one tested took 18 seconds to mount for writing. Such a mount can be
-  cancelled.
+  an ext4 image with an absurd number of block groups or an endless journal is refused, a
+  block that a tree leads to twice is an error, and changes are written once there are 64 MiB of
+  them. Within the limits a crafted image can still take a while. The slowest one tested took 18
+  seconds to mount for writing. Such a mount can be cancelled. A single request to a mounted volume
+  can't be, but it goes through at most 128 MiB of an ext4 folder. In a folder made to be slow,
+  opening a file took up to 0.8 seconds and a search 6 seconds.
 - **Contained failure.** A panic is caught at the Windows provider callback boundary and fails that one request.
 - **Checksums first.** Btrfs tree blocks are verified and structurally validated before any field
   is used.
@@ -84,6 +86,12 @@ The service runs as SYSTEM, so its boundaries matter:
   not only when the rule is made. An image that ordinary users can change is refused. A rule from
   an older version doesn't say who made it, so there only SYSTEM and administrators count.
   Automatic images are read-only views.
+- **On a removable disk those permissions prove little.** Another PC may have written them, and the
+  Administrators group has the same SID on every PC. So whoever can take the disk away or swap it
+  can put another image in place of the one that was set up, and the service opens it without
+  asking anybody. The new one still has to have the UUID of the rule, which can be copied, and it
+  only gets a read-only view. For an image that mounts automatically, use a disk that stays in
+  the PC.
 - **Who can write.** The write grant names the one logon that asked, and no mount writes unless
   the request says so. Everybody else can only read, see
   [the driver's rules](../driver/README.md#who-may-do-what). A drive outlives a sign-out, but
@@ -95,7 +103,8 @@ The service runs as SYSTEM, so its boundaries matter:
   that isn't finished is listed, and its owner or an administrator can cancel it. Stopping the
   service or Windows doesn't wait for it. Each mounted volume can be verified on its own, so one
   person's pass doesn't block another's. The driver serves one drive, so a person who keeps one
-  mounted does keep others from mounting. An administrator can unmount it.
+  mounted does keep others from mounting. An administrator can unmount it, even while files on it
+  are open. Its owner has to close them first.
 - **A drive only gets a letter that is free for its owner.** A letter counts as taken if the person
   who asks has a network drive or a `subst` there, which the service itself can't see.
 - **Letters of absent disks are kept.** Windows remembers the letter of a disk that isn't connected

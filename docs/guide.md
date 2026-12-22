@@ -38,10 +38,8 @@ else gets a view. A view cannot write, and a real drive is needed to do so safel
 Automatic mounts are always views, since the right to write belongs to one sign-in and
 nobody is signed in when Windows starts.
 
-If you don't choose a letter, NixMount takes a free one. It leaves out your network drives, and
-letters that Windows keeps for disks that aren't connected now, such as a backup disk. Only an
-administrator can ask for one of those by name. Windows then forgets it, and the disk gets
-another letter when you connect it again.
+If you don't choose a letter, NixMount takes a free one. It leaves out your network drives and the
+letters of disks that aren't connected now, see [why](security.md#the-service).
 
 ## Mount a volume
 
@@ -50,7 +48,9 @@ particular one, and select **Mount**. A green dot marks mounted volumes. **Open*
 volume in Explorer.
 
 Choose **Unmount** before unplugging a disk. A view's cache is removed with it. A real
-drive is saved first, and stays if files on it are still open.
+drive is saved first, and stays if files on it are still open. An administrator can unmount it
+anyway, in a window opened as administrator or with `nixmount unmount L: --force`. Programs then
+lose what they haven't saved.
 
 To mount a disk image, select **Add image**. Images with a partition table work too.
 The image must be a file on a disk of this PC, and not a link or on a network share.
@@ -59,11 +59,10 @@ The image must be a file on a disk of this PC, and not a link or on a network sh
 it is plugged in. If you unmount it yourself, it stays unmounted until you unplug it or restart
 Windows.
 
-An image can only mount automatically if other people can't change it. Keep it in a folder where
-only administrators can write, because most folders you make directly on `C:\` are open to
-everyone. This also applies to images you set up with an older version: **an image that
-ordinary users can change no longer comes back by itself.** Change its permissions or move it, then
-turn **Mount automatically** on again.
+An image can only mount automatically if [only administrators can change
+it](security.md#the-service). **One you set up with an older version may no longer come back by
+itself.** Change the permissions of the image file, then turn **Mount automatically** on again.
+Moving the file to another folder on the same disk isn't enough, because it keeps its permissions.
 
 Opening an image stops after 10 seconds if another program is holding on to it. Until then it is
 in the list as being opened, with a **Cancel** button. An administrator sees everybody's and can
@@ -177,11 +176,11 @@ else who uses this PC. It has to be unmounted first.
 **"Windows keeps Z: for a disk that isn't connected now."** Choose another letter, or leave the
 choice to NixMount.
 
-**"Other people can change this image."** See [Mount a volume](#mount-a-volume). An image that
-mounts automatically has to be in a folder that only administrators can change.
+**"Other people can change this image."** An image that mounts automatically needs file permissions
+that let only administrators change it. See [Mount a volume](#mount-a-volume).
 
 **"Files are still open."** Close the programs and folders that use the drive, then unmount
-again.
+again. If they are somebody else's, an administrator can [unmount it anyway](#mount-a-volume).
 
 **The service stopped.** Select **Start service**. Windows also starts it again by itself
 after a crash.

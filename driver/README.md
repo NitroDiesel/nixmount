@@ -160,8 +160,11 @@ work on its drives too. Unmount before stopping the driver.
   couldn't take the service's pipe name in 570,000 attempts, and 14 crafted images didn't stop the
   service. An image held open with an oplock didn't hold up the driver, a service stop or a
   shutdown. A drive whose commit crashed was gone after 2.3 seconds, and ten drives lost while
-  they started left the next one alone. After a third crash in a day Windows waits 30 seconds to start
-  the service, and the letter of its drive stays that long.
+  they started left the next one alone.
+- On 2026-12-23 the desktop app's write and loss checks passed again, after changes to how ext4
+  writes and how a drive ends. Eight more images had no errors on Linux. An administrator's forced
+  unmount took 3.3 seconds while the owner kept writing, and a service stop 5.4 seconds. ext4
+  images made to exhaust memory left the service at 101 MB at most.
 - Writing 32 MiB to Btrfs in 4 MiB calls, flushing each one, took a median of 351 ms
   (91 MiB/s) over six runs. This measures the guest, filesystem and virtual disk
   together.
