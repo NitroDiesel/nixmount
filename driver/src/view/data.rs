@@ -1,12 +1,180 @@
 //! File contents. Reads and writes go straight to the service. Nothing is
-//! cached here, but a mapped file has pages of its own, which are written out
-//! before a transfer and dropped after a write.
+//! cached here, but a mapped file has pages of its own. They are written out
+//! before a read, and a write updates them as well as the service.
 use super::*;
 use nixmount_protocol::{
     reply::{MAX_READ, MAX_WRITE},
     request::{APPEND, MAX_WRITE_REQUEST},
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+/// The lock of a file, which a new mapping needs exclusively.
+struct Held<'a>(&'a Fcb);
+
+impl<'a> Held<'a> {
+    fn exclusive(fcb: &'a Fcb) -> Self {
+        // SAFETY: normal kernel APCs are disabled for the whole request. The
+        // memory manager may already own the resource when it calls from this
+        // same thread, which is allowed.
+        unsafe { ExAcquireResourceExclusiveLite(fcb.resource(), true) };
+        Self(fcb)
+    }
+
+    /// Without a mapping, writers only keep new ones away. With one, they
+    /// take turns, so that the pages end up like the file.
+    fn to_write(fcb: &'a Fcb) -> Self {
+        // SAFETY: as above.
+        unsafe { ExAcquireResourceSharedLite(fcb.resource(), true) };
+        let shared = Self(fcb);
+        if !fcb.mapped() {
+            return shared;
+        }
+        drop(shared);
+        let held = Self::exclusive(fcb);
+        // Pages that no process maps anymore are not worth updating.
+        if fcb.mapped() && fcb.can_shrink(0) {
+            fcb.close_sections();
+        }
+        held
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        // SAFETY: acquired above by this thread.
+        unsafe { ExReleaseResourceLite(self.0.resource()) };
+    }
+}
+
+impl Fcb {
+    /// Whether no process maps data beyond the new end.
+    fn can_shrink(&self, end: i64) -> bool {
+        // SAFETY: at or below APC_LEVEL, with new mappings held off.
+        unsafe { MmCanFileBeTruncated(self.sections(), &end) }
+    }
+}
+
+/// The section of a mapped file, referenced for a moment.
+struct Section(*mut c_void);
+
+impl Section {
+    fn of(fo: *const FILE_OBJECT) -> Result<Self> {
+        const SECTION_MAP_WRITE_READ: u32 = 0x2 | 0x4;
+        const SEC_COMMIT: u32 = 0x0800_0000;
+        const PAGE_READWRITE: u32 = 4;
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            Attributes: OBJ_KERNEL_HANDLE,
+            ..Default::default()
+        };
+        let mut handle = ptr::null_mut();
+        let mut section = ptr::null_mut();
+        // SAFETY: an open file at PASSIVE_LEVEL. Its lock is held exclusively
+        // by this thread, and the call takes it again. The kernel handle is
+        // closed at once, the object keeps its own reference.
+        unsafe {
+            let status = FsRtlCreateSectionForDataScan(
+                &mut handle,
+                &mut section,
+                ptr::null_mut(),
+                fo,
+                SECTION_MAP_WRITE_READ,
+                &attributes,
+                ptr::null(),
+                PAGE_READWRITE,
+                SEC_COMMIT,
+                0,
+            );
+            if status < 0 {
+                return Err(status);
+            }
+            super::open::ZwClose(handle);
+        }
+        Ok(Self(section))
+    }
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        // SAFETY: the reference returned with the section.
+        unsafe { ObfDereferenceObject(self.0) };
+    }
+}
+
+/// A part of a section in system address space. Its pages may fail to load,
+/// so they are only touched through [`Pages`].
+struct Window(*mut c_void);
+
+impl Window {
+    /// Offsets must be multiples of this.
+    const STEP: usize = 0x1_0000;
+    const SIZE: usize = 16 * Self::STEP;
+
+    fn new(section: &Section, at: i64, len: usize) -> Result<Self> {
+        const REPORT_READ_ERRORS: usize = 1; // MM_SYSTEM_VIEW_EXCEPTIONS_FOR_INPAGE_ERRORS
+        let mut base = ptr::null_mut();
+        let (mut size, mut at) = (len, at);
+        // SAFETY: a live section and local results, at PASSIVE_LEVEL.
+        let status = unsafe {
+            MmMapViewInSystemSpaceEx(section.0, &mut base, &mut size, &mut at, REPORT_READ_ERRORS)
+        };
+        if status < 0 {
+            return Err(status);
+        }
+        Ok(Self(base))
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: mapped above, unmapped once.
+        unsafe { MmUnmapViewInSystemSpace(self.0) };
+    }
+}
+
+/// Loaded and locked pages of a window.
+struct Pages(*mut IRP);
+
+impl Pages {
+    /// MmProbeAndLockPages raises an exception on failure, which this driver
+    /// cannot catch. The I/O manager does while it prepares a direct read, so
+    /// it prepares one that is never sent.
+    fn lock(device: *const DEVICE_OBJECT, p: *mut c_void, len: usize) -> Result<Self> {
+        // SAFETY: a range inside a live window. The device uses direct I/O,
+        // so the buffer is locked for writing and described by an MDL.
+        let irp = unsafe {
+            IoBuildAsynchronousFsdRequest(IRP_MJ_READ, device, p, len as u32, &0, ptr::null())
+        };
+        if irp.is_null() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        Ok(Self(irp))
+    }
+
+    fn copy_from(&self, src: &[u8]) -> Result<()> {
+        // SAFETY: the MDL describes locked pages of exactly this many bytes.
+        unsafe {
+            let p = system_address((*self.0).MdlAddress)?;
+            ptr::copy_nonoverlapping(src.as_ptr(), p.cast(), src.len());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: never sent, so this still owns the IRP and its only MDL.
+        // Unlocking marks the pages as changed.
+        unsafe {
+            let mdl = (*self.0).MdlAddress;
+            if !mdl.is_null() {
+                MmUnlockPages(mdl);
+                IoFreeMdl(mdl);
+            }
+            IoFreeIrp(self.0);
+        }
+    }
+}
 
 impl Context<'_> {
     fn transfer(&self) -> (usize, u32, i64) {
@@ -41,23 +209,30 @@ impl Context<'_> {
         }
     }
 
-    /// Pages that a process still maps stay as they are. It sees the change
-    /// once it maps the file again, as with unbuffered writes elsewhere.
-    fn forget_pages(&self, range: Option<(i64, usize)>) {
+    /// Puts bytes that the service has just written into the mapped pages.
+    /// Exactly these bytes, since a process may be changing their neighbors.
+    /// The pages count as changed afterwards, so if Windows was writing out an
+    /// older state of them at the same time, it writes them again.
+    fn update_pages(&self, at: i64, src: &[u8]) -> Result<()> {
         if !self.fcb.mapped() {
-            return;
+            return Ok(());
         }
-        // SAFETY: as above. Written-out pages can be dropped at any time.
-        unsafe {
-            match &range {
-                Some((at, len)) => {
-                    CcPurgeCacheSection(self.fcb.sections(), at, *len as u32, 0);
-                }
-                None => {
-                    CcPurgeCacheSection(self.fcb.sections(), ptr::null(), 0, 0);
-                }
-            }
+        let section = Section::of(self.fo)?;
+        // SAFETY: the device of the current request.
+        let device = unsafe { (*self.sp).DeviceObject };
+        let mut done = 0;
+        while done < src.len() {
+            let from = at + done as i64;
+            let skip = from as usize % Window::STEP;
+            let len = smaller(src.len() - done, Window::SIZE - skip);
+            let part = src.get(done..done + len).ok_or(STATUS_DATA_ERROR)?;
+            let window = Window::new(&section, from - skip as i64, skip + len)?;
+            // SAFETY: inside the window.
+            let p = unsafe { window.0.cast::<u8>().add(skip) };
+            Pages::lock(device, p.cast(), len)?.copy_from(part)?;
+            done += len;
         }
+        Ok(())
     }
 
     fn move_position(&self, end: i64) {
@@ -162,12 +337,12 @@ impl Context<'_> {
                 return Err(STATUS_FILE_LOCK_CONFLICT);
             }
         }
-        self.write_back(if append { None } else { Some((at, len)) })?;
         let _permit = if len > MAX_WRITE {
             Some(crate::queue::Permit::large_write())
         } else {
             None
         };
+        let held = Held::to_write(self.fcb);
         let mut done = 0;
         let mut end = 0;
         while done < len {
@@ -179,9 +354,14 @@ impl Context<'_> {
                 at as u64 + done as u64
             };
             end = self.write_part(to, part)? as i64;
+            let start = end - part.len() as i64;
+            if start < 0 || !append && start as u64 != to {
+                return Err(STATUS_DATA_ERROR);
+            }
+            self.update_pages(start, part)?;
             done = next;
         }
-        self.forget_pages(if append { None } else { Some((at, len)) });
+        drop(held);
         // SAFETY: flags of the current request and its file object.
         let through = unsafe {
             (*self.fo).Flags & FO_WRITE_THROUGH != 0
@@ -250,27 +430,17 @@ impl Context<'_> {
         if self.fcb.dir {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
-        self.write_back(None)?;
-        // SAFETY: normal kernel APCs are disabled for the whole request. The
-        // memory manager may already own the resource when it extends a file
-        // for a mapping from this same thread, which is allowed.
-        unsafe { ExAcquireResourceExclusiveLite(self.fcb.resource(), true) };
-        let result = self.resize_locked(size);
-        // SAFETY: acquired above by this thread.
-        unsafe { ExReleaseResourceLite(self.fcb.resource()) };
-        result
-    }
-
-    fn resize_locked(&self, size: u64) -> Result<()> {
+        let _held = Held::exclusive(self.fcb);
         let shrinks = size < self.info()?.size;
-        let end = size as i64;
-        // SAFETY: at or below APC_LEVEL, with new mappings held off.
-        if shrinks && !unsafe { MmCanFileBeTruncated(self.fcb.sections(), &end) } {
+        if shrinks && !self.fcb.can_shrink(size as i64) {
             return Err(STATUS_USER_MAPPED_FILE);
         }
+        self.write_back(None)?;
         self.rpc(Op::Truncate, size, &[], &mut [])?;
-        if shrinks {
-            self.forget_pages(None);
+        if shrinks && self.fcb.mapped() {
+            // SAFETY: as in `write_back`. No process maps these pages, and
+            // all changes have been written out.
+            unsafe { CcPurgeCacheSection(self.fcb.sections(), ptr::null(), 0, 0) };
         }
         Ok(())
     }

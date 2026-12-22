@@ -102,6 +102,7 @@ pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Resul
     locks(drive, added)?;
     sharing(drive)?;
     mapped(drive, added)?;
+    written_while_mapped(name, drive, added)?;
     deleted_while_mapped(drive, added)?;
     program(drive, added)?;
     saves(drive, added)?;
@@ -433,6 +434,107 @@ fn mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
     reopen(drive, &rel, &model, "mapped file")?;
     added.insert(rel, Node::File(model));
     println!("mapped files passed");
+    Ok(())
+}
+
+/// A mapping and the file it belongs to are the same data, whichever way it is
+/// changed and even if both happen at once.
+fn written_while_mapped(name: &str, drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    let rel = format!("{HOME}/both-ways.bin");
+    // Beyond one MiB the driver updates a mapping in several steps.
+    let size = if name == "ext4" { 300_001 } else { 3_000_001 };
+    let mut model = pattern(42, size);
+    let mut file = create_new(drive, &rel)?;
+    file.write_all(&model)?;
+    let other = open_rw(&on(drive, &rel))?;
+    let view = Mapped::new(&file, size, true).at("map for writing")?;
+    let reader = Mapped::new(&other, size, false).at("map for reading")?;
+    let mut change = |at: usize, data: &[u8], mapped: bool| -> io::Result<()> {
+        if mapped {
+            view.put(at, data);
+        } else {
+            other.seek_write(data, at as u64)?;
+        }
+        model[at..at + data.len()].copy_from_slice(data);
+        let step = format!("{} bytes at {at}, mapped: {mapped}", data.len());
+        same(&view.copy(), &model, format_args!("writable view, {step}"))?;
+        same(&reader.copy(), &model, format_args!("other view, {step}"))
+    };
+    // Unflushed changes beside, before and after written ones on one page.
+    change(1, b"memory", true)?;
+    change(100, b"file", false)?;
+    change(90, b"memory again", true)?;
+    change(95, b"file again", false)?;
+    // Across many pages, some of which the mapping has changed.
+    change(70_000, &pattern(43, 5000), true)?;
+    change(33_333, &pattern(44, size - 50_000), false)?;
+    change(size - 3, b"end", false)?;
+    let mut back = vec![];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut back)?;
+    same(&back, &model, "read beside a mapping")?;
+    view.flush()?;
+    reopen(drive, &rel, &model, "after both kinds of changes")?;
+
+    // Growing the file, with a changed last page.
+    view.put(size - 2, b"!");
+    model[size - 2] = b'!';
+    let mut log = OpenOptions::new().append(true).open(on(drive, &rel))?;
+    for part in [&pattern(45, 30)[..], &pattern(46, 9000)] {
+        log.write_all(part)?;
+        model.extend_from_slice(part);
+        let longer = Mapped::new(&file, model.len(), false).at("map the longer file")?;
+        same(&longer.copy(), &model, "appended to a mapped file")?;
+    }
+    drop(log);
+
+    // Both at once, in turns of 64 bytes, so that they share every page.
+    let part = |i: usize, round: u8| [round ^ i as u8; 64];
+    let parts = 65_536 / 64;
+    let rounds = 1..=30u8;
+    thread::scope(|scope| -> io::Result<()> {
+        let writer = scope.spawn(|| -> io::Result<()> {
+            for round in rounds.clone() {
+                for i in (1..parts).step_by(2) {
+                    other.seek_write(&part(i, round), i as u64 * 64)?;
+                }
+            }
+            Ok(())
+        });
+        for round in rounds.clone() {
+            for i in (0..parts).step_by(2) {
+                view.put(i * 64, &part(i, round));
+            }
+            view.flush()?;
+        }
+        writer.join().expect("writer panicked")
+    })?;
+    for i in 0..parts {
+        model[i * 64..][..64].copy_from_slice(&part(i, 30));
+    }
+    same(
+        &view.copy(),
+        &model[..size],
+        "view after simultaneous changes",
+    )?;
+    drop((view, reader, other, file));
+    reopen(drive, &rel, &model, "after simultaneous changes")?;
+
+    // Into pages that no one has loaded yet, so the driver has to.
+    for round in 0..10 {
+        let file = open_rw(&on(drive, &rel))?;
+        let view = Mapped::new(&file, model.len(), true).at("map without reading")?;
+        for (i, len) in [5usize, 4096, 70_000].into_iter().enumerate() {
+            let at = round * 3000 + i * 100_000 + 77;
+            let data = pattern((60 + round * 3 + i) as u64, len);
+            file.seek_write(&data, at as u64)?;
+            model[at..at + len].copy_from_slice(&data);
+        }
+        same(&view.copy(), &model, "written before it was loaded")?;
+    }
+    reopen(drive, &rel, &model, "after writing beside unloaded pages")?;
+    added.insert(rel, Node::File(model));
+    println!("writing to a mapped file passed");
     Ok(())
 }
 

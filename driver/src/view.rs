@@ -22,7 +22,8 @@ use nixmount_protocol::{
 use windows_sys::{
     Wdk::{
         Foundation::{
-            ERESOURCE, FAST_MUTEX, FILE_OBJECT, IO_STACK_LOCATION, IRP, SECTION_OBJECT_POINTERS,
+            DEVICE_OBJECT, ERESOURCE, FAST_MUTEX, FILE_OBJECT, IO_STACK_LOCATION, IRP, MDL,
+            OBJECT_ATTRIBUTES, SECTION_OBJECT_POINTERS,
         },
         Storage::FileSystem::*,
         System::SystemServices::*,
@@ -83,7 +84,7 @@ struct Fcb {
     header_lock: FAST_MUTEX,
     sections: SECTION_OBJECT_POINTERS,
     /// ERESOURCE with room to spare: the bindings omit one x64 field. The
-    /// memory manager holds it while creating a mapping, we while resizing.
+    /// memory manager holds it while creating a mapping, we while writing.
     resource: [u64; 16],
     locks: *mut FILE_LOCK,
     session: u64,
@@ -345,21 +346,30 @@ impl Context<'_> {
                 (*self.irp).AssociatedIrp.SystemBuffer
             } else if len > (*mdl).ByteCount as usize {
                 return Err(STATUS_INVALID_PARAMETER);
-            } else if (*mdl).MdlFlags & (MAPPED_TO_SYSTEM_VA | SOURCE_IS_NONPAGED_POOL) != 0 {
-                (*mdl).MappedSystemVa
             } else {
-                let priority = HighPagePriority as u32 | MdlMappingNoExecute;
-                let p = MmMapLockedPagesSpecifyCache(mdl, 0, MmCached, ptr::null(), 0, priority);
-                if p.is_null() {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
-                }
-                p
+                system_address(mdl)?
             };
             if p.is_null() {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             Ok(slice::from_raw_parts_mut(p.cast(), len))
         }
+    }
+}
+
+/// As MmGetSystemAddressForMdlSafe, which is a macro.
+unsafe fn system_address(mdl: *mut MDL) -> Result<*mut c_void> {
+    // SAFETY: the caller owns an MDL of locked pages.
+    unsafe {
+        if (*mdl).MdlFlags & (MAPPED_TO_SYSTEM_VA | SOURCE_IS_NONPAGED_POOL) != 0 {
+            return Ok((*mdl).MappedSystemVa);
+        }
+        let priority = HighPagePriority as u32 | MdlMappingNoExecute;
+        let p = MmMapLockedPagesSpecifyCache(mdl, 0, MmCached, ptr::null(), 0, priority);
+        if p.is_null() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        Ok(p)
     }
 }
 

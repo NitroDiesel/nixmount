@@ -52,7 +52,7 @@ unsafe extern "system" {
         size: u32,
         needed: *mut u32,
     ) -> NTSTATUS;
-    fn ZwClose(handle: HANDLE) -> NTSTATUS;
+    pub(super) fn ZwClose(handle: HANDLE) -> NTSTATUS;
 }
 
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
