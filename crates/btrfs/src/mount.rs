@@ -10,6 +10,8 @@ pub const SB_OFFSETS: [u64; 3] = [0x1_0000, 0x400_0000, 0x40_0000_0000];
 pub const SB_SIZE: usize = 4096;
 const MAGIC: &[u8; 8] = b"_BHRfS_M";
 const SB_ERROR: u64 = 1 << 2;
+/// How much of the chunk tree a mount accepts, which is enough for hundreds of thousands of chunks.
+const MAX_CHUNK_BYTES: usize = 64 << 20;
 
 pub const IN_MIXED_BACKREF: u64 = 1 << 0;
 pub const IN_DEFAULT_SUBVOL: u64 = 1 << 1;
@@ -302,8 +304,11 @@ impl Fs {
     fn load_chunk_tree(&mut self) -> Result<()> {
         let mut found: Vec<Chunk> = vec![];
         let start = Key::new(256, K_CHUNK_ITEM, 0);
+        // Every mount keeps all of them in memory. A chunk is a gigabyte on all but tiny volumes.
+        let mut room = MAX_CHUNK_BYTES;
         self.scan(self.chunk_tree, start, &mut |k, d| {
             if k.ty == K_CHUNK_ITEM {
+                room = room.checked_sub(d.len()).ok_or_else(|| FsError::Unsupported("the volume has too many chunks".into()))?;
                 found.push(parse_chunk(k.off, d)?);
             }
             Ok(true)

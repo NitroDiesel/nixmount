@@ -163,7 +163,7 @@ impl Fs {
                     return bad("empty interior node");
                 }
                 let slot = (0..n).rev().find(|i| node_key(b, *i) <= key).unwrap_or(0);
-                let child = Link::child(b, slot);
+                let child = Link::child(b, slot, None);
                 let copied = self.cow(tree, child)?;
                 if copied != child.bytenr {
                     self.set_ptr(cur, slot, copied)?;
@@ -355,7 +355,7 @@ impl Fs {
             if nritems(b) != 1 {
                 return Ok(());
             }
-            let child = Link::child(b, 0);
+            let child = Link::child(b, 0, None);
             let copied = self.cow(tree, child)?;
             self.drop_tree_block(tree, r.bytenr, r.level);
             self.set_root(tree, Root { bytenr: copied, level: r.level - 1, gen: self.txn.gen });

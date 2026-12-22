@@ -185,7 +185,7 @@ fn gpt(dev: &dyn BlockDev, sector: u64) -> Option<Vec<Partition>> {
         out.push(Partition {
             index: i as u32 + 1,
             start: first.checked_mul(sector)?,
-            len: (last - first + 1).checked_mul(sector)?,
+            len: (last - first).checked_add(1)?.checked_mul(sector)?,
             name: String::from_utf16_lossy(&name),
         });
     }

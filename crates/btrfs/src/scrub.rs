@@ -137,7 +137,7 @@ impl Fs {
                 continue;
             };
             let n = nritems(&b);
-            stack.extend((0..n).rev().filter(|i| i + 1 == n || node_key(&b, i + 1) > from).map(|i| Link::child(&b, i)));
+            stack.extend((0..n).rev().filter(|i| i + 1 == n || node_key(&b, i + 1) > from).map(|i| Link::child(&b, i, at.end)));
         }
     }
 

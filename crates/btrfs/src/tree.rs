@@ -7,6 +7,8 @@ use std::sync::Arc;
 pub const HDR: usize = 0x65;
 pub const LEAF_ITEM: usize = 25;
 pub const KEY_PTR: usize = 33;
+/// Linux has no trees higher than this.
+const MAX_LEVEL: u8 = 8;
 
 pub fn nritems(b: &[u8]) -> usize {
     b.u32_at(0x60) as usize
@@ -57,37 +59,50 @@ pub struct Link {
     pub gen: u64,
     /// The block's first key. Only a parent block records it.
     pub first: Option<Key>,
+    /// The key at which the next block of the same level takes over. Keys at or past it belong
+    /// there, so a tree can't lead to one block twice, and going through it has an end.
+    pub end: Option<Key>,
 }
 
 impl From<Root> for Link {
     fn from(r: Root) -> Link {
-        Link { bytenr: r.bytenr, level: r.level, gen: r.gen, first: None }
+        Link { bytenr: r.bytenr, level: r.level, gen: r.gen, first: None, end: None }
     }
 }
 
 impl Link {
-    /// Pointer number i of an interior node.
-    pub fn child(b: &[u8], i: usize) -> Link {
+    /// Pointer number i of an interior node, whose own keys stop at `end`.
+    pub fn child(b: &[u8], i: usize, end: Option<Key>) -> Link {
         Link {
             bytenr: node_ptr(b, i),
             level: level(b).saturating_sub(1),
             gen: b.u64_at(HDR + i * KEY_PTR + 25),
             first: Some(node_key(b, i)),
+            end: if i + 1 < nritems(b) { Some(node_key(b, i + 1)) } else { end },
         }
+    }
+
+    /// The block that a path of (node, slot) leads to.
+    fn below(path: &[(Arc<[u8]>, usize)]) -> Option<Link> {
+        path.iter().fold(None, |at: Option<Link>, (b, slot)| Some(Link::child(b, *slot, at.and_then(|l| l.end))))
     }
 
     fn check(&self, b: &[u8]) -> Result<()> {
         let at = self.bytenr;
-        if level(b) != self.level {
+        if level(b) != self.level || level(b) >= MAX_LEVEL {
             return bad(format!("tree block {at:#x} has the wrong level"));
         }
         if generation(b) != self.gen {
             let found = generation(b);
             return bad(format!("tree block {at:#x} is from generation {found}, not {}", self.gen));
         }
-        let first = (nritems(b) > 0).then(|| if level(b) > 0 { node_key(b, 0) } else { item_key(b, 0) });
-        if self.first.is_some() && self.first != first {
+        let key = |i| if level(b) > 0 { node_key(b, i) } else { item_key(b, i) };
+        let n = nritems(b);
+        if self.first.is_some() && self.first != (n > 0).then(|| key(0)) {
             return bad(format!("tree block {at:#x} doesn't start where its parent says"));
+        }
+        if self.end.is_some_and(|end| n > 0 && key(n - 1) >= end) {
+            return bad(format!("tree block {at:#x} has keys that belong to the next one"));
         }
         Ok(())
     }
@@ -179,8 +194,8 @@ impl Fs {
     pub fn node(&self, at: impl Into<Link>) -> Result<Arc<[u8]>> {
         let at = at.into();
         if let Some(b) = self.txn_node(at.bytenr) {
-            // The parent's copy of the first key can lag behind an edit in progress.
-            Link { first: None, ..at }.check(&b)?;
+            // The parent's copy of the keys can lag behind an edit in progress.
+            Link { first: None, end: None, ..at }.check(&b)?;
             return Ok(b);
         }
         if let Some(b) = self.cache.get(at.bytenr).filter(|b| at.check(b).is_ok()) {
@@ -234,9 +249,9 @@ impl Fs {
                 }
             }
             let slot = lo.saturating_sub(1);
-            let child = self.node(Link::child(&cur, slot))?;
             nodes.push((cur, slot));
-            cur = child;
+            let Some(below) = Link::below(&nodes) else { break };
+            cur = self.node(below)?;
         }
         let mut p = Path { nodes };
         if p.slot() >= nritems(p.leaf()) {
@@ -254,9 +269,8 @@ impl Fs {
                 let start = slot + 1;
                 p.nodes[up].1 = start;
                 for d in up..depth - 1 {
-                    let (n, s) = &p.nodes[d];
-                    let child = self.node(Link::child(n, *s))?;
-                    p.nodes[d + 1] = (child, 0);
+                    let Some(below) = Link::below(&p.nodes[..=d]) else { return Ok(false) };
+                    p.nodes[d + 1] = (self.node(below)?, 0);
                 }
                 return Ok(true);
             }
@@ -308,10 +322,12 @@ impl Fs {
         for up in (0..last).rev() {
             let (node, slot) = &p.nodes[up];
             if *slot > 0 {
-                let mut cur = self.node(Link::child(node, slot - 1))?;
+                let mut at = Link::child(node, slot - 1, None);
+                let mut cur = self.node(at)?;
                 while level(&cur) > 0 {
                     let i = nritems(&cur).saturating_sub(1);
-                    cur = self.node(Link::child(&cur, i))?;
+                    at = Link::child(&cur, i, at.end);
+                    cur = self.node(at)?;
                 }
                 let n = nritems(&cur);
                 return Ok((n > 0).then(|| (item_key(&cur, n - 1), item_data(&cur, n - 1).to_vec())));
