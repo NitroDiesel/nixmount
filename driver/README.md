@@ -155,7 +155,7 @@ work on its drives too. Unmount before stopping the driver.
   mounting again, and Linux found no errors. A second user, a network logon and a
   low-integrity program could not write, and the service refused images they may not open.
   Unplugging the image's disk, stopping and killing the service each removed the letter within
-  three seconds with a message. The write test also passed with Driver Verifier.
+  three seconds with a message. The write and loss tests also passed with Driver Verifier.
 - Writing 32 MiB to Btrfs in 4 MiB calls, flushing each one, took a median of 351 ms
   (91 MiB/s) over six runs. This measures the guest, filesystem and virtual disk
   together.
