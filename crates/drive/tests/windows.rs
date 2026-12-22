@@ -510,6 +510,27 @@ fn a_new_file_never_passes_for_the_deleted_one_whose_inode_it_reuses() {
 }
 
 #[test]
+fn space_of_deleted_files_is_free_at_once() {
+    for kind in KINDS {
+        let fs = mount(kind, image(kind), true);
+        let free = fs.info().free_bytes;
+        let mut w = Worker::new(fs);
+        let part = vec![7; MAX_WRITE];
+        let parts = 16;
+        // Without a flush, more than fits in total but never at once.
+        for _ in 0..2 * free / (parts * MAX_WRITE as u64) {
+            let file = w.create(ROOT, "temporary");
+            for i in 0..parts {
+                w.call(Op::Write, file, i * MAX_WRITE as u64, &part, Status::Ok);
+            }
+            w.call(Op::Disposition, file, 1, &[], Status::Ok);
+            w.close(file);
+        }
+        w.session.detach().unwrap();
+    }
+}
+
+#[test]
 fn each_hard_link_is_deleted_by_its_own_handles() {
     for kind in KINDS {
         let dev = image(kind);

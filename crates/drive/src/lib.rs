@@ -207,6 +207,15 @@ fn object(ino: Ino) -> Result<u64> {
     Ok(ino.tree << 40 | ino.id)
 }
 
+/// The space of deleted files only becomes available with the next commit. An
+/// engine that runs out commits and undoes the change, which may then fit.
+fn with_freed<T>(change: impl Fn() -> fscore::Result<T>) -> fscore::Result<T> {
+    match change() {
+        Err(FsError::NoSpace) => change(),
+        result => result,
+    }
+}
+
 impl Session {
     /// The transport must issue a fresh ID on each attach. Write permission
     /// comes from service policy and the opened engine, never a request flag.
@@ -255,7 +264,8 @@ impl Session {
     }
 
     /// Returns the reply value and the payload length. An engine error may
-    /// leave a partial change, so it is never retried here.
+    /// leave a partial change, so it is never retried here. Running out of
+    /// space is the exception, see [`with_freed`].
     fn execute(&self, r: &Request<'_>, out: &mut [u8]) -> Result<(u64, usize)> {
         use Op::*;
         let mutation = match r.op {
@@ -357,7 +367,7 @@ impl Session {
             return refuse(Status::Invalid);
         };
         self.changed();
-        self.fs.write_full(ino, at, data)?;
+        with_freed(|| self.fs.write_full(ino, at, data))?;
         Ok((end, 0))
     }
 
@@ -380,7 +390,7 @@ impl Session {
                 let data = &r.data[..left.min(r.data.len() as u64) as usize];
                 if !data.is_empty() {
                     self.changed();
-                    self.fs.write_full(ino, r.offset, data)?;
+                    with_freed(|| self.fs.write_full(ino, r.offset, data))?;
                 }
                 Ok((0, 0))
             }
@@ -718,7 +728,7 @@ impl Session {
             gid: owner.gid,
             mode,
         };
-        let ino = self.fs.create(dir, name, node, owner)?;
+        let ino = with_freed(|| self.fs.create(dir, name, node.clone(), owner))?;
         self.name_added(dir, name);
         Ok(ino)
     }
