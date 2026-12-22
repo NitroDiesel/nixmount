@@ -233,6 +233,13 @@ impl Session {
         self.writable
     }
 
+    /// A change or commit failed, so none is accepted any more. The service
+    /// should end the session: the image may be gone, and a new mount starts
+    /// from the last commit.
+    pub fn failed(&self) -> bool {
+        self.failed.load(SeqCst)
+    }
+
     /// Returns the reply value and the payload length. An engine error may
     /// leave a partial change, so it is never retried here.
     fn execute(&self, r: &Request<'_>, out: &mut [u8]) -> Result<(u64, usize)> {
@@ -244,7 +251,7 @@ impl Session {
         if mutation && !self.writable {
             return Err(FsError::ReadOnly.into());
         }
-        if mutation && self.failed.load(SeqCst) {
+        if mutation && self.failed() {
             return Err(io("a prior write or flush failed").into());
         }
         let result = match r.op {
@@ -283,7 +290,7 @@ impl Session {
     pub fn tick(&self) {
         let changes = self.changes.load(SeqCst);
         let mut waited = lock(&self.waited);
-        if !self.dirty.load(SeqCst) || self.failed.load(SeqCst) {
+        if !self.dirty.load(SeqCst) || self.failed() {
             *waited = (changes, 0);
             return;
         }
@@ -792,7 +799,7 @@ impl Session {
         let Some((parent, name)) = state.pending.remove(&ino) else {
             return Ok(());
         };
-        if self.failed.load(SeqCst) {
+        if self.failed() {
             return Err(io("a prior write or flush failed").into());
         }
         if self.fs.lookup(parent, &name)? != ino {

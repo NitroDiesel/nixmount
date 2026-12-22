@@ -34,7 +34,7 @@ use windows_sys::Win32::{
 /// Present only on a disposable lab guest.
 const MARKER: &str = r"C:\NixMount-Lab\lab-sign.id";
 /// Final images are saved here for Linux validation, only if it already exists.
-const CAPTURE: &str = r"C:\NixMount-Lab\capture";
+pub(super) const CAPTURE: &str = r"C:\NixMount-Lab\capture";
 /// Directory for the write and copy test trees.
 pub(super) const BASE: &str = "nixmount-lab";
 /// More than 4 MiB, and not a multiple of any frame or page size.
@@ -265,7 +265,7 @@ fn pressure(name: &str, drive: &Mapping, added: &mut Tree) -> io::Result<()> {
 }
 
 /// The whole tree, file contents included. The fixtures are small.
-fn walk(fs: &dyn Filesystem) -> io::Result<Tree> {
+pub(super) fn walk(fs: &dyn Filesystem) -> io::Result<Tree> {
     let err = |what: &str, path: &str, e: fscore::FsError| {
         io::Error::other(format!("remount {what} of /{path}: {e}"))
     };

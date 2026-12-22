@@ -315,10 +315,10 @@ fn sharing(drive: &Mapping) -> io::Result<()> {
 }
 
 /// A mapped view, removed when dropped.
-struct Mapped(MEMORY_MAPPED_VIEW_ADDRESS, usize);
+pub(super) struct Mapped(MEMORY_MAPPED_VIEW_ADDRESS, usize);
 
 impl Mapped {
-    fn new(file: &File, len: usize, write: bool) -> io::Result<Self> {
+    pub(super) fn new(file: &File, len: usize, write: bool) -> io::Result<Self> {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         let (page, access) = if write {
             (PAGE_READWRITE, FILE_MAP_WRITE)
@@ -354,7 +354,7 @@ impl Mapped {
         unsafe { std::slice::from_raw_parts(self.0.Value.cast(), self.1) }.to_vec()
     }
 
-    fn put(&self, at: usize, data: &[u8]) {
+    pub(super) fn put(&self, at: usize, data: &[u8]) {
         assert!(at + data.len() <= self.1);
         // SAFETY: inside the writable view, checked above.
         unsafe {
@@ -362,7 +362,7 @@ impl Mapped {
         }
     }
 
-    fn flush(&self) -> io::Result<()> {
+    pub(super) fn flush(&self) -> io::Result<()> {
         // SAFETY: a live view.
         win_ok(
             unsafe { FlushViewOfFile(self.0.Value, 0) },

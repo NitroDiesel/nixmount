@@ -352,6 +352,9 @@ fn serve(
         // LAB_WAIT idles in the driver for a short bounded time. Busy means
         // nothing arrived, so the stop flag is due for a look.
         loop {
+            if service.failed() {
+                return Err(io::Error::other("the image failed"));
+            }
             match link.exchange(LAB_WAIT, &id, &mut request) {
                 Ok(frame) => {
                     let reply = service
@@ -486,7 +489,7 @@ fn create_point(link: &str) -> io::Result<()> {
 /// name holds the volume device, so the driver cannot unload before this.
 /// MOUNTMGR_MOUNT_POINT with only the unique identifier filled in, which
 /// works even when the device itself is already gone.
-fn delete_points() -> io::Result<()> {
+pub(super) fn delete_points() -> io::Result<()> {
     let id = utf16(TARGET);
     let mut input = vec![0; 24];
     input[8..12].copy_from_slice(&24u32.to_le_bytes());
@@ -512,6 +515,16 @@ pub(super) struct Mapping {
 impl Mapping {
     fn new() -> io::Result<Self> {
         Self::preferred(None)
+    }
+
+    /// The letter of a session in another process, which also removes it.
+    pub(super) fn of_session(letter: char) -> io::Result<Self> {
+        let mapping = Self {
+            letter,
+            active: false,
+        };
+        mapping.verify()?;
+        Ok(mapping)
     }
 
     fn preferred(preferred: Option<char>) -> io::Result<Self> {

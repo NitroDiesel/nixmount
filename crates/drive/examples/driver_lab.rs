@@ -22,6 +22,8 @@
 //! `--windows-checks` covers what applications rely on beyond plain files:
 //! names, byte-range locks, mappings, running programs, atomic saves and
 //! simultaneous transfers. See driver_lab/apps.rs.
+//! `--loss-checks` kills the service, then detaches the disk below the image,
+//! in the middle of saves and copies. See driver_lab/loss.rs.
 //! All writable checks require the guest marker. See driver_lab/write.rs.
 use fscore::{BlockDev, Filesystem, FsError, MountOpts};
 use nixmount_drive::Session;
@@ -184,6 +186,9 @@ mod write;
 #[cfg(windows)]
 #[path = "driver_lab/apps.rs"]
 mod apps;
+#[cfg(windows)]
+#[path = "driver_lab/loss.rs"]
+mod loss;
 #[cfg(windows)]
 #[path = "driver_lab/namespace.rs"]
 mod namespace;
@@ -799,6 +804,10 @@ fn main() -> io::Result<()> {
         return write::run(write::Mode::Windows);
     }
     #[cfg(windows)]
+    if args == ["--loss-checks"] {
+        return loss::run();
+    }
+    #[cfg(windows)]
     if args == ["--shell-checks"] {
         return write::run(write::Mode::Shell);
     }
@@ -808,7 +817,7 @@ fn main() -> io::Result<()> {
     }
     Err(io::Error::other(
         "expected no arguments, --device, --device-checks, --view-checks, --write-checks, --pressure-checks, --semantics-checks, \
-         --copy-checks, --disk-checks, --namespace-checks, --shell-checks, --windows-checks or --lab-session on a Windows test VM",
+         --copy-checks, --disk-checks, --namespace-checks, --shell-checks, --windows-checks, --loss-checks or --lab-session on a Windows test VM",
     ))
 }
 
