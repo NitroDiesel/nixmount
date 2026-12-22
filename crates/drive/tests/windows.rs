@@ -1,6 +1,8 @@
 //! What Windows applications rely on: names, searches, sharing and
 //! simultaneous requests, on both filesystems.
 mod common;
+#[path = "../../ext4/tests/common/mod.rs"]
+mod crafted;
 use common::*;
 use fscore::{Filesystem, NewNode, Owner};
 use nixmount_drive::{names, Session};
@@ -10,7 +12,7 @@ use nixmount_protocol::{
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering::SeqCst},
-    Barrier,
+    Arc, Barrier,
 };
 
 const OWNER: Owner = Owner {
@@ -144,6 +146,19 @@ fn a_name_matches_in_any_case_until_that_would_be_ambiguous() {
         fs.lookup(dir, b"README.txt").unwrap();
         fs.unmount().unwrap();
     }
+}
+
+/// More names than are remembered are gone through each time, with the same answers.
+#[test]
+fn a_huge_folder_is_searched_without_remembering_it() {
+    let d = crafted::volume(1000);
+    crafted::repeating_directory(&d, 100);
+    let mut w = Worker::new(mount("ext4", Arc::new(d), true));
+    let h = w.open(ROOT, "LAST");
+    assert_eq!(w.path(h), "\\last");
+    w.close(h);
+    w.refused(ROOT, "N042", Status::Exists);
+    w.refused(ROOT, "N999X", Status::Missing);
 }
 
 #[test]

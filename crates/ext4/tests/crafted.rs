@@ -1,8 +1,10 @@
 //! Images made to use up the memory or the time of whoever mounts them. Almost everything in
 //! them is a hole, so they are tiny files, and they get past every checksum.
+mod common;
+use common::*;
 use ext4::Ext4;
 use fscore::testkit::SparseDev;
-use fscore::{Filesystem, FsError, LeMut, MountOpts, Result};
+use fscore::{BlockDev, Filesystem, FsError, Ino, LeMut, MountOpts, NewNode, Owner, Result, SetAttr};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -36,75 +38,6 @@ fn assert_modest() {
     assert!(most < 400 << 20, "used {} MiB", most >> 20);
 }
 
-const BS: u64 = 65536;
-/// Where the builder puts the inode table, and the first block it leaves alone.
-const TABLE: u64 = 4;
-const FREE: u64 = 16;
-
-/// A volume with one block group in blocks of 64 KiB, and nothing in it.
-fn volume(blocks: u32) -> SparseDev {
-    let d = SparseDev::new(blocks as u64 * BS);
-    let mut sb = vec![0u8; 1024];
-    sb.put_u32(0, 256); // inodes
-    sb.put_u32(4, blocks);
-    sb.put_u32(0x18, 6); // block size
-    sb.put_u32(0x20, 8 * BS as u32); // blocks per group
-    sb.put_u32(0x28, 256); // inodes per group
-    sb.put_u16(0x38, 0xEF53);
-    sb.put_u16(0x3A, 1); // clean
-    sb.put_u32(0x4C, 1);
-    sb.put_u32(0x54, 11); // first inode
-    sb.put_u16(0x58, 256); // inode size
-    sb.put_u32(0x60, 0x42); // filetype, extents
-    d.put(1024, &sb);
-    let mut gd = [0u8; 32];
-    for (i, v) in [2, 3, TABLE as u32].into_iter().enumerate() {
-        gd.put_u32(i * 4, v);
-    }
-    d.put(BS, &gd);
-    d.put(2 * BS, &[0xFF; 32]);
-    d.put(3 * BS, &[0xFF; 32]);
-    inode(&d, 2, 0o40755, 2, BS, 0, &[]);
-    d
-}
-
-/// Writes an inode with the given contents of its block map.
-fn inode(d: &SparseDev, ino: u64, mode: u16, links: u16, size: u64, flags: u32, map: &[u8]) {
-    let mut b = vec![0u8; 256];
-    b.put_u16(0, mode);
-    b.put_u32(4, size as u32);
-    b.put_u16(0x1A, links);
-    b.put_u32(0x20, flags);
-    b[0x28..0x28 + map.len()].copy_from_slice(map);
-    b.put_u32(0x6C, (size >> 32) as u32);
-    d.put(TABLE * BS + (ino - 1) * 256, &b);
-}
-
-const EXTENTS: u32 = 0x80000;
-
-/// A node of an extent tree: entries of (first logical block, block, length or 0 for an index).
-fn node(depth: u16, room: usize, entries: &[(u32, u64, u16)]) -> Vec<u8> {
-    let mut b = vec![0u8; 12 + entries.len() * 12];
-    b.put_u16(0, 0xF30A);
-    b.put_u16(2, entries.len() as u16);
-    b.put_u16(4, room as u16);
-    b.put_u16(6, depth);
-    for (i, (lblk, block, len)) in entries.iter().enumerate() {
-        let o = 12 + i * 12;
-        b.put_u32(o, *lblk);
-        if depth == 0 {
-            b.put_u16(o + 4, *len);
-            b.put_u32(o + 8, *block as u32);
-        } else {
-            b.put_u32(o + 4, *block as u32);
-        }
-    }
-    b
-}
-
-/// What a full node has room for.
-const NODE_ROOM: usize = (BS as usize - 12) / 12;
-
 fn open(d: SparseDev, write: bool) -> (Arc<SparseDev>, Result<Ext4>) {
     let d = Arc::new(d);
     let fs = Ext4::open(d.clone(), MountOpts { write, cache_bytes: 1 << 20 });
@@ -127,7 +60,7 @@ fn the_volumes_built_here_are_sound() {
     assert!(!fs.info().read_only, "{:?}", fs.info().ro_reasons);
 }
 
-/// 2^30 groups of one block each. Their descriptors would take 1 TiB, as large as the image.
+/// Their descriptors can be a quarter of an image that is nothing but holes.
 #[test]
 fn group_descriptors_cannot_use_up_the_memory() {
     let geometry = |blocks: u32, per_group: u32| {
@@ -148,9 +81,11 @@ fn group_descriptors_cannot_use_up_the_memory() {
         d.put(1024, &sb);
         d
     };
-    assert!(matches!(open(geometry(1 << 30, 1), false).1, Err(FsError::Unsupported(_))));
+    assert!(matches!(open(geometry(1 << 25, 256), false).1, Err(FsError::Unsupported(_))));
     // The most there can be, which is slow at worst.
-    open(geometry(1 << 17, 2), false).1.unwrap();
+    open(geometry(1 << 24, 256), false).1.unwrap();
+    // Smaller groups than mke2fs makes.
+    assert!(matches!(open(geometry(1 << 10, 128), false).1, Err(FsError::Unsupported(_))));
 }
 
 const JOURNAL: u64 = 100;
@@ -164,13 +99,9 @@ fn journaled(descriptors: u32, shared: bool) -> SparseDev {
     };
     let len = 2 + descriptors * (1 + TAGS);
     let d = volume(8 * BS as u32);
-    let mut sb = [0u8; 4];
-    sb.put_u32(0, 0x46);
-    d.put(1024 + 0x60, &sb);
-    sb.put_u32(0, 4);
-    d.put(1024 + 0x5C, &sb);
-    sb.put_u32(0, 8);
-    d.put(1024 + 0xE0, &sb);
+    superblock(&d, 0x60, 0x46);
+    superblock(&d, 0x5C, 4);
+    superblock(&d, 0xE0, 8);
     let descriptor = |d: &SparseDev, at: u64, first: u32| {
         be(d, at, &[(0, 0xC03B_3998), (4, 1), (8, 7)]);
         let mut tags = vec![0u8; TAGS as usize * 8 + 16];
@@ -214,9 +145,7 @@ fn a_journal_cannot_use_up_the_memory() {
 
 /// Makes inode 12 a deleted file that mounting has to finish deleting.
 fn orphan(d: &SparseDev, size: u64, flags: u32, map: &[u8]) {
-    let mut head = [0u8; 4];
-    head.put_u32(0, 12);
-    d.put(1024 + 0xE8, &head);
+    superblock(d, 0xE8, 12);
     inode(d, 12, 0o100600, 0, size, flags, map);
 }
 
@@ -292,4 +221,152 @@ fn attributes_cannot_use_up_the_memory() {
     let fs = open(d, false).1.unwrap();
     assert_corrupt(fs.list_xattrs(fs.root()));
     assert_modest();
+}
+
+/// Extents of 32768 blocks one after another, from `first` times that on.
+fn long_extents(first: u32, count: u32) -> Vec<(u32, u64, u16)> {
+    (0..count).map(|i| (i * 32768, (first + i) as u64 * 32768, 32768)).collect()
+}
+
+/// A volume with groups as small as they can be, room for 128 long extents, and a journal of 64
+/// blocks if `journaled`. Each extent is in 128 groups, so in as many bitmaps.
+fn many_groups(journaled: bool) -> SparseDev {
+    let d = grouped(130 * 32768, 256);
+    if journaled {
+        journal(&d, 100, 64);
+    }
+    d
+}
+
+/// Freeing these extents changes 1 GiB of bitmaps, all of it holes.
+#[test]
+fn freeing_space_cannot_use_up_the_memory() {
+    for journaled in [false, true] {
+        for deleted in [true, false] {
+            let d = many_groups(journaled);
+            d.put(FREE * BS, &node(0, NODE_ROOM, &long_extents(1, 128)));
+            let map = node(1, 4, &[(0, FREE, 0)]);
+            let size = 128 * 32768 * BS;
+            if deleted {
+                orphan(&d, size, EXTENTS, &map);
+            } else {
+                inode(&d, 12, 0o100600, 1, size, EXTENTS, &map);
+            }
+            let fs = open(d, true).1.unwrap();
+            assert!(!fs.info().read_only, "{:?}", fs.info().ro_reasons);
+            if !deleted {
+                fs.set_attr(Ino { tree: 0, id: 12 }, &SetAttr { size: Some(0), ..Default::default() }).unwrap();
+            }
+            fs.unmount().unwrap();
+            assert_modest();
+        }
+    }
+}
+
+/// Fails every write after so many, as a disk that is pulled out does.
+struct Failing(Arc<SparseDev>, AtomicUsize);
+
+impl BlockDev for Failing {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, buf: &[u8]) -> Result<()> {
+        if self.1.load(Relaxed) == 0 {
+            return Err(FsError::Io(std::io::Error::other("no more writes")));
+        }
+        self.1.fetch_sub(1, Relaxed);
+        self.0.write_at(off, buf)
+    }
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// They are deleted over several commits, and it can stop after any of them.
+#[test]
+fn an_interrupted_cleanup_goes_on_at_the_next_mount() {
+    // The first file of each group, whose inode is in a block of its own.
+    const GROUPS: std::ops::Range<u64> = 1..20;
+    let bitmap = |g: u64| (FREE + g) * BS;
+    let build = || {
+        let d = many_groups(true);
+        for g in GROUPS {
+            d.put(BS + g * 32 + 4, &(FREE as u32 + g as u32).to_le_bytes());
+            d.put(BS + g * 32 + 8, &(TABLE as u32 + g as u32).to_le_bytes());
+            d.put(bitmap(g), &[0xFF; 32]);
+            let ino = g * 256 + 1;
+            inode(&d, ino, 0o100600, 0, 32768 * BS, EXTENTS, &node(0, 4, &long_extents(g as u32, 1)));
+            let next = if g + 1 < GROUPS.end { ino as u32 + 256 } else { 0 };
+            d.put(TABLE * BS + (ino - 1) * 256 + 0x14, &next.to_le_bytes());
+        }
+        superblock(&d, 0xE8, 257);
+        Arc::new(d)
+    };
+    let word = |d: &SparseDev, at: u64| {
+        let mut b = [0u8; 4];
+        d.read_at(at, &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    let (mut partly, mut writes) = (0, 1);
+    loop {
+        let d = build();
+        let opts = || MountOpts { write: true, cache_bytes: 1 << 20 };
+        let whole = Ext4::open(Arc::new(Failing(d.clone(), writes.into())), opts()).is_ok();
+        partly += (word(&d, 1024 + 0xE8) > 257) as u32;
+        let fs = Ext4::open(d.clone(), opts()).unwrap();
+        assert!(!fs.info().read_only, "after {writes} writes: {:?}", fs.info().ro_reasons);
+        fs.unmount().unwrap();
+        assert_eq!(word(&d, 1024 + 0xE8), 0);
+        for g in GROUPS {
+            // Neither its number nor its extent is in use any more.
+            assert_eq!(word(&d, bitmap(g)), !1, "after {writes} writes");
+            assert_eq!(word(&d, (TABLE + g) * BS + 0x28) >> 16, 0, "after {writes} writes");
+        }
+        // What follows is only free space.
+        if whole || writes > 200 {
+            break;
+        }
+        writes += 3;
+    }
+    assert!(partly > 0);
+}
+
+#[test]
+fn many_deleted_files_are_one_note() {
+    let d = volume(1000);
+    for ino in 12..=250u64 {
+        inode(&d, ino, 0o100600, 0, 0, EXTENTS, &node(0, 4, &[]));
+        let next = if ino < 250 { ino as u32 + 1 } else { 0 };
+        d.put(TABLE * BS + (ino - 1) * 256 + 0x14, &next.to_le_bytes());
+    }
+    superblock(&d, 0xE8, 12);
+    let notes = open(d, true).1.unwrap().info().notes;
+    assert!(matches!(&notes[..], [n] if n.contains("239 files")), "{notes:?}");
+}
+
+/// 2 GiB to go through for a name that isn't there, from an image of 600 KB.
+#[test]
+fn a_directory_that_repeats_a_block_is_not_searched_for_long() {
+    let d = volume(1000);
+    repeating_directory(&d, (2 << 30) / BS as u32);
+    let fs = open(d, true).1.unwrap();
+    let root = fs.root();
+    fs.lookup(root, b"n042").unwrap();
+    let owner = Owner { mode: 0o600, uid: 0, gid: 0 };
+    let refused = |r: Result<()>| assert!(matches!(r, Err(FsError::Unsupported(_))), "{r:?}");
+    refused(fs.lookup(root, b"missing").map(drop));
+    refused(fs.create(root, b"missing", NewNode::File, owner).map(drop));
+    refused(fs.unlink(root, b"missing"));
+    refused(fs.read_dir(root, 0, &mut |_, _| true));
+    // Whoever takes a part at a time still gets to the end.
+    let mut last = vec![];
+    fs.read_dir(root, (2 << 30) - (100 << 20), &mut |_, e| {
+        last = e.name;
+        true
+    })
+    .unwrap();
+    assert_eq!(last, b"last");
 }

@@ -1,6 +1,7 @@
 //! Group descriptors plus block and inode allocation.
 use crate::{corrupt, Fs, Result};
 use fscore::{crc32c_raw, FsError, Le, LeMut};
+use std::collections::BTreeSet;
 
 pub const BG_INODE_UNINIT: u16 = 1;
 pub const BG_BLOCK_UNINIT: u16 = 2;
@@ -353,16 +354,22 @@ impl Fs {
         Ok(())
     }
 
-    /// Clears bitmap bits queued by [`Self::free_blocks`], stopping once `budget` blocks
-    /// are dirty so a huge delete can't outgrow the journal.
+    /// Clears bitmap bits queued by [`Self::free_blocks`], and leaves the rest for another
+    /// transaction once this one has `budget` blocks. That counts groups and not pieces: a
+    /// single piece can touch the bitmap of a hundred groups.
     pub fn apply_pending_frees(&mut self, budget: usize) -> Result<()> {
+        let per = self.g.gd_per_block();
+        // Descriptor blocks join the transaction later on, and so does the superblock.
+        let mut tables: BTreeSet<u32> = self.touched.iter().map(|g| g / per).collect();
         while let Some((mut start, mut len)) = self.pending_free.pop() {
-            if self.dirty.len() >= budget {
-                self.pending_free.push((start, len));
-                return Ok(());
-            }
             while len > 0 {
                 let g = self.g.group_of(start);
+                tables.insert(g / per);
+                // The first group always fits, or nothing would ever be freed.
+                if !self.dirty.is_empty() && self.dirty.len() + tables.len() + 2 > budget {
+                    self.pending_free.push((start, len));
+                    return Ok(());
+                }
                 let off = (start - self.g.group_start(g)) as usize;
                 let n = len.min(self.g.group_blocks(g) - off as u32);
                 self.verify_block_bitmap(g)?;

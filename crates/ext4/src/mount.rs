@@ -66,6 +66,13 @@ const RO_ORPHAN_PRESENT: u32 = 0x1_0000;
 const RO_WRITABLE: u32 =
     RO_SPARSE_SUPER | RO_LARGE_FILE | 0x4 | RO_HUGE_FILE | RO_GDT_CSUM | RO_DIR_NLINK | RO_EXTRA_ISIZE | RO_METADATA_CSUM;
 
+/// The fewest blocks a group can have.
+const MIN_GROUP: u32 = 256;
+/// The most changed metadata kept in memory until it is written, in bytes.
+const MAX_TRANSACTION: usize = 64 << 20;
+/// How many pieces of freed space are enough to commit before the next operation.
+const MANY_PENDING: usize = 1 << 20;
+
 /// Reasons a known feature forces read-only, with the wording shown to the user.
 const RO_INCOMPAT: &[(u32, &str)] = &[
     (IN_INLINE_DATA, "Small files are stored inside inodes (inline_data), which can't be written yet"),
@@ -172,6 +179,10 @@ fn parse_geo(sb: &[u8], dev_len: u64) -> Result<Geo> {
         if cpg == 0 || ratio.is_none_or(|r| (cpg as u64) << r != bpg as u64) {
             return corrupt("bad cluster geometry");
         }
+    }
+    // mke2fs makes none smaller. Many tiny groups would have more bitmaps than files.
+    if bpg < MIN_GROUP {
+        return Err(FsError::Unsupported("block groups this small aren't supported".into()));
     }
     if cpg as usize > bs * 8 || ipg as usize > bs * 8 || (!bigalloc && bpg as usize > bs * 8) {
         return corrupt("block group larger than its bitmap");
@@ -462,10 +473,12 @@ impl Fs {
         self.write_sb_direct()
     }
 
-    /// Finishes deletions that a crash interrupted.
+    /// Finishes deletions that a crash interrupted. The list of them can be long, so what is done
+    /// is committed along the way, and each commit leaves a list of what remains.
     fn process_orphans(&mut self) -> Result<()> {
         let mut ino = self.sb.u32_at(0xE8);
         let mut seen = HashSet::new();
+        let mut deleted = 0u64;
         while ino != 0 {
             if !seen.insert(ino) {
                 return corrupt("orphan list has a cycle");
@@ -474,7 +487,7 @@ impl Fs {
             let next = raw.u32_at(0x14);
             raw.put_u32(0x14, 0);
             if raw.links() == 0 {
-                self.notes.push(format!("finished deleting orphaned inode {ino}"));
+                deleted += 1;
                 self.drop_inode(ino, &mut raw)?;
             } else {
                 // Linux may have persisted i_size before removing the old mappings.
@@ -482,13 +495,14 @@ impl Fs {
                 self.release_past_eof(ino, &mut raw, size)?;
                 self.put_inode(ino, &mut raw)?;
             }
+            self.sb.put_u32(0xE8, next);
+            self.make_room()?;
             ino = next;
         }
-        if self.sb.u32_at(0xE8) != 0 {
-            self.sb.put_u32(0xE8, 0);
-            self.commit()?;
+        if deleted > 0 {
+            self.notes.push(format!("Finished deleting {deleted} files that were still in use when the volume was last written"));
         }
-        Ok(())
+        if seen.is_empty() { Ok(()) } else { self.commit() }
     }
 
     /// Commits the running transaction.
@@ -544,13 +558,16 @@ impl Fs {
         }
     }
 
+    /// How many blocks a transaction may have: what the journal can hold, and never more than
+    /// should be in memory at once.
     fn commit_budget(&self) -> usize {
-        self.journal.as_ref().map_or(usize::MAX, |j| j.capacity() * 3 / 4)
+        let journal = self.journal.as_ref().map_or(usize::MAX, |j| j.capacity() * 3 / 4);
+        journal.min(MAX_TRANSACTION / self.g.bs)
     }
 
-    /// Commits early when the transaction is approaching what the journal can hold.
+    /// Commits early when the transaction is getting large.
     pub fn make_room(&mut self) -> Result<()> {
-        if self.dirty.len() > self.commit_budget() / 2 {
+        if self.dirty.len() > self.commit_budget() / 2 || self.pending_free.len() > MANY_PENDING {
             self.commit()?;
         }
         Ok(())

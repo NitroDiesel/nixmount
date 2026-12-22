@@ -74,6 +74,9 @@ impl BlockDev for SparseDev {
         let mut pages = self.pages.lock().unwrap();
         self.pieces(off, data.len(), |page, start, part| {
             let n = part.len();
+            if !pages.contains_key(&page) && data[part.clone()].iter().all(|b| *b == 0) {
+                return;
+            }
             pages.entry(page).or_insert_with(|| Box::new([0; 4096]))[start..start + n].copy_from_slice(&data[part]);
         })
     }

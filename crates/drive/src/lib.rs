@@ -28,7 +28,8 @@ use std::{
 pub use transport::Refusal;
 
 const MAX_HANDLES: usize = 65536;
-/// Directory entries remembered for case-insensitive lookups.
+/// Directory entries remembered for case-insensitive lookups. A larger folder is gone through for
+/// each lookup instead.
 const MAX_FOLDED: usize = 500_000;
 /// Data accepted but not yet part of a complete write.
 const MAX_STAGED: usize = 256 * 1024 * 1024;
@@ -140,7 +141,12 @@ impl State {
 
 /// Directory names by folded key. Filled from one scan, then kept current by
 /// this session, the only writer.
-type Folded = HashMap<Vec<u16>, Vec<Vec<u8>>>;
+#[derive(Default)]
+struct Folded {
+    names: HashMap<Vec<u16>, Vec<Vec<u8>>>,
+    /// How many there were in that scan.
+    count: usize,
+}
 
 struct StagedWrite {
     handle: u64,
@@ -579,41 +585,60 @@ impl Session {
             Err(FsError::NotFound | FsError::NameTooLong) => {}
             Err(e) => return Err(e.into()),
         }
+        let wanted = names::fold(name);
         let mut cache = lock(&self.folded);
         if !cache.contains_key(&dir) {
-            let mut all = Folded::new();
+            let mut all = Folded::default();
+            let mut same = vec![];
             self.fs.read_dir(dir, 0, &mut |_, e| {
                 let key = names::fold(&names::to_windows(&e.name));
-                all.entry(key).or_default().push(e.name);
+                all.count += 1;
+                if key == wanted && same.len() < 2 {
+                    same.push(e.name.clone());
+                }
+                if all.count <= MAX_FOLDED {
+                    all.names.entry(key).or_default().push(e.name);
+                } else if !all.names.is_empty() {
+                    all.names = HashMap::new();
+                }
                 true
             })?;
-            if cache.values().map(HashMap::len).sum::<usize>() + all.len() > MAX_FOLDED {
+            if all.count > MAX_FOLDED {
+                return self.only(dir, &same);
+            }
+            // An empty folder takes up space as well.
+            if cache.values().map(|f| f.count + 1).sum::<usize>() + all.count > MAX_FOLDED {
                 cache.clear();
             }
             cache.insert(dir, all);
         }
-        let found = cache.get(&dir).and_then(|all| all.get(&names::fold(name)));
-        match found.map(Vec::as_slice) {
-            None | Some([]) => Ok(None),
-            Some([one]) => Ok(Some((one.clone(), self.fs.lookup(dir, one)?))),
-            Some(_) => refuse(Status::Exists),
+        let found = cache.get(&dir).and_then(|all| all.names.get(&wanted));
+        self.only(dir, found.map_or(&[], Vec::as_slice))
+    }
+
+    /// The one name that a Windows name can mean, if there is one.
+    fn only(&self, dir: Ino, names: &[Vec<u8>]) -> Result<Option<(Vec<u8>, Ino)>> {
+        match names {
+            [] => Ok(None),
+            [one] => Ok(Some((one.clone(), self.fs.lookup(dir, one)?))),
+            _ => refuse(Status::Exists),
         }
     }
 
     fn name_added(&self, dir: Ino, name: &[u8]) {
         if let Some(all) = lock(&self.folded).get_mut(&dir) {
             let key = names::fold(&names::to_windows(name));
-            all.entry(key).or_default().push(name.to_vec());
+            all.names.entry(key).or_default().push(name.to_vec());
         }
     }
 
     fn name_removed(&self, dir: Ino, name: &[u8]) {
         if let Some(all) = lock(&self.folded).get_mut(&dir) {
             let key = names::fold(&names::to_windows(name));
-            if let Some(same) = all.get_mut(&key) {
+            if let Some(same) = all.names.get_mut(&key) {
                 same.retain(|n| n != name);
                 if same.is_empty() {
-                    all.remove(&key);
+                    all.names.remove(&key);
                 }
             }
         }

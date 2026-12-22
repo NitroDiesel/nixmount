@@ -5,6 +5,19 @@ use crate::{corrupt, Fs, Result};
 use fscore::{crc32c_raw, FileKind, FsError, Le, LeMut};
 
 const TAIL: usize = 12;
+/// How much of a directory one call goes through, in bytes. That is millions of entries. Without
+/// a limit, a tiny image whose directory has the same block everywhere takes minutes to search.
+const MAX_SEARCH: u64 = 128 << 20;
+
+/// Counts a block against what one call may go through.
+fn spend(left: &mut u64) -> Result<()> {
+    *left = left.checked_sub(1).ok_or_else(|| FsError::Unsupported("this folder is too large to search".into()))?;
+    Ok(())
+}
+
+fn same_name(dir: &[u8], e: &Ent, name: &[u8]) -> bool {
+    e.name == name || (dir.flags() & F_CASEFOLD != 0 && same_folded(&e.name, name))
+}
 
 pub fn ftype(k: FileKind) -> u8 {
     match k {
@@ -181,58 +194,62 @@ impl Fs {
         if !raw.is_dir() {
             return Err(FsError::NotDir);
         }
-        let fold = raw.flags() & F_CASEFOLD != 0;
-        let found = std::cell::RefCell::new(None);
-        let mut test = |e: Ent| {
-            if e.name == name || (fold && same_folded(&e.name, name)) {
-                *found.borrow_mut() = Some(e);
-                return false;
-            }
-            true
-        };
         if self.is_inline(raw) {
-            self.inline_entries(raw, &mut test)?;
-            return Ok(found.into_inner());
-        }
-        if raw.flags() & F_INDEX != 0 && self.g.dir_index && !fold {
-            let hash = self.name_hash(dir, raw, name)?;
-            if let Ok(path) = self.dx_descend(dir, raw, hash) {
-                let p = self.dir_phys(dir, raw, path.leaf as u64)?;
-                let b = self.block(p)?;
-                let end = self.leaf_end(&b);
-                self.parse_entries(&b, 0, end, &mut test)?;
-                if found.borrow().is_some() {
-                    return Ok(found.into_inner());
+            let mut found = None;
+            self.inline_entries(raw, &mut |e| {
+                if same_name(raw, &e, name) {
+                    found = Some(e);
                 }
-                // A hash collision can continue into the next leaf, so only an
-                // unambiguous miss is trusted.
-                if !path.may_continue {
-                    return Ok(None);
-                }
-            }
-        }
-        self.dir_scan(dir, raw, &mut test)?;
-        Ok(found.into_inner())
-    }
-
-    fn dir_scan(&self, dir: u32, raw: &[u8], f: &mut dyn FnMut(Ent) -> bool) -> Result<()> {
-        for lblk in 0..self.dir_blocks(raw)? {
-            let p = self.dir_phys(dir, raw, lblk)?;
-            let b = self.block(p)?;
-            let end = self.scan_end(raw, lblk, &b);
-            let mut stop = false;
-            self.parse_entries(&b, 0, end, &mut |e| {
-                stop = !f(e);
-                !stop
+                found.is_none()
             })?;
-            if stop {
-                break;
-            }
+            return Ok(found);
         }
-        Ok(())
+        Ok(self.dir_find(dir, raw, name)?.map(|(_, e)| e))
     }
 
-    /// Lists entries from byte position `cookie`; `.` and `..` are skipped.
+    /// Where an entry is, for a directory with blocks. It goes by the index if there is a sound
+    /// one, else through every block, and gives up on what no directory needs.
+    fn dir_find(&self, dir: u32, raw: &[u8], name: &[u8]) -> Result<Option<(u64, Ent)>> {
+        let mut left = self.search_blocks();
+        let mut look = |lblk: u64| -> Result<Option<(u64, Ent)>> {
+            spend(&mut left)?;
+            let b = self.block(self.dir_phys(dir, raw, lblk)?)?;
+            let mut found = None;
+            self.parse_entries(&b, 0, self.scan_end(raw, lblk, &b), &mut |e| {
+                if same_name(raw, &e, name) {
+                    found = Some((lblk, e));
+                }
+                found.is_none()
+            })?;
+            Ok(found)
+        };
+        if raw.flags() & F_INDEX != 0 && self.g.dir_index && raw.flags() & F_CASEFOLD == 0 {
+            let hash = self.name_hash(dir, raw, name)?;
+            if let Ok(mut path) = self.dx_descend(dir, raw, hash) {
+                loop {
+                    if let Some(found) = look(path.leaf as u64)? {
+                        return Ok(Some(found));
+                    }
+                    if !self.dx_next(dir, raw, &mut path, hash)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        for lblk in 0..self.dir_blocks(raw)? {
+            if let Some(found) = look(lblk)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn search_blocks(&self) -> u64 {
+        MAX_SEARCH / self.g.bs as u64
+    }
+
+    /// Lists entries from byte position `cookie`; `.` and `..` are skipped. One call gives up on a
+    /// very large directory. Whoever stops along the way can go on from there.
     pub fn dir_list(
         &self,
         dir: u32,
@@ -253,6 +270,7 @@ impl Fs {
         }
         let bs = self.g.bs as u64;
         let (mut next_blk, blocks) = (cookie / bs, self.dir_blocks(raw)?);
+        let mut left = self.search_blocks();
         while next_blk < blocks {
             let lblk = next_blk;
             let run = self.map(dir, raw, lblk)?;
@@ -260,6 +278,7 @@ impl Fs {
                 next_blk = lblk.saturating_add(run.len);
                 continue;
             };
+            spend(&mut left)?;
             next_blk += 1;
             let b = self.block(p)?;
             let end = self.scan_end(raw, lblk, &b);
@@ -321,35 +340,64 @@ impl Fs {
         }
         let mut nodes = vec![];
         let (mut lblk, mut base, mut cur) = (0u32, 32usize, root);
-        let mut may_continue = false;
         for level in 0..=levels {
-            let count = cur.u16_at(base + 2) as usize;
-            let limit = cur.u16_at(base) as usize;
-            if count == 0 || count > limit || limit != self.dx_limit(base == 32) {
-                return corrupt("bad htree node");
-            }
+            let count = self.dx_count(&cur, base)?;
             let mut i = 0;
             while i + 1 < count && cur.u32_at(base + (i + 1) * 8) <= hash {
                 i += 1;
             }
-            if i + 1 < count {
-                may_continue |= cur.u32_at(base + (i + 1) * 8) & !1 == hash & !1;
-            } else {
-                may_continue |= level < levels;
-            }
             nodes.push(DxNode { lblk, base, idx: i });
-            let child = cur.u32_at(base + i * 8 + 4);
-            if child == 0 || child as u64 >= self.dir_blocks(raw)? {
-                return corrupt("htree child outside directory");
-            }
+            let child = self.dx_child(raw, &cur, base, i)?;
             if level == levels {
-                return Ok(DxPath { nodes, leaf: child, may_continue });
+                return Ok(DxPath { nodes, leaf: child });
             }
             lblk = child;
             cur = self.block(self.dir_phys(dir, raw, lblk as u64)?)?;
             base = 8;
         }
         corrupt("bad htree walk")
+    }
+
+    /// How many entries an index node has.
+    fn dx_count(&self, b: &[u8], base: usize) -> Result<usize> {
+        let (limit, count) = (b.u16_at(base) as usize, b.u16_at(base + 2) as usize);
+        if count == 0 || count > limit || limit != self.dx_limit(base == 32) {
+            return corrupt("bad htree node");
+        }
+        Ok(count)
+    }
+
+    fn dx_child(&self, raw: &[u8], b: &[u8], base: usize, i: usize) -> Result<u32> {
+        let child = b.u32_at(base + i * 8 + 4);
+        if child == 0 || child as u64 >= self.dir_blocks(raw)? {
+            return corrupt("htree child outside directory");
+        }
+        Ok(child)
+    }
+
+    /// Moves on to the next leaf if names with `hash` go on there. As in Linux, its entry then has
+    /// the same hash, whose lowest bit says that it is a continuation.
+    fn dx_next(&self, dir: u32, raw: &[u8], path: &mut DxPath, hash: u32) -> Result<bool> {
+        for level in (0..path.nodes.len()).rev() {
+            let n = &mut path.nodes[level];
+            let b = self.block(self.dir_phys(dir, raw, n.lblk as u64)?)?;
+            if n.idx + 1 >= self.dx_count(&b, n.base)? {
+                continue;
+            }
+            if b.u32_at(n.base + (n.idx + 1) * 8) & !1 != hash & !1 {
+                return Ok(false);
+            }
+            n.idx += 1;
+            path.leaf = self.dx_child(raw, &b, n.base, n.idx)?;
+            for below in &mut path.nodes[level + 1..] {
+                *below = DxNode { lblk: path.leaf, base: 8, idx: 0 };
+                let b = self.block(self.dir_phys(dir, raw, below.lblk as u64)?)?;
+                self.dx_count(&b, 8)?;
+                path.leaf = self.dx_child(raw, &b, 8, 0)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn dx_checksum(&self, seed: u32, b: &[u8], base: usize) -> Result<u32> {
@@ -642,40 +690,21 @@ impl Fs {
         if self.is_inline(raw) {
             return Err(FsError::ReadOnly);
         }
-        let gen = raw.generation();
-        for lblk in 0..self.dir_blocks(raw)? {
-            let p = self.dir_phys(dir, raw, lblk)?;
-            let b = self.block(p)?;
-            let end = self.scan_end(raw, lblk, &b);
-            let (mut prev, mut hit) = (None, None);
-            let mut last = None;
-            self.parse_entries(&b, 0, end, &mut |e| {
-                if e.name == name {
-                    prev = last;
-                    hit = Some(e);
-                    return false;
-                }
-                last = Some(e.off);
-                true
-            })?;
-            let Some(e) = hit else { continue };
-            // A preceding free record can sit between `prev` and the entry, so walk it.
-            let mut before = prev.unwrap_or(0);
-            if e.off > 0 {
-                while before + rec_len(&b, before) < e.off {
-                    before += rec_len(&b, before);
-                }
+        let (lblk, e) = self.dir_find(dir, raw, name)?.ok_or(FsError::NotFound)?;
+        let p = self.dir_phys(dir, raw, lblk)?;
+        let w = self.modify(p)?;
+        if e.off == 0 {
+            w.put_u32(0, 0);
+        } else {
+            // The record before it takes over its space.
+            let mut before = 0;
+            while before + rec_len(w, before) < e.off {
+                before += rec_len(w, before);
             }
-            let w = self.modify(p)?;
-            if e.off == 0 {
-                w.put_u32(0, 0);
-            } else {
-                let merged = rec_len(w, before) + e.rec;
-                put_rec_len(w, before, merged);
-            }
-            return self.seal_leaf(dir, gen, p);
+            let merged = rec_len(w, before) + e.rec;
+            put_rec_len(w, before, merged);
         }
-        Err(FsError::NotFound)
+        self.seal_leaf(dir, raw.generation(), p)
     }
 
     /// A directory's parent. `..` is read in place: in an htree directory it sits in the
@@ -763,6 +792,46 @@ fn linux_htree_root_can_retain_a_leaf_tail_marker() -> Result<()> {
     Ok(())
 }
 
+/// Names with the same hash can be in more than one leaf.
+#[test]
+fn names_with_equal_hashes_are_found_across_leaves() -> Result<()> {
+    use std::collections::HashMap;
+    let fs = crate::recovery_tests::mount(&crate::recovery_tests::fixture()?)?;
+    let mut f = fs.fs.write().unwrap();
+    let dir = crate::ROOT_INO;
+    let mut raw = f.inode(dir)?;
+    f.make_indexed(dir, &mut raw)?;
+    let version = f.hash_version(dir, &raw)?;
+    let name = |i: u32| format!("{i:0250}").into_bytes();
+    let mut first = HashMap::new();
+    let mut names = vec![];
+    for i in 0..1_500_000 {
+        if let Some(other) = first.insert(dx_hash(&name(i), version, &f.g.hash_seed), i) {
+            names.extend([other, i]);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    assert!(names.len() > 500);
+    for (i, n) in names.iter().enumerate() {
+        f.dir_add(dir, &mut raw, &name(*n), i as u32 + 100, 1)?;
+    }
+    let mut further = 0;
+    for (i, n) in names.iter().enumerate() {
+        let (lblk, e) = f.dir_find(dir, &raw, &name(*n))?.unwrap();
+        assert_eq!(e.ino, i as u32 + 100);
+        let hash = f.name_hash(dir, &raw, &name(*n))?;
+        further += (f.dx_descend(dir, &raw, hash)?.leaf as u64 != lblk) as u32;
+    }
+    assert!(further > 10);
+    f.dir_verify(dir, &raw)?;
+    for n in &names {
+        f.dir_remove(dir, &raw, &name(*n))?;
+        assert!(f.dir_find(dir, &raw, &name(*n))?.is_none());
+    }
+    f.dir_verify(dir, &raw)
+}
+
 struct DxNode {
     lblk: u32,
     base: usize,
@@ -772,7 +841,6 @@ struct DxNode {
 struct DxPath {
     nodes: Vec<DxNode>,
     leaf: u32,
-    may_continue: bool,
 }
 
 /// Approximates the kernel's Unicode casefold for read-only lookups.
