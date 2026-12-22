@@ -1239,7 +1239,8 @@ impl App {
         o.lpstrFilter = filter.as_ptr();
         o.lpstrFile = buf.as_mut_ptr();
         o.nMaxFile = buf.len() as u32;
-        o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+        // An image that is mounted can't be opened, which the dialog would otherwise insist on.
+        o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_SHAREAWARE;
         // SAFETY: `o` points at buffers that outlive the call.
         if unsafe { GetOpenFileNameW(&mut o) } == 0 {
             return;

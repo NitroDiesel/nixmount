@@ -202,10 +202,7 @@ fn key_for(target: &Target, name: &str) -> Result<Option<luks::Key>, String> {
         return Err("this volume is encrypted, and no passphrase was given".into());
     }
     eprintln!("Unlocking…");
-    volumes::unlock(target, pass.as_bytes()).map(Some).map_err(|e| match e {
-        fscore::FsError::Unsupported(s) => s,
-        e => e.to_string(),
-    })
+    volumes::unlock(target, pass.as_bytes()).map(Some).map_err(volumes::reason)
 }
 
 fn open_for_reading(t: &str) -> Result<Arc<dyn Filesystem>, String> {
@@ -223,12 +220,19 @@ fn mounted(target: &Target) -> Option<MountStatus> {
 
 /// Why `target` couldn't be opened. An image that is mounted is open to nobody else.
 fn explain(target: &Target, e: fscore::FsError) -> String {
-    mounted(target).map_or_else(|| e.to_string(), |m| in_use(&m))
+    let Some(m) = mounted(target) else { return volumes::reason(e) };
+    in_use(&m, ipc::describe(target, &ipc::call).as_ref())
 }
 
-fn in_use(m: &MountStatus) -> String {
-    let whose = m.owner.as_ref().map_or_else(String::new, |o| format!(" for {o}"));
-    format!("the image is mounted at {0}{whose}. Use {0}\\, or unmount it first", m.mount_point)
+/// What to do about the mount `m`, which keeps the image from being opened. `wanted` is what was
+/// asked for, as far as the service knows.
+fn in_use(m: &MountStatus, wanted: Option<&Volume>) -> String {
+    let (at, whose) = (&m.mount_point, m.owner.as_ref().map_or_else(String::new, |o| format!(" for {o}")));
+    match wanted {
+        Some(Volume { error: Some(e), .. }) => e.clone(),
+        Some(v) if v.target != m.target => format!("another partition of the image is mounted at {at}{whose}. Unmount that first"),
+        _ => format!("the image is mounted at {at}{whose}. Use {at}\\, or unmount it first"),
+    }
 }
 
 /// What to ask the service so that `name` mounts automatically from now on, or no longer does.
@@ -560,9 +564,14 @@ mod tests {
     #[test]
     fn a_mounted_image_says_where_it_is() {
         let mut m = MountStatus::pending(parse_target(r"C:\a.img"), "Z:".into());
-        assert_eq!(in_use(&m), r"the image is mounted at Z:. Use Z:\, or unmount it first");
+        assert_eq!(in_use(&m, None), r"the image is mounted at Z:. Use Z:\, or unmount it first");
         m.owner = Some(r"PC\maya".into());
-        assert_eq!(in_use(&m), r"the image is mounted at Z: for PC\maya. Use Z:\, or unmount it first");
+        let same = volumes::unread(&m.target, "ext4");
+        assert_eq!(in_use(&m, Some(&same)), r"the image is mounted at Z: for PC\maya. Use Z:\, or unmount it first");
+        let mut other = volumes::unread(&parse_target(r"C:\a.img#2"), "ext4");
+        assert_eq!(in_use(&m, Some(&other)), r"another partition of the image is mounted at Z: for PC\maya. Unmount that first");
+        other.error = Some("no ext or btrfs filesystem found".into());
+        assert_eq!(in_use(&m, Some(&other)), "no ext or btrfs filesystem found");
     }
 
     #[test]

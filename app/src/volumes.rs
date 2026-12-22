@@ -218,7 +218,15 @@ fn enrich(v: &mut Volume, devs: Result<Devices>) {
         Err(FsError::Io(e)) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) => {
             v.error = Some("In use by another program, or mounted by somebody else".into());
         }
-        Err(e) => v.error = Some(e.to_string()),
+        Err(e) => v.error = Some(reason(e)),
+    }
+}
+
+/// An error in the words that are meant for people.
+pub fn reason(e: FsError) -> String {
+    match e {
+        FsError::Unsupported(s) => s,
+        e => e.to_string(),
     }
 }
 
