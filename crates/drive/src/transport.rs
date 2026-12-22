@@ -2,9 +2,44 @@
 use super::Session;
 use fscore::{FsError, Result};
 use nixmount_protocol::{
+    broker,
     reply::{Expected, Status, FRAME, HEADER},
     request::Request,
 };
+
+/// Why the driver turned a control request down. It reports Stale and Invalid
+/// as one status, so they are one here too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Denied,
+    Busy,
+    Invalid,
+    Short,
+    Unsupported,
+    /// Any other Windows error.
+    Os(i32),
+}
+
+impl From<broker::Error> for Refusal {
+    fn from(e: broker::Error) -> Self {
+        match e {
+            broker::Error::Denied => Self::Denied,
+            broker::Error::Busy => Self::Busy,
+            broker::Error::Invalid | broker::Error::Stale => Self::Invalid,
+            broker::Error::Short => Self::Short,
+            broker::Error::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+impl From<Refusal> for std::io::Error {
+    fn from(r: Refusal) -> Self {
+        match r {
+            Refusal::Os(code) => std::io::Error::from_raw_os_error(code),
+            r => std::io::Error::other(format!("{r:?}")),
+        }
+    }
+}
 
 impl Session {
     /// Only the returned prefix is initialized for this exchange. A protocol

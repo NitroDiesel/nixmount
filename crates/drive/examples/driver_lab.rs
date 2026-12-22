@@ -26,9 +26,11 @@
 //! in the middle of saves and copies. See driver_lab/loss.rs.
 //! All writable checks require the guest marker. See driver_lab/write.rs.
 use fscore::{BlockDev, Filesystem, FsError, MountOpts};
-use nixmount_drive::Session;
+#[cfg(windows)]
+use nixmount_drive::host::Device as LabDevice;
+use nixmount_drive::{Refusal, Session};
 use nixmount_protocol::{
-    broker::{self, Broker, ANSWER, CANCEL, CONNECT, FETCH, LAB_POST, LAB_TAKE},
+    broker::{Broker, ANSWER, CANCEL, CONNECT, FETCH, LAB_POST, LAB_TAKE},
     reply::{Expected, FileInfo, Status, FRAME, HEADER, OPEN_REPLY},
     request::{ListArgs, Op, OpenArgs, Request, OPEN, READ_DATA, ROOT},
     VERSION,
@@ -67,37 +69,6 @@ impl BlockDev for Fixture {
     }
     fn writable(&self) -> bool {
         false
-    }
-}
-
-/// Broker refusals as both transports report them. The driver maps Stale and
-/// Invalid to one status, so they are indistinguishable here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    Denied,
-    Busy,
-    Invalid,
-    Short,
-    Unsupported,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    Os(i32),
-}
-
-impl From<broker::Error> for Refusal {
-    fn from(e: broker::Error) -> Self {
-        match e {
-            broker::Error::Denied => Self::Denied,
-            broker::Error::Busy => Self::Busy,
-            broker::Error::Invalid | broker::Error::Stale => Self::Invalid,
-            broker::Error::Short => Self::Short,
-            broker::Error::Unsupported => Self::Unsupported,
-        }
-    }
-}
-
-impl From<Refusal> for io::Error {
-    fn from(r: Refusal) -> Self {
-        io::Error::other(format!("{r:?}"))
     }
 }
 
@@ -203,118 +174,9 @@ mod session;
 mod shell;
 
 #[cfg(windows)]
-struct LabDevice(std::fs::File);
-
-#[cfg(windows)]
-impl LabDevice {
-    fn open() -> io::Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
-        // Vendor functions require both read and write access on the handle.
-        // Without the flag Windows would run its requests one at a time.
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
-            .open(r"\\?\GLOBALROOT\Device\NixMountLab")
-            .map(Self)
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => {
-                    io::Error::new(e.kind(), "the NixMountLab driver is not running")
-                }
-                _ => e,
-            })
-    }
-}
-
-#[cfg(windows)]
 impl Link for LabDevice {
     fn call_with(&mut self, code: u32, input: &[u8], capacity: usize) -> Result<Vec<u8>, Refusal> {
-        let mut output = vec![0; capacity];
-        let returned = self.exchange(code, input, &mut output)?.len();
-        output.truncate(returned);
-        Ok(output)
-    }
-}
-
-#[cfg(windows)]
-impl LabDevice {
-    /// Several threads may wait for requests on one control file.
-    fn exchange<'a>(
-        &self,
-        code: u32,
-        input: &[u8],
-        output: &'a mut [u8],
-    ) -> Result<&'a [u8], Refusal> {
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
-        use std::{os::windows::io::AsRawHandle, ptr};
-        use windows_sys::Win32::{
-            Foundation::{
-                ERROR_ACCESS_DENIED, ERROR_BUSY, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
-                ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-            },
-            System::{
-                Threading::CreateEventW,
-                IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED},
-            },
-        };
-        thread_local! {
-            // SAFETY: no arguments, the new handle is owned by this thread.
-            static EVENT: OwnedHandle = unsafe {
-                let event = CreateEventW(ptr::null(), 1, 0, ptr::null());
-                assert!(!event.is_null(), "no event: {}", io::Error::last_os_error());
-                OwnedHandle::from_raw_handle(event)
-            };
-        }
-        let capacity = output.len();
-        let mut returned = 0;
-        // SAFETY: input, output and the OVERLAPPED remain live and distinct
-        // until the wait below has seen the request complete. Empty buffers
-        // are passed as null with a zero length.
-        let ok = unsafe {
-            let mut pending = OVERLAPPED {
-                hEvent: EVENT.with(|e| e.as_raw_handle()),
-                ..Default::default()
-            };
-            let started = DeviceIoControl(
-                self.0.as_raw_handle(),
-                code,
-                if input.is_empty() {
-                    ptr::null()
-                } else {
-                    input.as_ptr().cast()
-                },
-                u32::try_from(input.len()).expect("input length"),
-                if capacity == 0 {
-                    ptr::null_mut()
-                } else {
-                    output.as_mut_ptr().cast()
-                },
-                u32::try_from(capacity).expect("output capacity"),
-                &mut returned,
-                &mut pending,
-            );
-            if started != 0
-                || io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING as i32)
-            {
-                GetOverlappedResult(self.0.as_raw_handle(), &pending, &mut returned, 1)
-            } else {
-                0
-            }
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error().raw_os_error().unwrap_or(-1);
-            // The driver's NTSTATUS values as Win32 translates them.
-            return Err(match u32::try_from(error) {
-                Ok(ERROR_ACCESS_DENIED) => Refusal::Denied,
-                Ok(ERROR_BUSY) => Refusal::Busy,
-                Ok(ERROR_INVALID_PARAMETER) => Refusal::Invalid,
-                Ok(ERROR_INSUFFICIENT_BUFFER) => Refusal::Short,
-                Ok(ERROR_INVALID_FUNCTION) => Refusal::Unsupported,
-                _ => Refusal::Os(error),
-            });
-        }
-        output.get(..returned as usize).ok_or(Refusal::Os(-1))
+        LabDevice::send(self, code, input, capacity)
     }
 }
 

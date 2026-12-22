@@ -2,7 +2,10 @@
 //! session and may serve several requests at once. Only an explicitly writable
 //! binding accepts write frames. The driver checks each handle's access rights.
 //! Everything about names, sharing and pending deletions is decided here.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod host;
 mod list;
 pub mod names;
 mod transport;
@@ -19,9 +22,10 @@ use std::{
     num::NonZeroU64,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-        Mutex, MutexGuard, RwLock,
+        Arc, Mutex, MutexGuard, RwLock,
     },
 };
+pub use transport::Refusal;
 
 const MAX_HANDLES: usize = 65536;
 /// Directory entries remembered for case-insensitive lookups.
@@ -146,7 +150,7 @@ struct StagedWrite {
 }
 
 pub struct Session {
-    fs: Box<dyn Filesystem>,
+    fs: Arc<dyn Filesystem>,
     id: NonZeroU64,
     writable: bool,
     /// Shared by data and metadata requests, exclusive for anything that
@@ -219,7 +223,8 @@ fn with_freed<T>(change: impl Fn() -> fscore::Result<T>) -> fscore::Result<T> {
 impl Session {
     /// The transport must issue a fresh ID on each attach. Write permission
     /// comes from service policy and the opened engine, never a request flag.
-    pub fn new(fs: Box<dyn Filesystem>, id: NonZeroU64, allow_write: bool) -> Self {
+    pub fn new(fs: impl Into<Arc<dyn Filesystem>>, id: NonZeroU64, allow_write: bool) -> Self {
+        let fs = fs.into();
         let root = fs.root();
         let mut state = State::default();
         state.handles.insert(

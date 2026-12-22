@@ -10,6 +10,9 @@ description = "User-mode request dispatcher for the NixMount driver"
 nixmount-protocol = { path = "../drive-protocol" }
 fscore = { path = "../fscore" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
+
 [dev-dependencies]
 fscore = { path = "../fscore", features = ["testkit"] }
 flate2 = "1"
