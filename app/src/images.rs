@@ -15,7 +15,12 @@ pub fn load() -> Vec<PathBuf> {
     dir().map_or_else(Vec::new, |d| read(&d))
 }
 
+/// Any program of this person's can put a link where the list is, and with administrator rights
+/// that would let it decide which file gets written. So then nothing is.
 pub fn add(path: &Path) -> Result<(), String> {
+    if crate::install::elevated() {
+        return Err("NixMount is running as administrator. Add it in an ordinary window to keep it in your list".into());
+    }
     add_in(&dir().ok_or("there is no folder for settings")?, path).map_err(|e| e.to_string())
 }
 
@@ -40,6 +45,17 @@ fn add_in(dir: &Path, path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With administrator rights the list is only read. Never run without them: that would add to
+    /// the list of whoever runs the tests.
+    #[test]
+    fn an_administrators_window_leaves_the_list_alone() {
+        if crate::install::elevated() {
+            let before = load();
+            assert!(add(Path::new(r"C:\images\a.img")).unwrap_err().contains("ordinary window"));
+            assert_eq!(load(), before);
+        }
+    }
 
     #[test]
     fn images_are_remembered_once_and_the_oldest_make_room() {
