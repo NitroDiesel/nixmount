@@ -330,7 +330,8 @@ enum Msg {
     Added { volume: Box<Volume>, warning: Option<String> },
     Done { note: Option<String> },
     /// The user unmounted what was at `point`.
-    Unmounted { point: String, note: String },
+    /// `volume` was written to, so it is read again before this arrives.
+    Unmounted { point: String, note: String, volume: Option<Box<Volume>> },
     /// The automatic mount of `volume` was saved with these options.
     AutoSaved { volume: Box<Volume>, choice: Choice },
     Failed(String),
@@ -760,12 +761,14 @@ impl App {
         self.letterable(v) && host && self.service == Service::Ready
     }
 
-    /// Takes back write access from volumes that can't have it, or that nothing identifies.
+    /// Takes back write access from volumes that can't have it, or that nothing identifies, and
+    /// from mounted ones: it was given for one mount, not for the next.
     fn settle_choices(&mut self) {
         for (i, v) in self.volumes.iter().enumerate() {
             let can = !self.projects(v) && v.ro_reasons.is_empty() && !v.uuid.is_empty();
+            let used = self.mount_of(v).is_some();
             if let Some(c) = self.choices.get_mut(i) {
-                c.write &= can;
+                c.write &= can && (c.saved || !used);
             }
         }
     }
@@ -966,7 +969,15 @@ impl App {
         let call = self.host.call.clone();
         self.wnd().work(Msg::Failed(format!("{what}: {CRASHED}")), move |_| {
             Some(match call(&req) {
-                Ok(Response::Ok) => done,
+                Ok(Response::Ok) => match done {
+                    Msg::Unmounted { point, note, volume: Some(mut v) } => {
+                        if let Target::Image { path, .. } = &v.target {
+                            *v = volumes::describe_image(path);
+                        }
+                        Msg::Unmounted { point, note, volume: Some(v) }
+                    }
+                    done => done,
+                },
                 Ok(Response::Mounted(m)) => {
                     let text = match m.ro_reasons.first() {
                         Some(r) => format!("Mounted read-only at {}. {r}", m.mount_point),
@@ -1034,7 +1045,8 @@ impl App {
                 let note = format!("{name} is detached from {point}{after}");
                 let label = if writable { "Saving the last changes and detaching…" } else { "Detaching…" };
                 let what = format!("Couldn't detach {name}");
-                self.request(label, what, Request::Unmount { point: point.clone() }, Msg::Unmounted { point, note });
+                let volume = self.current().filter(|v| writable && is_image(v) && !v.encrypted).cloned().map(Box::new);
+                self.request(label, what, Request::Unmount { point: point.clone() }, Msg::Unmounted { point, note, volume });
             }
             Act::OpenFolder => {
                 if let Some(point) = self.mount_point() {
@@ -1545,8 +1557,13 @@ impl App {
                 self.banner = note.map(|n| (false, n));
                 self.refresh_status();
             }
-            Msg::Unmounted { point, note } => {
+            Msg::Unmounted { point, note, volume } => {
                 self.busy = None;
+                if let Some(new) = volume.filter(|v| v.error.is_none()) {
+                    if let Some(old) = self.volumes.iter_mut().find(|v| same_id(v, &new)) {
+                        *old = *new;
+                    }
+                }
                 self.banner = Some((false, note));
                 self.mounts.retain(|m| m.mount_point != point);
                 self.refresh_status();
@@ -2913,6 +2930,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        // An idle window asks nothing, so what others mounted meanwhile is looked up on return.
+        WM_ACTIVATEAPP if wp != 0 => {
+            a.poll_status();
+            0
+        }
         WM_WORKER => {
             // SAFETY: posted by `Wnd::post`, which gave up ownership.
             let m = unsafe { Box::from_raw(lp as *mut Msg) };
@@ -3301,6 +3323,10 @@ mod tests {
         a.host.ask = |_, _, _| true;
         a.act(Act::Mount);
         assert_eq!(log_of(&mut a, &log)["Mount"]["mount"]["write"], true);
+        // The consent was for this mount. The next one starts without it.
+        let mounts = vec![MountStatus { target: a.volumes[0].target.clone(), ..staged(true, "image-mounted", 1000, 900, 1.0).mounts.remove(0) }];
+        a.receive(Msg::Status { mounts, autos: vec![], host_available: false, driver: DriverState::InUse, notices: vec![] });
+        assert!(!a.choices[0].write);
 
         // Mounted, it offers what works on a real drive, and nothing that doesn't.
         let mut a = staged(true, "image-mounted", 1000, 900, 1.0);
@@ -3393,6 +3419,26 @@ mod tests {
             pump(&mut a);
         }
         assert_eq!(a.banner, Some((false, "fedora-root is detached from L:".into())));
+    }
+
+    #[test]
+    fn an_image_that_was_written_to_is_read_again_once_it_is_detached() {
+        let path = unpack("ext4-default.img.gz", "gui-reread");
+        let mut a = staged(true, "image-mounted", 1000, 640, 1.0);
+        connect(&mut a, |r| match r {
+            Request::Unmount { .. } => Response::Ok,
+            _ => Response::Status { mounts: vec![], automount_uuids: vec![], host_available: false, driver: DriverState::Ready, notices: vec![] },
+        });
+        let mut v = volumes::describe_image(&path);
+        let used = v.used.replace(1);
+        a.mounts[0].target = v.target.clone();
+        a.mounts[0].read_only = false;
+        let i = a.selected;
+        a.volumes[i] = v;
+        a.act(Act::Unmount);
+        finish(&mut a);
+        assert!(used.is_some() && a.volumes[i].used == used);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

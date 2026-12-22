@@ -251,7 +251,7 @@ fn replace_program(from: &Path, to: &Path) -> Result<(), String> {
     let placed = std::fs::copy(from, &fresh).and_then(|_| patiently(|| std::fs::rename(&fresh, to)));
     placed.map_err(|e| {
         let _ = std::fs::remove_file(&fresh);
-        format!("could not copy to {}: {e}", to.display())
+        format!("could not copy to {}: {e}. If a NixMount window is open, close it and try again", to.display())
     })
 }
 
