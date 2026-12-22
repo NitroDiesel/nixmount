@@ -122,16 +122,28 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let _ = crate::drive::ready();
         automount(&mounts);
     });
-    std::thread::spawn(move || {
-        let _ = ipc::serve(handle);
-        let _ = stop.send(windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE);
-    });
+    std::thread::spawn(move || serve(stop));
     let mut exit = shutdown.recv().unwrap_or(windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE);
     set_state(SERVICE_STOP_PENDING, 0, NO_ERROR);
     if STATE.get().is_some_and(|s| s.mounts.unmount_all().is_err()) {
         exit = windows_sys::Win32::Foundation::ERROR_WRITE_FAULT;
     }
     set_state(SERVICE_STOPPED, 0, exit);
+}
+
+/// Answers requests for as long as the service runs. Drives stay mounted while the pipe's name is
+/// taken, which only an administrator can do, such as with `service debug`.
+fn serve(stop: std::sync::mpsc::Sender<u32>) {
+    let serving = std::panic::catch_unwind(|| loop {
+        match ipc::Server::open() {
+            Ok(server) => server.run(handle),
+            Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
+        }
+    });
+    // Without this thread nobody could reach the service, not even to unmount.
+    if serving.is_err() {
+        let _ = stop.send(windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE);
+    }
 }
 
 /// Volumes the user unmounted by hand. Every disk that arrives runs automount, and that
@@ -357,13 +369,12 @@ pub fn run() -> Result<(), String> {
 
 /// Runs the service logic in the foreground, for debugging.
 pub fn run_foreground() -> Result<(), String> {
+    let server = ipc::Server::open().map_err(|e| format!("could not take the service's place, is it running? {e}"))?;
     let mounts = Arc::new(Mounts::default());
     let _ = crate::drive::ready();
     let _ = STATE.set(State { mounts: mounts.clone(), scrub: Arc::default(), scrub_owner: Mutex::default() });
     automount(&mounts);
-    let result = ipc::serve(handle).map_err(|e| e.to_string());
-    mounts.unmount_all()?;
-    result
+    server.run(handle)
 }
 
 use windows_sys::Win32::Foundation::{
@@ -591,7 +602,9 @@ pub fn register(exe: &std::path::Path) -> Result<(), String> {
 }
 
 /// A service that dies leaves the letter of a drive that no longer works. The next start
-/// removes it, so Windows is asked to make one right away.
+/// removes it, so Windows is asked to make one right away. The same goes for a service that ends
+/// with an error, which Windows doesn't count as a failure unless told to. That includes a stop
+/// somebody asked for in which a volume failed to commit.
 fn restart_after_a_crash(svc: &ScHandle) {
     let mut actions = [1000, 1000, 30_000].map(|ms| SC_ACTION { Type: SC_ACTION_RESTART, Delay: ms });
     let f = SERVICE_FAILURE_ACTIONSW {
@@ -601,8 +614,12 @@ fn restart_after_a_crash(svc: &ScHandle) {
         cActions: actions.len() as u32,
         lpsaActions: actions.as_mut_ptr(),
     };
-    // SAFETY: the structure matches the level, and what it points to outlives the call.
-    unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const f).cast()) };
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+    // SAFETY: the structures match the levels, and what they point to outlives the calls.
+    unsafe {
+        ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const f).cast());
+        ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, (&raw const flag).cast());
+    }
 }
 
 /// Starts the installed service. This needs administrator rights.

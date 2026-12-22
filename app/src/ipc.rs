@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-const PIPE: &str = r"\\.\pipe\nixmount-projected";
+/// Windows lets only administrators create pipes below this prefix, and anyone open them. So no
+/// other program can take the name, whether or not the service runs.
+const PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\NixMount";
 /// Requests are small; refusing anything large caps what a client can make the service allocate.
 const MAX_REQUEST: usize = 64 << 10;
 const MAX_RESPONSE: usize = 4 << 20;
@@ -313,7 +315,8 @@ fn check_server(p: &Pipe, carries_key: bool) -> Result<(), String> {
 }
 
 /// Opens the client end of a pipe. Between connections the server briefly has no free
-/// instance, which shows up as busy or not-found, so those are retried. `lend` allows the
+/// instance, which shows up as busy, and a service that is starting has none at all, so those
+/// are retried. `lend` allows the
 /// server to open files as this user, which it needs to for an image.
 fn connect(name: &str, lend: bool) -> std::io::Result<Pipe> {
     use windows_sys::Win32::Storage::FileSystem::{
@@ -359,7 +362,7 @@ pub fn call(req: &Request) -> std::io::Result<Response> {
 
 /// Creates one server end. The original design let Guests and Anonymous onto its pipe. Here
 /// they, remote clients and sandboxed programs are all rejected.
-fn server_instance(first: bool) -> std::io::Result<Pipe> {
+fn server_instance(name: &str, first: bool) -> std::io::Result<Pipe> {
     let sddl = crate::wide(PERMISSIONS);
     let mut sd: *mut c_void = null_mut();
     // SAFETY: on success `sd` is a LocalAlloc'd descriptor, freed below.
@@ -371,8 +374,8 @@ fn server_instance(first: bool) -> std::io::Result<Pipe> {
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    let wide = crate::wide(PIPE);
-    // First-instance ownership stops another process squatting on the pipe name.
+    let wide = crate::wide(name);
+    // The first one fails if the name is taken. The later ones only add to it.
     let open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     // SAFETY: all pointers are valid for the call.
     let h = unsafe {
@@ -445,33 +448,76 @@ fn converse(p: &Pipe, handler: &impl Fn(&Caller, Request) -> Response) {
     }
 }
 
-/// Serves requests until the process exits, one thread per connection.
-pub fn serve(handler: impl Fn(&Caller, Request) -> Response + Send + Sync + 'static) -> std::io::Result<()> {
-    let handler = Arc::new(handler);
-    let connections = Arc::new(Connections::default());
-    let mut first = true;
-    loop {
-        let p = server_instance(first)?;
-        first = false;
+/// The server end of the pipe. One instance always exists while this does: a pipe whose last
+/// instance closes gives up its name, and then the next program to ask for it gets it.
+pub struct Server {
+    name: String,
+    /// The instance the next client gets.
+    waiting: Pipe,
+}
+
+impl Server {
+    /// Takes the pipe's name, which fails if anything else has it.
+    pub fn open() -> std::io::Result<Server> {
+        Server::at(PIPE)
+    }
+
+    fn at(name: &str) -> std::io::Result<Server> {
+        Ok(Server { name: name.into(), waiting: server_instance(name, true)? })
+    }
+
+    /// Serves requests until the process exits, one thread per connection. Nothing a client
+    /// does ends this, and neither does a shortage of memory or threads.
+    pub fn run(mut self, handler: impl Fn(&Caller, Request) -> Response + Send + Sync + 'static) -> ! {
+        let handler = Arc::new(handler);
+        let connections = Arc::new(Connections::default());
+        loop {
+            let Some((p, connection)) = self.accept(&connections) else {
+                // Hang up on whoever it was, and wait for the next one on the same instance.
+                // SAFETY: a valid pipe handle.
+                unsafe { DisconnectNamedPipe(self.waiting.h) };
+                continue;
+            };
+            let h = handler.clone();
+            // Without a thread the client is hung up on, and the next one may have more luck.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _connection = connection;
+                converse(&p, &*h);
+                // SAFETY: a valid pipe handle.
+                unsafe { DisconnectNamedPipe(p.h) };
+            });
+        }
+    }
+
+    /// Waits for a client and hands over its connection, with the next instance already in
+    /// place. None means that it can't be served, and is still on the waiting instance.
+    fn accept(&mut self, connections: &Arc<Connections>) -> Option<(Pipe, Connection)> {
+        const ERROR_NO_DATA: i32 = 232;
+        const SHORTAGE: Duration = Duration::from_millis(50);
+        let p = &self.waiting;
         // SAFETY: a valid pipe handle, and `transfer` keeps the structure alive.
-        let connected = p.transfer(None, |o| unsafe { ConnectNamedPipe(p.h, o) });
-        if connected.is_err_and(|e| e.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)) {
-            continue;
+        if let Err(e) = p.transfer(None, |o| unsafe { ConnectNamedPipe(p.h, o) }) {
+            match e.raw_os_error() {
+                Some(e) if e == ERROR_PIPE_CONNECTED as i32 => {}
+                // It hung up before it was noticed, which is nothing to slow down for.
+                Some(ERROR_NO_DATA) => return None,
+                _ => {
+                    std::thread::sleep(SHORTAGE);
+                    return None;
+                }
+            }
         }
         let mut session = 0;
         // SAFETY: a valid pipe handle and out-pointer.
         if unsafe { GetNamedPipeClientSessionId(p.h, &mut session) } == 0 {
-            continue;
+            return None;
         }
-        let Some(connection) = connections.admit(session) else { continue };
-        let h = handler.clone();
-        // Without a thread the client is hung up on, and the next one may have more luck.
-        let _ = std::thread::Builder::new().spawn(move || {
-            let _connection = connection;
-            converse(&p, &*h);
-            // SAFETY: a valid pipe handle.
-            unsafe { DisconnectNamedPipe(p.h) };
-        });
+        let connection = connections.admit(session)?;
+        let Ok(next) = server_instance(&self.name, false) else {
+            std::thread::sleep(SHORTAGE);
+            return None;
+        };
+        Some((std::mem::replace(&mut self.waiting, next), connection))
     }
 }
 
@@ -569,6 +615,59 @@ mod server_tests {
         let (server, client) = pair("flood", &format!("D:P(A;;GA;;;{})", me()));
         client.write_all(&(MAX_REQUEST as u32 + 1).to_le_bytes()).unwrap();
         assert_eq!(server.receive::<Request>(MAX_REQUEST).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// Clients that connect and hang up at once must not make the server give up its name,
+    /// which a program that keeps asking for it would then get, nor make it stop.
+    #[test]
+    fn no_client_can_make_the_server_give_up_its_name() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let name = format!(r"\\.\pipe\nixmount-test-race-{}", std::process::id());
+        // Its clients go by the permissions of the real pipe, so this needs a signed-in account.
+        let server = Server::at(&name).unwrap();
+        assert!(Server::at(&name).is_err(), "two servers with one name");
+        std::thread::spawn(move || server.run(|_, _| Response::Ok));
+        let path = crate::wide(&name);
+        let (over, tries) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let taken = std::thread::scope(|s| {
+            let takers: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        while !over.load(Ordering::Relaxed) {
+                            if server_instance(&name, true).is_ok() {
+                                return true;
+                            }
+                            tries.fetch_add(1, Ordering::Relaxed);
+                        }
+                        false
+                    })
+                })
+                .collect();
+            let clients: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        for _ in 0..5000 {
+                            // SAFETY: `path` is NUL-terminated, and the handle is closed once.
+                            unsafe {
+                                let h = CreateFileW(path.as_ptr(), CLIENT_ACCESS, 0, null(), OPEN_EXISTING, 0, null_mut());
+                                if h != INVALID_HANDLE_VALUE {
+                                    CloseHandle(h);
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            clients.into_iter().for_each(|c| c.join().unwrap());
+            over.store(true, Ordering::Relaxed);
+            takers.into_iter().any(|t| t.join().unwrap())
+        });
+        assert!(!taken, "the name was free for a moment");
+        assert!(tries.into_inner() > 100);
+        // And it still answers.
+        let client = connect(&name, false).unwrap();
+        client.send(&Request::Sync).unwrap();
+        assert!(matches!(client.receive(MAX_RESPONSE).unwrap(), Response::Ok));
     }
 
     #[test]
