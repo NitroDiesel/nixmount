@@ -20,7 +20,7 @@ Usage:
   nixmount list                   List Linux volumes and what is mounted
   nixmount info <target>          Show a volume's details and write eligibility
   nixmount mount <target> [X:]    Mount through the service, read-only
-      --rw                        Let you write to an image file. Needs the NixMount driver
+      --rw                        Let you write to it. Needs the NixMount driver
       --foreground                Mount in this process until Enter
       --show-dotfiles             Don't mark dotfiles hidden
   nixmount import <target> <local-file> </new/path> --rw --uuid <UUID>
@@ -39,17 +39,19 @@ Usage:
   nixmount service run|debug      Run the service (debug: in this console)
 
 A target is an image file (optionally file#partition) or disk:partition, e.g. 1:3.
+A volume on several disks is 1:3+2:1, as in the list. Disks need administrator rights.
 Encrypted (LUKS) volumes ask for their passphrase in a window, or take the first line of piped input.";
 
 const HOST_HELP: &str = "\
-While the NixMount driver runs, image files get a real drive, which can be writable. It serves one at
-a time. Everything else gets a read-only view. Encrypted volumes can be browsed and exported.";
+While the NixMount driver runs, image files and partitions get a real drive, which can be writable. It
+serves one at a time. Everything else gets a read-only view. Encrypted volumes can be browsed and exported.";
 
 fn parse_target(s: &str) -> Target {
-    if let Some((d, p)) = s.split_once(':') {
-        if let (Ok(disk), Ok(part)) = (d.parse(), p.parse()) {
-            return Target::Partition { disk, part };
-        }
+    let on_disk = |s: &str| s.split_once(':').and_then(|(d, p)| Some((d.parse().ok()?, p.parse().ok()?)));
+    match s.split('+').map(on_disk).collect::<Option<Vec<(u32, u32)>>>().as_deref() {
+        Some(&[(disk, part)]) => return Target::Partition { disk, part },
+        Some(members) => return Target::Group { members: members.to_vec() },
+        None => {}
     }
     // The service opens the image, and it runs somewhere else: a relative path would mean
     // a different file there, or none.
@@ -76,12 +78,7 @@ fn call(r: &Request) -> Result<Response, String> {
 }
 
 fn print_volume(v: &Volume) {
-    let t = match &v.target {
-        Target::Partition { disk, part } => format!("{disk}:{part}"),
-        Target::Image { path, .. } => path.display().to_string(),
-        Target::Group { members } => members.iter().map(|m| format!("{}:{}", m.0, m.1)).collect::<Vec<_>>().join("+"),
-    };
-    println!("{t:<16} {:<8} {:>10}  {}  ({})", v.kind, human(v.size), v.name(), v.location);
+    println!("{:<16} {:<8} {:>10}  {}  ({})", v.target.name(), v.kind, human(v.size), v.name(), v.location);
 }
 
 /// A mount, as far as it matters for ending it.
@@ -576,7 +573,12 @@ mod tests {
     #[test]
     fn targets() {
         assert_eq!(parse_target("1:3"), Target::Partition { disk: 1, part: 3 });
+        assert_eq!(parse_target("1:3+2:1"), Target::Group { members: vec![(1, 3), (2, 1)] });
+        for target in ["1:3", "1:3+2:1"] {
+            assert_eq!(parse_target(target).name(), target);
+        }
         let here = std::env::current_dir().unwrap();
+        assert_eq!(parse_target("1+2.img"), Target::Image { path: here.join("1+2.img"), partition: None });
         assert_eq!(parse_target("disk.img"), Target::Image { path: here.join("disk.img"), partition: None });
         assert_eq!(parse_target("disk.img#2"), Target::Image { path: here.join("disk.img"), partition: Some(2) });
         assert_eq!(parse_target(r"C:\images\a.img"), Target::Image { path: r"C:\images\a.img".into(), partition: None });

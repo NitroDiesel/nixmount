@@ -42,7 +42,7 @@ pub fn status() -> Result<(), String> {
     match Device::open() {
         Ok(_) => {
             println!(
-                "The NixMount lab driver is running. It serves one image file at a time as a drive, which can be writable."
+                "The NixMount lab driver is running. It serves one image file or partition at a time as a drive, which can be writable."
             );
             return Ok(());
         }

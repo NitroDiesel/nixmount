@@ -189,13 +189,20 @@ fn lock(h: &Raw, patience: Duration) -> Result<()> {
     Ok(())
 }
 
+pub const OFFLINE: &str = "the disk is offline in Windows. A virtual machine or WSL may be using it";
+
+/// Whether Windows keeps its hands off a disk. Its partitions can't be opened then.
+pub fn offline(disk: u32) -> bool {
+    open_attrs(&format!(r"\\.\PhysicalDrive{disk}")).is_ok_and(|h| attributes(&h).is_some_and(|a| a & DISK_ATTRIBUTE_OFFLINE != 0))
+}
+
 /// Whether what was opened for writing is where the disk's own table puts it, and the disk is
 /// Windows' to write to. A virtual machine that gets a whole disk has Windows take it offline.
 fn check_place(h: &Raw, disk: u32, part: u32, len: u64, sector: u64) -> Result<()> {
     let no = |why: &str| Err(FsError::Unsupported(why.into()));
     let whole = RawDev::whole(disk)?;
     if attributes(&whole.h).is_none_or(|a| a & DISK_ATTRIBUTE_OFFLINE != 0) {
-        return no("the disk is offline in Windows. A virtual machine or WSL may be using it");
+        return no(OFFLINE);
     }
     let number: Option<STORAGE_DEVICE_NUMBER> = ioctl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[]);
     let place: Option<PARTITION_INFORMATION_EX> = ioctl(h, IOCTL_DISK_GET_PARTITION_INFO_EX, &[]);

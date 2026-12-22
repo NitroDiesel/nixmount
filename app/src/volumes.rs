@@ -20,6 +20,15 @@ pub enum Target {
 }
 
 impl Target {
+    /// Its name on the command line: a path, or disk:partition for each disk it is on.
+    pub fn name(&self) -> String {
+        match self {
+            Target::Partition { disk, part } => format!("{disk}:{part}"),
+            Target::Group { members } => members.iter().map(|m| format!("{}:{}", m.0, m.1)).collect::<Vec<_>>().join("+"),
+            Target::Image { path, .. } => path.display().to_string(),
+        }
+    }
+
     /// Whether both are in the same image file. Windows ignores case, and so does this.
     pub fn same_image(&self, other: &Target) -> bool {
         let (Target::Image { path: a, .. }, Target::Image { path: b, .. }) = (self, other) else { return false };
@@ -135,10 +144,17 @@ pub fn devices_to_write(target: &Target, key: Option<&luks::Key>) -> Result<(Dev
     if matches!(target, Target::Image { .. }) {
         return Ok((devices(target, true)?, vec![]));
     }
-    let listed = scan_disks().into_iter().find(|v| v.target == *target);
-    let Some(listed) = listed else {
+    let mut all = scan_disks();
+    let Some(at) = all.iter().position(|v| v.target == *target) else {
+        if let Some(v) = all.iter().find(|v| part_of(target, &v.target)) {
+            return Err(FsError::Unsupported(format!("that is one disk of a volume that spans several. All of it is {}", v.target.name())));
+        }
+        if matches!(target, Target::Partition { disk, .. } if disk::offline(*disk)) {
+            return Err(FsError::Unsupported(disk::OFFLINE.into()));
+        }
         return Err(FsError::Unsupported("there is no Linux volume there, or Windows uses it itself".into()));
     };
+    let listed = all.swap_remove(at);
     if listed.encrypted && key.is_none() || !listed.ro_reasons.is_empty() {
         return Ok((devices(target, false)?, listed.ro_reasons));
     }
@@ -150,6 +166,12 @@ pub fn devices_to_write(target: &Target, key: Option<&luks::Key>) -> Result<(Dev
     // The lock has to go first.
     drop(devs);
     Ok((devices(target, false)?, reasons))
+}
+
+/// Whether a partition is one of those that `whole` is on.
+fn part_of(target: &Target, whole: &Target) -> bool {
+    let (Target::Partition { disk, part }, Target::Group { members }) = (target, whole) else { return false };
+    members.contains(&(*disk, *part))
 }
 
 /// Partitions that notice when something else has written to them, and those once more to ask.
