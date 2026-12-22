@@ -157,7 +157,8 @@ nixmount unmount L:
 ```
 
 Use a disk and partition number such as `1:3` for a physical partition, or
-`backup.img#2` for a partition in an image. A drive letter requires the service, and the
+`backup.img#2` for a partition in an image. Unmount an image before `info`, `ls` or `export`,
+since a mounted one is open to no other program. A drive letter requires the service, and the
 driver or the optional Windows feature. `--foreground` gives a temporary view without the
 service.
 

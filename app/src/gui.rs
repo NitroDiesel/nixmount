@@ -3241,6 +3241,7 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
             driver: images,
             pending: false,
             owner: None,
+            uuid: String::new(),
         }]
     } else {
         vec![]
@@ -4008,6 +4009,25 @@ mod tests {
         a.act(Act::ToggleAuto);
         finish(&mut a);
         assert!(a.choices[0].saved && !a.choices[0].write);
+    }
+
+    /// The image can't be opened while it is mounted, and doesn't have to be: the list has its UUID.
+    #[test]
+    fn a_mounted_image_can_be_made_automatic_and_not() {
+        let mut a = staged(true, "image-mounted", 1000, 900, 1.0);
+        a.host.elevated = true;
+        a.selected = a.volumes.iter().position(|v| v.target == a.mounts[0].target).unwrap();
+        let v = a.volumes[a.selected].clone();
+        assert!(matches!(v.target, Target::Image { .. }) && !v.uuid.is_empty());
+        for on in [true, false] {
+            let log = connect(&mut a, |_| Response::Ok);
+            a.autos = if on { vec![] } else { vec![v.uuid.clone()] };
+            a.paint();
+            assert!(offers(&a, Act::ToggleAuto));
+            a.act(Act::ToggleAuto);
+            let r = log_of(&mut a, &log)["SetAutomount"].clone();
+            assert!(r["uuid"] == v.uuid && r["mount"].is_object() == on, "{r}");
+        }
     }
 
     /// With automatic mounting on, the options on screen and the saved ones can't drift apart.

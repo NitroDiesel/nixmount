@@ -314,7 +314,7 @@ fn look_at(path: &Path, who: &Caller) -> volumes::Volume {
 }
 
 /// Whether `who`, an administrator, may have this mount come back by itself.
-fn may_automount(m: &MountRequest, who: &Caller, mounts: &Mounts) -> Result<(), String> {
+pub fn may_automount(m: &MountRequest, who: &Caller, mounts: &Mounts) -> Result<(), String> {
     m.check_host(false)?;
     let encrypted = match &m.target {
         volumes::Target::Image { path, partition } => within(LOOK_LIMIT, |attempt| {

@@ -168,6 +168,10 @@ pub struct MountStatus {
     /// Whose it is, if it isn't the asker's own.
     #[serde(default)]
     pub owner: Option<String>,
+    /// The volume's. An image can't be opened to read it while it is mounted. Empty if it isn't
+    /// known yet.
+    #[serde(default)]
+    pub uuid: String,
 }
 
 impl MountStatus {
@@ -189,6 +193,7 @@ impl MountStatus {
             subvolumes: vec![],
             driver: false,
             owner: None,
+            uuid: String::new(),
         }
     }
 }
@@ -911,6 +916,7 @@ fn status_of(e: &View) -> MountStatus {
         driver: e.place.driver,
         pending: false,
         owner: None,
+        uuid: info.uuid,
     }
 }
 
@@ -1114,6 +1120,60 @@ mod tests {
             let start = mounts.begin(&r, by, driver).ok().unwrap();
             assert_eq!(mounts.find(&start.place.point, &who).unwrap().projected_uuid(), uuid);
         }
+    }
+
+    /// Nobody else can open an image that is mounted, so its UUID has to come from the service.
+    #[test]
+    fn a_mounted_image_can_be_made_automatic_and_not() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("nixmount-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::path::PathBuf::from(dir.canonicalize().unwrap().to_str().unwrap().trim_start_matches(r"\\?\"));
+        let path = dir.join("Mounted.img");
+        let mut image = vec![];
+        let packed = include_bytes!("../../tests/fixtures/ext4-default.img.gz");
+        flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut image).unwrap();
+        std::fs::write(&path, image).unwrap();
+        let mut who = crate::caller::tests::me();
+        who.admin = true;
+        let mounts = Mounts::default();
+        let ask = |_: &crate::ipc::Request| Ok(crate::ipc::Response::Status {
+            mounts: mounts.status(&who),
+            automount_uuids: vec![],
+            host_available: true,
+            driver: DriverState::Missing,
+            notices: vec![],
+        });
+        let rule = |on, path: &std::path::Path| match crate::cli::automount_request(on, path.to_str().unwrap(), "", false, &ask) {
+            Ok(crate::ipc::Request::SetAutomount { uuid, mount }) => Ok((uuid, mount)),
+            Ok(r) => panic!("{r:?}"),
+            Err(e) => Err(e),
+        };
+        let target = Target::Image { path: path.clone(), partition: None };
+        let (uuid, _) = rule(true, &path).unwrap();
+        assert!(!uuid.is_empty());
+
+        let r = request(target.clone(), false);
+        let start = mounts.begin(&r, By::Caller(&who), false).ok().unwrap();
+        let devs = start.open(By::Caller(&who), false).unwrap();
+        let (fs, devs) = start.read(devs, MountOpts { write: false, cache_bytes: 0 }, None, None).ok().unwrap();
+        let view = View { place: start.place.clone(), fs, stats: Default::default(), encrypted: false, writer: None };
+        start.finish(Entry { view, devs, host: Host::Nothing }).unwrap();
+        assert!(volumes::open(&target, MountOpts::default(), None).is_err_and(|e| e.to_string().contains("in use")));
+
+        // Spelled another way it is still the same file, and the rule names the mounted one.
+        for name in ["Mounted.img", "MOUNTED.IMG"] {
+            let (known, mount) = rule(true, &dir.join(name)).unwrap();
+            let mount = mount.unwrap();
+            assert!(known == uuid && mount.expected_uuid.as_ref() == Some(&uuid) && mount.target == target);
+            crate::service::may_automount(&mount, &who, &mounts).unwrap();
+            assert!(matches!(rule(false, &dir.join(name)), Ok((known, None)) if known == uuid));
+        }
+        // Another image isn't taken for it.
+        assert!(rule(true, &dir.join("other.img")).is_err());
+        assert!(rule(true, &dir.join("Mounted.img#1")).is_err());
+        mounts.unmount_all().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An answer that is too long would tell an administrator nothing at all.

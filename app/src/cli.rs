@@ -214,6 +214,45 @@ fn open_for_reading(t: &str) -> Result<Arc<dyn Filesystem>, String> {
     volumes::open(&target, MountOpts::default(), key.as_ref()).map_err(|e| e.to_string())
 }
 
+/// The mount of the image `target`, if it is mounted, going by what the service answers `ask`.
+fn mounted(target: &Target, ask: &dyn Fn(&Request) -> std::io::Result<Response>) -> Option<MountStatus> {
+    let file = |t: &Target| match t {
+        Target::Image { path, partition } => Some((path.to_string_lossy().to_lowercase(), *partition)),
+        _ => None,
+    };
+    let wanted = file(target)?;
+    let Ok(Response::Status { mounts, .. }) = ask(&Request::Status { seen: 0 }) else { return None };
+    mounts.into_iter().find(|m| file(&m.target).as_ref() == Some(&wanted))
+}
+
+/// What to ask the service so that `name` mounts automatically from now on, or no longer does.
+/// A mounted image is open to nobody else, so what is in it has to come from the service.
+pub fn automount_request(
+    on: bool,
+    name: &str,
+    mount_point: &str,
+    write: bool,
+    ask: &dyn Fn(&Request) -> std::io::Result<Response>,
+) -> Result<Request, String> {
+    let target = parse_target(name);
+    let (target, uuid) = match mounted(&target, ask).filter(|m| !m.uuid.is_empty()) {
+        Some(m) => (m.target, m.uuid),
+        None if volumes::luks_header(&target).is_some() => return Err(crate::service::NO_AUTO_ENCRYPTED.into()),
+        None => (target, open_for_reading(name)?.info().uuid),
+    };
+    let mount = on.then(|| MountRequest {
+        target,
+        expected_uuid: Some(uuid.clone()),
+        mount_point: mount_point.into(),
+        write,
+        hide_dotfiles: true,
+        codepage: 0,
+        uid: None,
+        gid: None,
+    });
+    Ok(Request::SetAutomount { uuid, mount })
+}
+
 fn cmd_info(target: &str) -> Result<(), String> {
     let encryption = volumes::luks_header(&parse_target(target)).map(|h| format!("LUKS{}, {}", h.version, h.summary().join(", ")));
     let fs = open_for_reading(target)?;
@@ -417,21 +456,8 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             if args.len() > 3 || args.iter().any(|a| a.starts_with("--")) { return Err(USAGE.into()); }
             let (mode, target) = (args.first().cloned().ok_or(USAGE)?, args.get(1).cloned().ok_or(USAGE)?);
             if !matches!(mode.as_str(), "on" | "off") { return Err(USAGE.into()); }
-            if volumes::luks_header(&parse_target(&target)).is_some() {
-                return Err(crate::service::NO_AUTO_ENCRYPTED.into());
-            }
-            let uuid = open_for_reading(&target)?.info().uuid;
-            let mount = (mode == "on").then(|| MountRequest {
-                target: parse_target(&target),
-                expected_uuid: Some(uuid.clone()),
-                mount_point: args.get(2).cloned().unwrap_or_default(),
-                write,
-                hide_dotfiles: true,
-                codepage: 0,
-                uid: None,
-                gid: None,
-            });
-            call(&Request::SetAutomount { uuid, mount })?;
+            let point = args.get(2).map_or("", String::as_str);
+            call(&automount_request(mode == "on", &target, point, write, &ipc::call)?)?;
         }
         "sync" => {
             call(&Request::Sync)?;
