@@ -1,6 +1,6 @@
 //! The command line: everything the interface does, for scripts.
 use crate::ipc::{self, Request, Response, Secret};
-use crate::mounts::MountRequest;
+use crate::mounts::{MountRequest, MountStatus};
 use crate::volumes::{self, Target, Volume};
 use crate::human;
 use crate::mounts::start_host;
@@ -17,7 +17,7 @@ NixMount: mount ext2/3/4 and Btrfs volumes on Windows.
 Usage:
   nixmount                        Open the interface
   nixmount driver status          Query the independent driver without mounting
-  nixmount list                   List Linux volumes
+  nixmount list                   List Linux volumes and what is mounted
   nixmount info <target>          Show a volume's details and write eligibility
   nixmount mount <target> [X:]    Mount through the service, read-only
       --rw                        Let you write to an image file. Needs the NixMount driver
@@ -25,7 +25,7 @@ Usage:
       --show-dotfiles             Don't mark dotfiles hidden
   nixmount import <target> <local-file> </new/path> --rw --uuid <UUID>
                                   Create one new file on an offline volume
-  nixmount unmount <X:>           Commit and detach
+  nixmount unmount <X:>           Commit and detach, or cancel a mount under way
   nixmount automount on|off <target> [X:]   Mount whenever the volume is present
   nixmount sync                   Commit all mounted volumes now
   nixmount ls <target> [path]     List a directory without mounting
@@ -81,6 +81,15 @@ fn print_volume(v: &Volume) {
         Target::Group { members } => members.iter().map(|m| format!("{}:{}", m.0, m.1)).collect::<Vec<_>>().join("+"),
     };
     println!("{t:<16} {:<8} {:>10}  {}  ({})", v.kind, human(v.size), v.name(), v.location);
+}
+
+/// A mount, as far as it matters for ending it.
+fn print_mount(m: &MountStatus) {
+    let what = volumes::unread(&m.target, "");
+    let what = if let Target::Image { path, .. } = &m.target { path.display().to_string() } else { what.title };
+    let state = if m.pending { "is still being opened as" } else { "is mounted at" };
+    let whose = m.owner.as_ref().map_or_else(String::new, |o| format!(", for {o}"));
+    println!("{what} {state} {}{whose}", m.mount_point);
 }
 
 fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
@@ -267,7 +276,7 @@ pub fn export_path(fs: &dyn Filesystem, path: &str, dest: &Path) -> Result<u64, 
 }
 
 fn foreground(req: MountRequest, key: Option<luks::Key>) -> Result<(), String> {
-    let point = req.resolve_point()?;
+    let point = req.resolve_point(None, &[])?;
     let opts = MountOpts { write: req.write, cache_bytes: 0 };
     let fs = volumes::open(&req.target, opts, key.as_ref()).map_err(|e| e.to_string())?;
     let info = fs.info();
@@ -327,6 +336,9 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 println!("No Linux volumes found. Reading disks needs administrator rights.");
             }
             vols.iter().for_each(print_volume);
+            if let Ok(Response::Status { mounts, .. }) = ipc::call(&Request::Status { seen: 0 }) {
+                mounts.iter().for_each(print_mount);
+            }
         }
         "info" => cmd_info(&arg(0)?)?,
         "ls" => cmd_ls(&arg(0)?, args.get(1).map_or("/", String::as_str))?,
@@ -426,7 +438,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             };
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                let Response::Scrub(s) = call(&Request::ScrubProgress)? else { return Err("verification status unavailable".into()) };
+                let Response::Scrub(s) = call(&Request::ScrubProgress { job: started.job })? else { return Err("verification status unavailable".into()) };
                 if s.job != started.job { return Err("verification job changed".into()); }
                 if !s.running {
                     println!("Scanned {}, {} repaired, {} errors.", human(s.scanned_bytes), s.repaired, s.error_count);

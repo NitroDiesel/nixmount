@@ -86,7 +86,7 @@ impl Volume {
 pub type Devices = Vec<Arc<dyn BlockDev>>;
 
 /// Opens every device of `target`.
-fn devices(target: &Target, write: bool) -> Result<Devices> {
+pub fn devices(target: &Target, write: bool) -> Result<Devices> {
     match target {
         Target::Image { path, partition } => {
             let file: Arc<dyn BlockDev> = Arc::new(FileDev::stable(path, write)?);
@@ -102,7 +102,11 @@ fn devices(target: &Target, write: bool) -> Result<Devices> {
 
 /// The encryption header, if `target` is a LUKS volume. Reading it needs no passphrase.
 pub fn luks_header(target: &Target) -> Option<luks::Header> {
-    let devs = devices(target, false).ok()?;
+    luks_on(&devices(target, false).ok()?)
+}
+
+/// The same, for devices that are open already.
+pub fn luks_on(devs: &Devices) -> Option<luks::Header> {
     let first = devs.first()?;
     (part::probe(first.as_ref()) == FsKind::Luks).then(|| luks::read_header(first.as_ref()).ok())?
 }
@@ -132,8 +136,7 @@ pub fn open_with_devices(
 }
 
 /// The device inside an image file that is open already.
-pub fn image_devices(file: std::fs::File, partition: Option<u32>, write: bool) -> Result<Devices> {
-    let file: Arc<dyn BlockDev> = Arc::new(FileDev::from_file(file, write)?);
+pub fn image_devices(file: Arc<dyn BlockDev>, partition: Option<u32>) -> Result<Devices> {
     Ok(vec![nixmount_image::image_slice(file, partition)?])
 }
 
@@ -175,8 +178,8 @@ pub fn open_devices(
     Ok((fs, devs))
 }
 
-fn enrich(v: &mut Volume) {
-    if let Some(h) = luks_header(&v.target) {
+fn enrich(v: &mut Volume, devs: Result<Devices>) {
+    if let Some(h) = devs.as_ref().ok().and_then(luks_on) {
         v.encrypted = true;
         v.locked = true;
         v.kind = format!("LUKS{}", h.version);
@@ -185,8 +188,8 @@ fn enrich(v: &mut Volume) {
         v.features = h.summary();
         return;
     }
-    match open(&v.target, PEEK, None) {
-        Ok(fs) => fill_from(v, &fs.info()),
+    match devs.and_then(|d| open_devices(d, PEEK, None, None)) {
+        Ok((fs, _)) => fill_from(v, &fs.info()),
         Err(FsError::Io(e)) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) => {
             v.error = Some("In use by another program, or mounted by somebody else".into());
         }
@@ -262,7 +265,7 @@ pub fn scan_disks() -> Vec<Volume> {
             }
         }
         if v.mountable {
-            enrich(v);
+            enrich(v, devices(&v.target, false));
         }
     }
     out
@@ -270,29 +273,37 @@ pub fn scan_disks() -> Vec<Volume> {
 
 /// Describes an image file for the volume list.
 pub fn describe_image(path: &Path) -> Volume {
-    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let target = Target::Image { path: path.to_path_buf(), partition: None };
-    let location = path.parent().map_or_else(String::new, |p| p.display().to_string());
-    let size = std::fs::metadata(path).map_or(0, |m| m.len());
-    let mut v = Volume::new(target, name, location, size, "image".into());
-    enrich(&mut v);
+    describe_opened(path, FileDev::stable(path, false))
+}
+
+/// The same for one that was opened already, or couldn't be.
+pub fn describe_opened(path: &Path, file: Result<FileDev>) -> Volume {
+    let mut v = unread(&Target::Image { path: path.to_path_buf(), partition: None }, "image");
+    v.size = file.as_ref().map_or(0, BlockDev::len);
+    enrich(&mut v, file.and_then(|f| image_devices(Arc::new(f), None)));
     if v.error.is_some() {
         v.mountable = false;
     }
     v
 }
 
-/// A list entry for a volume that is open, built from the engine's own view of it.
-pub fn describe_mounted(target: &Target, info: &VolumeInfo, encrypted: bool) -> Volume {
+/// A list entry that says where a volume is, and nothing about what is in it.
+pub fn unread(target: &Target, kind: &str) -> Volume {
     let (title, location) = match target {
         Target::Partition { disk, part } => (format!("Disk {disk} · Partition {part}"), "Mounted partition".to_string()),
         Target::Group { members } => (format!("{} devices", members.len()), "Multi-device".to_string()),
         Target::Image { path, .. } => (
-            path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
             path.parent().map_or_else(String::new, |p| p.display().to_string()),
         ),
     };
-    let mut v = Volume::new(target.clone(), title, location, info.total_bytes, info.fs_type.clone());
+    Volume::new(target.clone(), title, location, 0, kind.into())
+}
+
+/// A list entry for a volume that is open, built from the engine's own view of it.
+pub fn describe_mounted(target: &Target, info: &VolumeInfo, encrypted: bool) -> Volume {
+    let mut v = unread(target, &info.fs_type);
+    v.size = info.total_bytes;
     v.encrypted = encrypted;
     fill_from(&mut v, info);
     v

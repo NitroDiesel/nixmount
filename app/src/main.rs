@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod access;
 #[cfg(windows)]
+mod attempt;
+#[cfg(windows)]
 mod caller;
 #[cfg(windows)]
 mod canvas;

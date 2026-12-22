@@ -1,21 +1,36 @@
 //! Who is asking the service for something, and images opened with their rights.
 //!
-//! The service runs as SYSTEM, which can open nearly anything. So it never opens a path
-//! somebody gave it as itself: it takes on that person's identity for the open, and then keeps
+//! The service runs as SYSTEM, which can open nearly anything. So it never opens an image that
+//! somebody asks for as itself: it takes on that person's identity for the open, and then keeps
 //! using that one handle. Windows decides what they may read and write, as it does everywhere.
-use nixmount_drive::host::{Grant, VOLUME};
+//!
+//! An image that mounts automatically is the exception, because nobody is there to ask for it.
+//! The service opens that one itself, and only if nobody but administrators can have changed
+//! what it is about to read, see [`open_automatic`].
+use nixmount_drive::host::{targets, Grant, VOLUME};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
-use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_SHARING_VIOLATION, HANDLE};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use std::ptr::{null, null_mut};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+};
+use windows_sys::Win32::Foundation::{
+    LocalFree, RtlNtStatusToDosError, ERROR_BAD_IMPERSONATION_LEVEL, ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+    OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
+};
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
-use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
+    ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE, SECURITY_MANDATORY_MEDIUM_RID,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken, SetThreadToken};
 
 /// Logons up to this number are Windows' own services and not people.
@@ -29,6 +44,8 @@ pub struct Caller {
     pub logon: u64,
     /// SYSTEM, or an administrator who agreed to use those rights.
     pub admin: bool,
+    /// The desktop logon of an administrator who did, which has drive letters of its own.
+    desktop: Option<OwnedHandle>,
 }
 
 /// Ends impersonation, however the code inside it ends.
@@ -105,19 +122,8 @@ impl Caller {
 
     fn new(token: OwnedHandle) -> io::Result<Caller> {
         let h = token.as_raw_handle();
-        let user = with_sid(h, TokenUser, |sid| {
-            let mut text = null_mut();
-            // SAFETY: a valid SID. The string is NUL-terminated and freed once.
-            unsafe {
-                if ConvertSidToStringSidW(sid, &mut text) == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let n = (0..).take_while(|i| *text.add(*i) != 0).count();
-                let user = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-                LocalFree(text.cast());
-                Ok(user)
-            }
-        })?;
+        // SAFETY: the SID of a token is valid.
+        let user = with_sid(h, TokenUser, |sid| unsafe { sid_text(sid) })?;
         // SAFETY: a valid SID has at least one subauthority, and the last is the level.
         let level = with_sid(h, TokenIntegrityLevel, |sid| unsafe {
             Ok(*GetSidSubAuthority(sid, u32::from(*GetSidSubAuthorityCount(sid)).saturating_sub(1)))
@@ -131,6 +137,7 @@ impl Caller {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "a sandboxed program can't use NixMount"));
         }
         let mut logon = logon_of(h)?;
+        let mut desktop = None;
         // Agreeing to use administrator rights makes a second logon, but the person's desktop
         // and Explorer stay in the first. That is the one that will use the drive.
         if info::<TOKEN_ELEVATION_TYPE>(h, TokenElevationType)? == TokenElevationTypeFull {
@@ -138,12 +145,33 @@ impl Caller {
             // SAFETY: the query handed over ownership of this handle.
             let linked = unsafe { OwnedHandle::from_raw_handle(linked) };
             logon = logon_of(linked.as_raw_handle())?;
+            let mut own = null_mut();
+            // SAFETY: a valid token, and an out-pointer that receives an owned handle. Only
+            // SYSTEM is given a token that can be acted with.
+            if unsafe { DuplicateToken(linked.as_raw_handle(), SecurityImpersonation, &mut own) } != 0 {
+                desktop = Some(unsafe { OwnedHandle::from_raw_handle(own) });
+            }
         }
         let admin = is_member(h, WinBuiltinAdministratorsSid)?;
         if !admin && !is_member(h, WinInteractiveSid)? {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "only people signed in to this PC can use NixMount"));
         }
-        Ok(Caller { token, user, logon, admin })
+        Ok(Caller { token, user, logon, admin, desktop })
+    }
+
+    /// The account's name, for telling an administrator whose something is.
+    pub fn name(&self) -> String {
+        let named = with_sid(self.token.as_raw_handle(), TokenUser, |sid| {
+            let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+            let (mut n, mut d, mut kind) = (name.len() as u32, domain.len() as u32, 0);
+            // SAFETY: a valid SID, and buffers sized by the lengths passed.
+            let ok = unsafe { LookupAccountSidW(null(), sid, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(format!(r"{}\{}", String::from_utf16_lossy(&domain[..d as usize]), String::from_utf16_lossy(&name[..n as usize])))
+        });
+        named.unwrap_or_else(|_| self.user.clone())
     }
 
     /// The write grant for a drive this caller asked for.
@@ -153,44 +181,149 @@ impl Caller {
 
     /// Runs `f` with this caller's rights and nothing else.
     fn act<T>(&self, f: impl FnOnce() -> T) -> io::Result<T> {
-        // SAFETY: an impersonation token that `self` keeps open. If the caller allowed only
-        // identification, Windows refuses every open that follows.
-        if unsafe { SetThreadToken(null_mut(), self.token.as_raw_handle()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _revert = Revert;
-        Ok(f())
+        act_as(&self.token, f)
     }
 
-    /// Opens an image file as this caller. Only a real file on a disk of this PC will do.
-    pub fn open_image(&self, path: &Path, write: bool) -> Result<File, String> {
-        plain_path(path)?;
-        let open = || {
-            OpenOptions::new()
-                .read(true)
-                .write(write)
-                .share_mode(if write { 0 } else { FILE_SHARE_READ })
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                // Should a drive letter of theirs lead to a pipe, its server learns who this is
-                // and can't act as them.
-                .security_qos_flags(SECURITY_IDENTIFICATION)
-                .open(path)
+    /// Whether `letter` leads somewhere for this person. Network drives and some others belong
+    /// to one logon, and the service can't see them as itself.
+    pub fn has_letter(&self, letter: char) -> bool {
+        let name = format!("{letter}:");
+        let taken = |token| match act_as(token, || targets(&name)).and_then(|r| r) {
+            Ok(targets) => !targets.is_empty(),
+            // Without the caller's leave to act for them, all there is to go by is what
+            // everybody sees, which the service looks at itself.
+            Err(e) => e.raw_os_error() != Some(ERROR_BAD_IMPERSONATION_LEVEL as i32),
         };
-        let file = self.act(open).and_then(|r| r).map_err(|e| match (e.kind(), e.raw_os_error()) {
-            (io::ErrorKind::NotFound, _) => "the image isn't there any more".into(),
-            (io::ErrorKind::PermissionDenied, _) if write => {
-                "you don't have permission to change this image. Mount it without writing, or ask its owner".into()
-            }
-            (io::ErrorKind::PermissionDenied, _) => "you don't have permission to read this image".into(),
-            (_, Some(e)) if e == ERROR_SHARING_VIOLATION as i32 => {
-                "the image is in use by another program. Close it and try again".into()
-            }
-            _ => format!("the image can't be opened: {e}"),
-        })?;
+        std::iter::once(&self.token).chain(&self.desktop).any(taken)
+    }
+
+    /// Opens an image file as this caller, to mount it. Only a real file on a disk of this PC
+    /// will do. Nobody else can open it for as long as the handle lives, not even to read:
+    /// Windows lets a reader lock parts of a file, and then the drive's own reads would fail.
+    ///
+    /// Opening can take forever, so this belongs in an [`Attempt`](crate::attempt::Attempt).
+    pub fn open_image(&self, path: &Path, write: bool) -> Result<File, String> {
+        self.open(path, if write { For::Writing } else { For::Reading })
+    }
+
+    /// The same, only to have a look at what is in it.
+    pub fn look_at_image(&self, path: &Path) -> Result<File, String> {
+        self.open(path, For::Looking)
+    }
+
+    fn open(&self, path: &Path, how: For) -> Result<File, String> {
+        plain_path(path)?;
+        let file = self.act(|| how.open(path)).and_then(|r| r).map_err(|e| how.explain(&e))?;
         real_file(&file)?;
         Ok(file)
     }
+
+    /// Whether this administrator may have the image at `path` mount automatically: the checks
+    /// of [`open_automatic`], but as them and without reading anything.
+    pub fn check_automatic(&self, path: &Path) -> Result<(), String> {
+        let file = self.open(path, For::Checking)?;
+        only_admins_change(&file, path, Some(&self.user))
+    }
 }
+
+/// Opens an image that mounts automatically, as the service itself. `owner` is the SID of the
+/// administrator who set that up. Nobody else but SYSTEM and administrators may be able to
+/// change the file, and its path has to lead there without a detour: whoever controls either
+/// would decide what SYSTEM opens and reads.
+pub fn open_automatic(path: &Path, write: bool, owner: Option<&str>) -> Result<File, String> {
+    plain_path(path)?;
+    let how = if write { For::Writing } else { For::Reading };
+    let file = open_straight(path, write).map_err(|e| how.explain(&e))?;
+    real_file(&file)?;
+    only_admins_change(&file, path, owner)?;
+    Ok(file)
+}
+
+/// Where `path` leads for the service, going by the disk its letter stands for now.
+fn device_path(path: &Path) -> io::Result<String> {
+    let text = path.to_string_lossy();
+    let (letter, rest) = text.split_at_checked(2).ok_or(io::ErrorKind::InvalidInput)?;
+    let disk = targets(letter)?.into_iter().next().ok_or(io::ErrorKind::NotFound)?;
+    Ok(disk + rest)
+}
+
+/// Opens `path` for the service alone, as [`For::open`] does, but never by way of a link. Just
+/// following one can do harm: it could make SYSTEM sign in to somebody's server.
+fn open_straight(path: &Path, write: bool) -> io::Result<File> {
+    let mut text: Vec<u16> = device_path(path)?.encode_utf16().collect();
+    let bytes = u16::try_from(text.len() * 2).map_err(|_| io::ErrorKind::InvalidFilename)?;
+    let name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: text.as_mut_ptr() };
+    let object = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let access = FILE_GENERIC_READ | if write { FILE_GENERIC_WRITE } else { 0 };
+    let options = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT;
+    let (mut h, mut status) = (null_mut(), IO_STATUS_BLOCK::default());
+    // SAFETY: everything pointed to outlives the call, and the new handle is owned by the file.
+    unsafe {
+        let e = NtCreateFile(&mut h, access, &object, &mut status, null(), 0, 0, FILE_OPEN, options, null(), 0);
+        if e < 0 {
+            return Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(e) as i32));
+        }
+        Ok(File::from_raw_handle(h))
+    }
+}
+
+fn act_as<T>(token: &OwnedHandle, f: impl FnOnce() -> T) -> io::Result<T> {
+    // SAFETY: an impersonation token that stays open. If the caller allowed only
+    // identification, Windows refuses every open that follows.
+    if unsafe { SetThreadToken(null(), token.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _revert = Revert;
+    Ok(f())
+}
+
+/// What an image is opened for.
+#[derive(Clone, Copy)]
+enum For {
+    Writing,
+    Reading,
+    /// Reading a little, and then letting go of it.
+    Looking,
+    /// Its permissions and where it is, which works while it is mounted too.
+    Checking,
+}
+
+impl For {
+    fn open(self, path: &Path) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        match self {
+            For::Writing => options.read(true).write(true).share_mode(0),
+            For::Reading => options.read(true).share_mode(0),
+            For::Looking => options.read(true).share_mode(FILE_SHARE_READ),
+            For::Checking => options.access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES),
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            // Should a drive letter of theirs lead to a pipe, its server learns who this is
+            // and can't act as them.
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(path)
+    }
+
+    fn explain(self, e: &io::Error) -> String {
+        match (e.kind(), e.raw_os_error()) {
+            (io::ErrorKind::NotFound, _) => "the image isn't there any more".into(),
+            (io::ErrorKind::PermissionDenied, _) if matches!(self, For::Writing) => {
+                "you don't have permission to change this image. Mount it without writing, or ask its owner".into()
+            }
+            (io::ErrorKind::PermissionDenied, _) => "you don't have permission to read this image".into(),
+            (_, Some(e)) if e == ERROR_SHARING_VIOLATION as i32 => IN_USE.into(),
+            _ => format!("the image can't be opened: {e}"),
+        }
+    }
+}
+
+pub const IN_USE: &str = "the image is in use by another program. Close it and try again";
 
 /// TOKEN_LINKED_TOKEN with a default.
 #[repr(transparent)]
@@ -236,10 +369,7 @@ fn real_file(file: &File) -> Result<(), String> {
         return Err("this image is stored online. Keep it on this device first".into());
     }
     // Only the volumes of this PC have this kind of name, which shares and pipes don't.
-    let mut buf = vec![0u16; 0x8000];
-    // SAFETY: the buffer is sized by the length passed.
-    let n = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID) } as usize;
-    let real = String::from_utf16_lossy(buf.get(..n).unwrap_or_default());
+    let real = final_path(file, VOLUME_NAME_GUID);
     let volume = real.strip_prefix(r"\\?\").and_then(|r| r.split_once('\\')).map(|(volume, _)| volume);
     let volume = volume.filter(|v| v.starts_with("Volume{")).ok_or(REFUSED)?;
     if volume.eq_ignore_ascii_case(VOLUME) {
@@ -253,6 +383,97 @@ fn real_file(file: &File) -> Result<(), String> {
         return Err(REFUSED.into());
     }
     Ok(())
+}
+
+/// Where the file really is, by the kind of name asked for. Empty if it has none.
+fn final_path(file: &File, kind: GETFINALPATHNAMEBYHANDLE_FLAGS) -> String {
+    let mut buf = vec![0u16; 0x8000];
+    // SAFETY: a valid file handle, and a buffer sized by the length passed.
+    let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, kind) };
+    String::from_utf16_lossy(buf.get(..n as usize).unwrap_or_default())
+}
+
+/// Refuses a file that isn't at `path` itself, or that anybody but SYSTEM, administrators and
+/// `owner` can change.
+fn only_admins_change(file: &File, path: &Path, owner: Option<&str>) -> Result<(), String> {
+    let there = device_path(path).unwrap_or_default();
+    if final_path(file, VOLUME_NAME_NT).to_lowercase() != there.to_lowercase() {
+        let real = final_path(file, VOLUME_NAME_DOS);
+        return Err(format!(
+            "to mount automatically, the image has to be chosen by its real path, on a disk with a drive letter. It is at {}",
+            real.strip_prefix(r"\\?\").unwrap_or(&real)
+        ));
+    }
+    match changed_by_others(file, owner) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("other people can change this image, and it would be opened with nobody watching. \
+                         To mount it automatically, keep it in a folder only administrators can change"
+            .into()),
+        Err(e) => Err(format!("the image's permissions can't be read: {e}")),
+    }
+}
+
+/// Whether the file's permissions let anybody change it but SYSTEM, Administrators, Windows'
+/// own installer and `owner`, a SID. Anything not understood counts as a yes.
+fn changed_by_others(file: &File, owner: Option<&str>) -> io::Result<bool> {
+    /// The rights that let someone change what is in a file, or give themselves that right. With
+    /// FILE_WRITE_ATTRIBUTES a file can be turned into a link.
+    const CHANGES: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+        | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    // SYSTEM, Administrators, TrustedInstaller, and whoever owns the file, who is checked too.
+    const TRUSTED: [&str; 4] =
+        ["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "S-1-3-4"];
+    const DENIALS: [u32; 4] = [
+        ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
+        ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE,
+    ];
+    // SAFETY: called with valid SIDs only.
+    let trusted = |sid| unsafe { sid_text(sid) }.is_ok_and(|s| TRUSTED.contains(&s.as_str()) || owner == Some(&s));
+    let (mut holder, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
+    let which = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    // SAFETY: on success `holder` and `dacl` point into `sd`, which is freed once, after them.
+    // Windows has checked the list, so each entry is as long as its header says.
+    unsafe {
+        let e = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, which, &mut holder, null_mut(), &mut dacl, null_mut(), &mut sd);
+        if e != 0 {
+            return Err(io::Error::from_raw_os_error(e as i32));
+        }
+        // No list at all lets everybody do everything.
+        let mut open = dacl.is_null() || holder.is_null() || !trusted(holder);
+        let entries = if open { 0 } else { u32::from((*dacl).AceCount) };
+        for i in 0..entries {
+            let mut ace = null_mut();
+            open |= GetAce(dacl, i, &mut ace) == 0;
+            if open {
+                break;
+            }
+            let header = *ace.cast::<ACE_HEADER>();
+            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 || DENIALS.contains(&header.AceType.into()) {
+                continue;
+            }
+            let plain = [ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE].contains(&header.AceType.into());
+            let entry = ace.cast::<ACCESS_ALLOWED_ACE>();
+            open = !plain || ((*entry).Mask & CHANGES != 0 && !trusted((&raw mut (*entry).SidStart).cast()));
+        }
+        LocalFree(sd);
+        Ok(open)
+    }
+}
+
+/// # Safety
+/// `sid` has to be a valid SID.
+unsafe fn sid_text(sid: PSID) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: the string is NUL-terminated and freed once.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = (0..).take_while(|i| *text.add(*i) != 0).count();
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text.cast());
+        Ok(s)
+    }
 }
 
 #[cfg(test)]
@@ -300,9 +521,14 @@ pub mod tests {
         let open = caller.open_image(&image, true).unwrap();
         assert!(caller.open_image(&image, false).unwrap_err().contains("in use"));
         drop(open);
+        // Another reader could lock a part of it, and then the drive's reads would fail.
         let reader = caller.open_image(&image, false).unwrap();
         assert!(caller.open_image(&image, true).unwrap_err().contains("in use"));
+        assert_eq!(File::open(&image).unwrap_err().raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
         drop(reader);
+        let look = caller.look_at_image(&image).unwrap();
+        caller.look_at_image(&image).unwrap();
+        drop(look);
         assert!(caller.open_image(&dir, false).is_err());
         assert!(caller.open_image(&dir.join("missing.img"), false).unwrap_err().contains("isn't there"));
         let mut attributes = std::fs::metadata(&image).unwrap().permissions();
@@ -318,5 +544,83 @@ pub mod tests {
             assert!(caller.open_image(&dir.join("link.img"), false).unwrap_err().contains("link"));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Gives a file these permissions and this owner, in SDDL.
+    fn protect(path: &Path, sddl: &str) {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        let (path, sddl, mut sd) = (crate::wide(&path.to_string_lossy()), crate::wide(sddl), null_mut());
+        // SAFETY: strings are NUL-terminated, and the descriptor is freed once.
+        unsafe {
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, null_mut()), 0);
+            let ok = SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            LocalFree(sd);
+        }
+    }
+
+    #[test]
+    fn only_an_image_nobody_else_can_change_mounts_automatically() {
+        let who = me();
+        let dir = std::env::temp_dir().join(format!("nixmount-automatic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::path::PathBuf::from(dir.canonicalize().unwrap().to_str().unwrap().trim_start_matches(r"\\?\"));
+        let image = dir.join("a.img");
+        std::fs::write(&image, [0; 4096]).unwrap();
+        let owner = Some(who.user.as_str());
+        let full = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", who.user);
+        for good in ["", "(A;;FR;;;BU)", "(A;;0x1200a9;;;WD)", "(A;IO;FA;;;BU)", "(D;;FW;;;BU)", "(A;;FA;;;OW)"] {
+            protect(&image, &format!("{full}{good}"));
+            who.check_automatic(&image).unwrap();
+            open_automatic(&image, false, owner).unwrap();
+        }
+        // The administrator who set it up is the only other person who may change it.
+        protect(&image, &full);
+        assert!(open_automatic(&image, false, Some("S-1-5-21-1-2-3-1001")).unwrap_err().contains("other people can change"));
+        // Writing, adding to it, deleting it, giving oneself the right to, and making it a link.
+        for bad in ["FW", "0x2", "0x4", "0x10", "0x100", "SD", "WD", "WO", "GA", "GW"] {
+            for group in ["BU", "AU", "WD", "IU", "S-1-5-21-1-2-3-1001"] {
+                protect(&image, &format!("{full}(A;;{bad};;;{group})"));
+                assert!(open_automatic(&image, false, owner).unwrap_err().contains("other people can change"), "{bad} {group}");
+                assert!(who.check_automatic(&image).is_err(), "{bad} {group}");
+            }
+        }
+        protect(&image, "D:NO_ACCESS_CONTROL");
+        assert!(open_automatic(&image, false, owner).unwrap_err().contains("other people can change"));
+        protect(&image, &full);
+        // It can be looked at while it is mounted.
+        let mounted = open_automatic(&image, false, owner).unwrap();
+        who.check_automatic(&image).unwrap();
+        drop(mounted);
+        // A folder on the way that leads somewhere else.
+        let detour = dir.join("detour");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/j"]).arg(&detour).arg(&dir).output().unwrap();
+        assert!(made.status.success());
+        let e = open_automatic(&detour.join("a.img"), false, owner).unwrap_err();
+        assert!(e.contains("can't be opened"), "{e}");
+        let e = who.check_automatic(&detour.join("a.img")).unwrap_err();
+        assert!(e.contains("real path") && e.ends_with(image.to_str().unwrap()), "{e}");
+        let writable = open_automatic(&image, true, owner).unwrap();
+        assert!(open_automatic(&image, false, owner).unwrap_err().contains("in use"));
+        drop(writable);
+        assert!(open_automatic(&dir.join("missing.img"), false, owner).unwrap_err().contains("isn't there"));
+        assert!(open_automatic(&dir, false, owner).is_err());
+        std::fs::remove_dir(&detour).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A letter in one logon only, as a network drive is.
+    #[test]
+    fn a_persons_own_letters_are_seen() {
+        let who = me();
+        let Some(letter) = ('D'..='Z').rev().find(|l| !who.has_letter(*l)) else { return };
+        let (name, to) = (crate::wide(&format!("{letter}:")), crate::wide(r"C:\Windows"));
+        // SAFETY: NUL-terminated strings. The letter is removed again below.
+        unsafe { assert_ne!(DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, name.as_ptr(), to.as_ptr()), 0) };
+        let seen = who.has_letter(letter);
+        // SAFETY: as above.
+        unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION, name.as_ptr(), null()) };
+        assert!(seen && !who.has_letter(letter));
+        assert!(who.name().contains('\\'), "{}", who.name());
     }
 }

@@ -44,6 +44,8 @@ const SIZE_BATCH: usize = 128;
 
 /// What to say when a worker dies without an answer.
 const CRASHED: &str = "NixMount hit an internal error";
+/// The kind of a volume that nobody has looked into yet.
+const UNREAD: &str = "not read yet";
 const WRONG_ANSWER: &str = "the installed service is a different version, so install NixMount again";
 
 /// Held while a key is worked out, so that happens one at a time: each can need gigabytes of
@@ -145,6 +147,8 @@ pub enum Act {
     FocusPass,
     Unlock,
     CancelUnlock,
+    /// Give up on a mount that is still being opened.
+    CancelMount,
     Lock,
 }
 
@@ -329,6 +333,8 @@ enum Msg {
     /// An image, and what went wrong remembering it.
     Added { volume: Box<Volume>, warning: Option<String> },
     Done { note: Option<String> },
+    /// A mount that was being opened is being given up, or why not.
+    Cancelled(Option<String>),
     /// The user unmounted what was at `point`.
     /// `volume` was written to, so it is read again before this arrives.
     Unmounted { point: String, note: String, volume: Option<Box<Volume>> },
@@ -378,6 +384,8 @@ struct App {
     dark: bool,
     volumes: Vec<Volume>,
     mounts: Vec<MountStatus>,
+    /// Those that are still being opened.
+    pending: Vec<MountStatus>,
     autos: Vec<String>,
     choices: Vec<Choice>,
     /// Whether what gives volumes their drive letters is there to be used.
@@ -592,6 +600,7 @@ impl App {
             dark,
             volumes: vec![],
             mounts: vec![],
+            pending: vec![],
             autos: vec![],
             choices: vec![],
             host_available: true,
@@ -721,6 +730,31 @@ impl App {
     /// The selected volume's mount, if it has one.
     fn mounted(&self) -> Option<&MountStatus> {
         self.current().and_then(|v| self.mount_of(v))
+    }
+
+    /// The selected volume's mount, if it is still being opened.
+    fn opening(&self) -> Option<&MountStatus> {
+        self.current().and_then(|v| self.pending.iter().find(|m| m.target == v.target))
+    }
+
+    /// Gives every mount that is being opened a row, also when it is somebody else's image. An
+    /// administrator who can't see it couldn't end it.
+    fn show_pending(&mut self) {
+        let known = |t: &Target| self.pending.iter().chain(&self.mounts).any(|m| m.target == *t);
+        let gone: Vec<_> = (0..self.volumes.len()).filter(|i| self.volumes[*i].kind == UNREAD && !known(&self.volumes[*i].target)).collect();
+        for i in gone.into_iter().rev() {
+            self.volumes.remove(i);
+            self.choices.remove(i);
+            self.selected -= usize::from(self.selected > i);
+            self.regions.clear();
+        }
+        self.selected = self.selected.min(self.volumes.len().saturating_sub(1));
+        for m in &self.pending {
+            if !self.volumes.iter().any(|v| v.target == m.target) {
+                self.volumes.push(volumes::unread(&m.target, UNREAD));
+                self.choices.push(Choice::default());
+            }
+        }
     }
 
     /// Where the selected volume is mounted, if it is.
@@ -1013,7 +1047,7 @@ impl App {
 
     fn act(&mut self, a: Act) {
         // One action at a time, while still letting people look around.
-        if self.busy.is_some() && !matches!(a, Act::Select(_) | Act::Dismiss | Act::CancelUnlock) {
+        if self.busy.is_some() && !matches!(a, Act::Select(_) | Act::Dismiss | Act::CancelUnlock | Act::CancelMount) {
             return;
         }
         match a {
@@ -1030,6 +1064,7 @@ impl App {
             Act::FocusPass => self.focus_pass = true,
             Act::Unlock => self.unlock(),
             Act::CancelUnlock => self.cancel_unlock(),
+            Act::CancelMount => self.cancel_mount(),
             Act::Lock => self.lock(),
             Act::AddImage => self.add_image(),
             Act::Refresh => {
@@ -1126,6 +1161,23 @@ impl App {
         let key = self.key_of(&v.target);
         let req = Request::Mount { mount: self.mount_request(&v, &c), key: key.as_ref().map(Secret::new) };
         self.request("Mounting…", format!("Couldn't mount {}", v.name()), req, Msg::Done { note: None });
+        // If it takes long, there will be something to cancel.
+        self.timer(TIMER_POLL, Some(1000));
+    }
+
+    /// Ends the mount that is being opened. How that went is for whoever asked for the mount to
+    /// hear, in this window or another.
+    fn cancel_mount(&mut self) {
+        let Some(point) = self.opening().map(|m| m.mount_point.clone()) else { return };
+        let call = self.host.call.clone();
+        self.wnd().work(Msg::Cancelled(Some(CRASHED.into())), move |_| {
+            Some(Msg::Cancelled(match call(&Request::Unmount { point }) {
+                Ok(Response::Ok) => None,
+                Ok(Response::Error(e)) => Some(e),
+                Ok(_) => Some(WRONG_ANSWER.into()),
+                Err(e) => Some(format!("the service didn't answer: {e}")),
+            }))
+        });
     }
 
     /// Changes the selected volume's mount options. A volume that mounts automatically was
@@ -1204,7 +1256,7 @@ impl App {
         // SAFETY: `menu` is live; strings are NUL-terminated.
         unsafe {
             AppendMenuW(menu, MF_STRING, 1, auto.as_ptr());
-            for letter in crate::mounts::free_letters() {
+            for letter in crate::mounts::free_letters(self.host.elevated) {
                 let label = wide(&format!("{letter}:"));
                 AppendMenuW(menu, MF_STRING, 2 + (letter as u8 - b'A') as usize, label.as_ptr());
             }
@@ -1410,7 +1462,7 @@ impl App {
         }
         let call = self.host.call.clone();
         self.wnd().work(Msg::Scrub { job, result: Err(CRASHED.into()) }, move |_| {
-            let result = match call(&Request::ScrubProgress) {
+            let result = match call(&Request::ScrubProgress { job }) {
                 Ok(Response::Scrub(s)) => Ok(s),
                 Ok(Response::Error(e)) => Err(e),
                 Ok(_) => Err(WRONG_ANSWER.into()),
@@ -1433,8 +1485,10 @@ impl App {
                 return;
             }
             Msg::Status { mounts, autos, host_available, driver, notices } => {
+                let (pending, mounts): (Vec<_>, Vec<_>) = mounts.into_iter().partition(|m| m.pending);
                 self.tell_lost(&mounts, &notices);
                 let changed = mounts != self.mounts
+                    || pending != self.pending
                     || !notices.is_empty()
                     || driver != self.driver
                     || autos != self.autos
@@ -1443,7 +1497,7 @@ impl App {
                 // Counters only move while something is mounted, so only then is it worth
                 // asking; an idle window with nothing mounted stays completely quiet.
                 // The same goes for a driver that somebody else will be done with.
-                self.timer(TIMER_POLL, (!mounts.is_empty() || driver == DriverState::InUse).then_some(2000));
+                self.timer(TIMER_POLL, (!mounts.is_empty() || !pending.is_empty() || driver == DriverState::InUse).then_some(2000));
                 // A result belongs to the mount it was made on. That can go, and the volume or
                 // another come back at the same letter: then the counters have started over.
                 let same_mount = |w: &Watch| {
@@ -1455,6 +1509,8 @@ impl App {
                     self.scrub = None;
                 }
                 self.mounts = mounts;
+                self.pending = pending;
+                self.show_pending();
                 self.autos = autos;
                 for (v, c) in self.volumes.iter().zip(&mut self.choices) {
                     c.saved &= self.autos.contains(&v.uuid);
@@ -1479,6 +1535,8 @@ impl App {
                 self.service = now;
                 self.driver = DriverState::Missing;
                 self.host_available = crate::host::available();
+                self.pending.clear();
+                self.show_pending();
                 if !self.mounts.is_empty() {
                     let points: Vec<_> = self.mounts.drain(..).map(|m| m.mount_point).collect();
                     self.scrub = None;
@@ -1555,6 +1613,12 @@ impl App {
             Msg::Done { note } => {
                 self.busy = None;
                 self.banner = note.map(|n| (false, n));
+                self.refresh_status();
+            }
+            Msg::Cancelled(e) => {
+                if let Some(e) = e {
+                    self.banner = Some((true, format!("Couldn't cancel it: {e}")));
+                }
                 self.refresh_status();
             }
             Msg::Unmounted { point, note, volume } => {
@@ -1684,6 +1748,7 @@ impl App {
             }
         }
         self.settle_choices();
+        self.show_pending();
         // A volume a scan can't read may still answer the browser that already has it open.
         let there = |b: &Browser| self.volumes.iter().any(|x| x.target == b.target && (x.uuid == b.uuid || x.uuid.is_empty()));
         if self.browser.as_ref().is_some_and(|b| !there(b)) {
@@ -1705,7 +1770,7 @@ impl App {
         let hot = self.hover.as_ref() == Some(&act);
         let radius = self.canvas.px(6.0);
         // One action at a time: a double click can't start a second mount.
-        if !enabled || (self.busy.is_some() && act != Act::CancelUnlock) {
+        if !enabled || (self.busy.is_some() && !matches!(act, Act::CancelUnlock | Act::CancelMount)) {
             self.canvas.card(r, radius, t.card, t.line);
             self.canvas.text(r, label, Font::Body, t.muted, true);
             self.out_of_reach.push(Region { rect: r, act });
@@ -1868,6 +1933,8 @@ impl App {
                 // A dot is all that is painted for it.
                 if let Some(m) = self.volumes.get(*i).and_then(|v| self.mount_of(v)) {
                     said.push(format!("mounted at {}", m.mount_point));
+                } else if self.volumes.get(*i).is_some_and(|v| self.pending.iter().any(|m| m.target == v.target)) {
+                    said.push("being opened".into());
                 }
             }
             _ => {}
@@ -1935,7 +2002,7 @@ impl App {
                 } else {
                     I_DISK
                 };
-                let sub = format!("{} · {}", v.kind, human(v.size));
+                let sub = if v.size > 0 { format!("{} · {}", v.kind, human(v.size)) } else { v.kind.clone() };
                 (name, sub, icon.to_string(), self.mount_of(v).is_some(), v.mountable)
             })
             .collect();
@@ -2176,7 +2243,9 @@ impl App {
         let name = v.name().to_string();
         let (projects, by_driver) = (self.projects(&v), self.by_driver(&v));
 
+        let opening = self.opening().cloned();
         let (status, dot) = match &mounted {
+            None if opening.is_some() => ("Being opened".to_string(), t.muted),
             // Only worth a warning where writing could have been expected.
             Some(m) if m.read_only => {
                 let expected = m.ro_reasons.is_empty();
@@ -2191,9 +2260,21 @@ impl App {
         self.canvas.text(title, &name, Font::Title, t.text, false);
         y += self.canvas.px(38.0);
         let kind = if v.encrypted && !v.locked { format!("{} · encrypted", v.kind) } else { v.kind.clone() };
-        let sub = format!("{kind} · {} · {}", human(v.size), v.location);
+        let size = if v.size > 0 { format!("{} · ", human(v.size)) } else { String::new() };
+        let sub = format!("{kind} · {size}{}", v.location);
         self.canvas.text(Rect::new(r.x, y, r.w, self.canvas.px(20.0)), &sub, Font::Body, t.muted, false);
         y += self.canvas.px(34.0);
+        if let Some(m) = &opening {
+            let whose = m.owner.as_ref().map_or_else(String::new, |o| format!(" for {o}"));
+            let text = format!(
+                "NixMount is opening this{whose}, and keeps {} for it. If that takes long, another program may be holding on to the image.",
+                m.mount_point
+            );
+            y += self.canvas.paragraph(Rect::new(r.x, y, r.w, 0), &text, Font::Body, t.text) + self.canvas.px(16.0);
+            let b = Rect::new(r.x, y, self.canvas.px(104.0), self.canvas.px(36.0));
+            self.button(b, "Cancel", Act::CancelMount, false);
+            return b.bottom();
+        }
         if v.locked && mounted.is_none() {
             return self.locked_details(r, y, &v);
         }
@@ -2261,6 +2342,9 @@ impl App {
         // Why the volume behaves the way it does comes first: it changes what is safe.
         let mut reasons = mounted.as_ref().map_or_else(|| v.ro_reasons.clone(), |m| m.ro_reasons.clone());
         let mut notes = mounted.as_ref().map_or_else(|| v.notes.clone(), |m| m.notes.clone());
+        if let Some(owner) = mounted.as_ref().and_then(|m| m.owner.as_ref()) {
+            notes.insert(0, format!("Mounted by {owner}."));
+        }
         if self.projected && mounted.is_none() {
             if projects {
                 // Why this one volume couldn't be written to matters only where others can.
@@ -3121,6 +3205,10 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     }
     // Every scene about a mount shows the same one, in different states.
     let verify = matches!(scene, "verifying" | "verified" | "problems" | "lost");
+    let opening = matches!(scene, "opening").then(|| {
+        let target = Target::Image { path: r"C:\Users\maya\Images\debian.img".into(), partition: None };
+        MountStatus { driver: true, owner: Some(r"WORKSHOP\maya".into()), ..MountStatus::pending(target, "Z:".into()) }
+    });
     let mounts = if verify || matches!(scene, "mounted" | "mounted-readonly" | "image-mounted") {
         vec![MountStatus {
             target: volumes[1].target.clone(),
@@ -3136,6 +3224,8 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
             written_bytes: 72 << 20,
             subvolumes: vec![("@home".into(), false), ("snapshot-1731000000".into(), true)],
             driver: images,
+            pending: false,
+            owner: None,
         }]
     } else {
         vec![]
@@ -3204,11 +3294,17 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     a.volumes = volumes;
     a.mounts = mounts;
     a.choices = vec![Choice::default(); n];
+    if let Some(m) = opening {
+        a.pending = vec![m];
+        a.show_pending();
+        a.selected = n;
+    }
     a.host_available = !matches!(scene, "setup" | "feature");
     a.host.elevated = !images && scene != "no-images";
     a.driver = match scene {
         "image" | "gone" | "no-images" => DriverState::Ready,
         "image-mounted" | "taken" => DriverState::InUse,
+        "opening" => DriverState::Ready,
         _ => DriverState::Missing,
     };
     a.service = match scene {
@@ -3358,6 +3454,44 @@ mod tests {
         a.host.elevated = true;
         a.paint();
         assert!(offers(&a, Act::Mount) && !offers(&a, Act::ToggleWrite) && !offers(&a, Act::Elevate));
+    }
+
+    /// Somebody else's image that never finishes opening is there for an administrator to see
+    /// and end, and goes again once it has.
+    #[test]
+    fn a_mount_that_is_still_being_opened_can_be_cancelled() {
+        let mut a = staged(true, "opening", 1000, 640, 1.0);
+        let theirs = a.pending.clone();
+        let log = connect(&mut a, |r| if matches!(r, Request::Unmount { .. }) { Response::Ok } else { answer(vec![]) });
+        a.volumes.truncate(3);
+        a.choices.truncate(3);
+        a.selected = 0;
+        let status = |mounts| Msg::Status { mounts, autos: vec![], host_available: true, driver: DriverState::Ready, notices: vec![] };
+        a.receive(status(theirs.clone()));
+        assert_eq!((a.volumes.len(), a.choices.len(), a.mounts.len()), (4, 4, 0));
+        assert!(a.volumes[3].target == theirs[0].target && a.volumes[3].name() == "debian.img");
+        // Also while this window is busy with a mount of its own.
+        a.act(Act::Select(3));
+        a.set_busy("Mounting…");
+        a.paint();
+        assert!(offers(&a, Act::CancelMount));
+        assert!(!offers(&a, Act::Mount) && !offers(&a, Act::Unmount) && !offers(&a, Act::Browse) && !offers(&a, Act::ToggleWrite));
+        a.act(Act::CancelMount);
+        while a.asking_status || log.lock().unwrap().is_empty() {
+            pump(&mut a);
+        }
+        assert_eq!(log.lock().unwrap()[0]["Unmount"]["point"], "Z:");
+        assert!(a.busy.is_some(), "that is up to the mount itself");
+        assert_eq!((a.volumes.len(), a.choices.len(), a.selected, a.pending.len()), (3, 3, 2, 0));
+        assert!(a.banner.is_none());
+
+        // Once mounted it keeps its row.
+        a.receive(status(theirs.clone()));
+        a.receive(status(vec![MountStatus { pending: false, ..theirs[0].clone() }]));
+        a.act(Act::Select(3));
+        a.busy = None;
+        a.paint();
+        assert!(a.volumes.len() == 4 && offers(&a, Act::Unmount) && !offers(&a, Act::CancelMount));
     }
 
     #[test]

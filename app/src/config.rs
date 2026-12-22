@@ -20,6 +20,9 @@ pub struct Automount {
     /// Filesystem UUID: stable across drive reordering, unlike a disk number.
     pub uuid: String,
     pub mount: MountRequest,
+    /// The SID of the administrator who set it up. Versions up to 0.3 didn't note it.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

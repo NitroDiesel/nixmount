@@ -1,15 +1,18 @@
 //! The Windows service: owns all mounts, so they outlive the interface, reach every
 //! logon session, and shut down cleanly with the machine.
+use crate::attempt::{within, LOOK_LIMIT};
 use crate::caller::Caller;
 use crate::config::{Automount, Config};
 use crate::ipc::{self, Request, Response, ScrubState, Secret};
-use crate::mounts::Mounts;
+use crate::mounts::{Found, MountRequest, Mounts};
 use crate::volumes;
 use crate::wide;
+use fscore::{FileDev, Filesystem, FsError};
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
 use windows_sys::Win32::System::Services::*;
@@ -24,11 +27,10 @@ const DBT_DEVICEARRIVAL: u32 = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
 const DEVICE_NOTIFY_SERVICE_HANDLE: u32 = 1;
 
+#[derive(Default)]
 struct State {
     mounts: Arc<Mounts>,
-    scrub: Arc<Mutex<ScrubState>>,
-    /// The account that started the last verification.
-    scrub_owner: Mutex<String>,
+    scrubs: Scrubs,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -113,7 +115,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let (stop, shutdown) = std::sync::mpsc::channel();
     let _ = STOP.set(stop.clone());
     let mounts = Arc::new(Mounts::default());
-    let _ = STATE.set(State { mounts: mounts.clone(), scrub: Arc::default(), scrub_owner: Mutex::default() });
+    let _ = STATE.set(State { mounts: mounts.clone(), ..State::default() });
     watch_devices(h);
     set_state(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN, NO_ERROR);
     // Scanning disks can take a while, and the service manager shouldn't wait for it.
@@ -188,7 +190,7 @@ fn automount(mounts: &Arc<Mounts>) -> bool {
             if choices.next().is_some() { settled = false; continue; }
             req.target = v.target.clone();
         }
-        settled &= mounts.mount(req, None, None).is_ok();
+        settled &= mounts.automount(req, a.owner.as_deref()).is_ok();
     }
     settled
 }
@@ -197,7 +199,7 @@ fn automount(mounts: &Arc<Mounts>) -> bool {
 /// they can open themselves and drives they mounted. `Mounts` checks whose those are.
 fn for_everyone(r: &Request) -> bool {
     match r {
-        Request::Status { .. } | Request::Scan | Request::Unmount { .. } | Request::Scrub { .. } | Request::ScrubProgress => true,
+        Request::Status { .. } | Request::Scan | Request::Unmount { .. } | Request::Scrub { .. } | Request::ScrubProgress { .. } => true,
         Request::Mount { mount, key } => key.is_none() && matches!(mount.target, volumes::Target::Image { .. }),
         Request::Sync
         | Request::Snapshot { .. }
@@ -212,13 +214,6 @@ fn handle(who: &Caller, r: Request) -> Response {
     let done = |r: Result<(), String>| r.map_or_else(Response::Error, |()| Response::Ok);
     if !who.admin && !for_everyone(&r) {
         return Response::Error("administrator rights are needed for that".into());
-    }
-    if let Request::Unmount { point } | Request::Scrub { point } = &r {
-        // The same answer as for a letter that isn't mounted: other people's drives are not
-        // this caller's business.
-        if !s.mounts.is_for(point, who) {
-            return Response::Error("nothing is mounted there".into());
-        }
     }
     match r {
         Request::Status { seen } => {
@@ -245,7 +240,7 @@ fn handle(who: &Caller, r: Request) -> Response {
                 Ok(c) => c,
                 Err(e) => return Response::Error(e),
             };
-            all.extend(cfg.images.iter().map(|p| volumes::describe_image(p)));
+            all.extend(cfg.images.iter().map(|p| look_at(p, who)));
             // A partition mounted read-write is locked, so a rescan can't see it. An encrypted
             // one shows only its header to a scan, while the mount knows what it holds.
             for v in s.mounts.volumes(who) {
@@ -258,44 +253,42 @@ fn handle(who: &Caller, r: Request) -> Response {
             Response::Volumes(all)
         }
         Request::Mount { mount, key } => {
-            s.mounts.mount(mount, key.map(Secret::into_key), Some(who)).map_or_else(Response::Error, Response::Mounted)
+            s.mounts.mount(mount, key.map(Secret::into_key), who).map_or_else(Response::Error, Response::Mounted)
         }
         Request::Unmount { point } => {
+            let found = match s.mounts.find(&point, who) {
+                Ok(found) => found,
+                Err(e) => return Response::Error(e),
+            };
             // Dismissed before it is detached, or an automount running now would see a
             // remembered volume that is neither mounted nor dismissed, and bring it back.
-            let uuid = s.mounts.uuid_at(&point);
+            let uuid = found.projected_uuid();
             if let Some(u) = &uuid {
                 dismissed().insert(u.clone());
             }
-            let result = s.mounts.unmount(&point);
+            let result = s.mounts.unmount(found);
             if let (Err(_), Some(u)) = (&result, &uuid) {
                 dismissed().remove(u);
             }
             done(result)
         }
         Request::Sync => done(s.mounts.sync_all()),
-        Request::Scrub { point } => start_scrub(s, point, who),
-        Request::ScrubProgress => {
-            if !who.admin && *s.scrub_owner.lock().unwrap_or_else(|e| e.into_inner()) != who.user {
-                return Response::Error("another verification took its place".into());
-            }
-            Response::Scrub(s.scrub.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        Request::Scrub { point } => {
+            s.mounts.find(&point, who).and_then(|found| s.scrubs.start(&found, point, who)).map_or_else(Response::Error, Response::Scrub)
         }
-        Request::Snapshot { point, name, read_only } => done(s.mounts.snapshot(&point, &name, read_only)),
-        Request::CreateSubvolume { point, name } => done(s.mounts.create_subvolume(&point, &name)),
-        Request::DeleteSubvolume { point, name } => done(s.mounts.delete_subvolume(&point, &name)),
+        Request::ScrubProgress { job } => s.scrubs.progress(job, who).map_or_else(Response::Error, Response::Scrub),
+        Request::Snapshot { point, name, read_only } => done(s.mounts.snapshot(&point, who, &name, read_only)),
+        Request::CreateSubvolume { point, name } => done(s.mounts.create_subvolume(&point, who, &name)),
+        Request::DeleteSubvolume { point, name } => done(s.mounts.delete_subvolume(&point, who, &name)),
         Request::SetAutomount { uuid, mount } => {
-            if let Some(m) = &mount {
-                if let Err(e) = m.check_host(false) { return Response::Error(e); }
-            }
-            if mount.as_ref().is_some_and(|m| volumes::luks_header(&m.target).is_some()) {
-                return Response::Error(NO_AUTO_ENCRYPTED.into());
+            if let Some(Err(e)) = mount.as_ref().map(|m| may_automount(m, who, &s.mounts)) {
+                return Response::Error(e);
             }
             if uuid.is_empty() { return Response::Error("a volume UUID is required".into()); }
             let result = Config::update(|c| {
                 c.automounts.retain(|a| a.uuid != uuid);
                 if let Some(mount) = mount {
-                    c.automounts.push(Automount { uuid: uuid.clone(), mount });
+                    c.automounts.push(Automount { uuid: uuid.clone(), mount, owner: Some(who.user.clone()) });
                 }
             });
             if result.is_ok() { dismissed().remove(&uuid); }
@@ -304,53 +297,108 @@ fn handle(who: &Caller, r: Request) -> Response {
     }
 }
 
-fn start_scrub(s: &State, point: String, who: &Caller) -> Response {
-    static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let fs = match s.mounts.find(&point) {
-        Ok(fs) => fs,
-        Err(e) => return Response::Error(e),
+/// Describes an image for `who`, as far as they may read it.
+fn look_at(path: &Path, who: &Caller) -> volumes::Volume {
+    let look = || {
+        let file = who.look_at_image(path).map_err(FsError::Unsupported).and_then(|f| FileDev::from_file(f, false));
+        Ok(volumes::describe_opened(path, file))
     };
-    let started = ScrubState {
-        job: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
-        running: true,
-        point,
-        ..ScrubState::default()
+    within(LOOK_LIMIT, look).unwrap_or_else(|e| volumes::describe_opened(path, Err(FsError::Unsupported(e))))
+}
+
+/// Whether `who`, an administrator, may have this mount come back by itself.
+fn may_automount(m: &MountRequest, who: &Caller, mounts: &Mounts) -> Result<(), String> {
+    m.check_host(false)?;
+    let encrypted = match &m.target {
+        volumes::Target::Image { path, partition } => within(LOOK_LIMIT, || {
+            who.check_automatic(path)?;
+            // One that is mounted can't be opened again, and has no secrets either.
+            if mounts.has(&m.target) {
+                return Ok(false);
+            }
+            let file = FileDev::from_file(who.look_at_image(path)?, false).map_err(|e| e.to_string())?;
+            let devs = volumes::image_devices(Arc::new(file), *partition).map_err(|e| e.to_string())?;
+            Ok(volumes::luks_on(&devs).is_some())
+        })?,
+        disk => volumes::luks_header(disk).is_some(),
     };
-    {
-        let mut st = s.scrub.lock().unwrap_or_else(|e| e.into_inner());
-        if st.running { return Response::Error("a scrub is already running".into()); }
-        *s.scrub_owner.lock().unwrap_or_else(|e| e.into_inner()) = who.user.clone();
-        *st = started.clone();
+    if encrypted { Err(NO_AUTO_ENCRYPTED.into()) } else { Ok(()) }
+}
+
+/// The verifications of this run of the service, at most one at a time for each mount.
+#[derive(Default)]
+struct Scrubs(Mutex<Vec<Scrub>>);
+
+struct Scrub {
+    job: u64,
+    /// The account that started it.
+    user: String,
+    fs: Weak<dyn Filesystem>,
+    state: Arc<Mutex<ScrubState>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many results are kept for whoever asked for them.
+const RESULTS: usize = 64;
+
+impl Scrubs {
+    fn start(&self, found: &Found, point: String, who: &Caller) -> Result<ScrubState, String> {
+        self.run(found.filesystem()?, point, &who.user)
     }
-    let state = s.scrub.clone();
-    let worker = std::thread::Builder::new().spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fs.scrub(&mut |done, total| {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                st.done = done;
-                st.total = total;
-            }).map_err(|e| e.to_string())
-        })).unwrap_or_else(|_| Err("verification stopped after an internal error".into()));
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        st.running = false;
-        match result {
-            Ok(rep) => {
-                st.scanned_bytes = rep.scanned_bytes;
-                st.repaired = rep.repaired;
-                st.error_count = rep.error_count;
-                st.errors = rep.errors;
-            }
-            Err(e) => {
-                st.error_count = 1;
-                st.errors = vec![e];
-            }
+
+    fn run(&self, fs: Arc<dyn Filesystem>, point: String, user: &str) -> Result<ScrubState, String> {
+        static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+        let mut all = locked(&self.0);
+        let running = |s: &Scrub| locked(&s.state).running;
+        let here = |s: &Scrub| std::ptr::addr_eq(s.fs.as_ptr(), Arc::as_ptr(&fs));
+        if all.iter().any(|s| here(s) && running(s)) {
+            return Err("this volume is already being verified".into());
         }
-    });
-    if let Err(e) = worker {
-        *s.scrub.lock().unwrap_or_else(|e| e.into_inner()) = ScrubState::default();
-        return Response::Error(e.to_string());
+        all.retain(|s| !here(s) || running(s));
+        if all.len() >= RESULTS {
+            let oldest = all.iter().position(|s| !running(s)).ok_or("too many volumes are being verified")?;
+            all.remove(oldest);
+        }
+        let started = ScrubState { job: NEXT_JOB.fetch_add(1, Ordering::Relaxed), running: true, point, ..ScrubState::default() };
+        let state = Arc::new(Mutex::new(started.clone()));
+        let entry = Scrub { job: started.job, user: user.into(), fs: Arc::downgrade(&fs), state: state.clone() };
+        std::thread::Builder::new().spawn(move || verify(&*fs, &state)).map_err(|e| e.to_string())?;
+        all.push(entry);
+        Ok(started)
     }
-    Response::Scrub(started)
+
+    fn progress(&self, job: u64, who: &Caller) -> Result<ScrubState, String> {
+        let all = locked(&self.0);
+        let mine = all.iter().find(|s| s.job == job && (who.admin || s.user == who.user));
+        mine.map(|s| locked(&s.state).clone()).ok_or_else(|| "the service no longer knows about it".into())
+    }
+}
+
+fn verify(fs: &dyn Filesystem, state: &Mutex<ScrubState>) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs.scrub(&mut |done, total| {
+            let mut st = locked(state);
+            st.done = done;
+            st.total = total;
+        }).map_err(|e| e.to_string())
+    })).unwrap_or_else(|_| Err("verification stopped after an internal error".into()));
+    let mut st = locked(state);
+    st.running = false;
+    match result {
+        Ok(rep) => {
+            st.scanned_bytes = rep.scanned_bytes;
+            st.repaired = rep.repaired;
+            st.error_count = rep.error_count;
+            st.errors = rep.errors;
+        }
+        Err(e) => {
+            st.error_count = 1;
+            st.errors = vec![e];
+        }
+    }
 }
 
 /// Entry point for `nixmount service run`, which the service control manager starts.
@@ -372,7 +420,7 @@ pub fn run_foreground() -> Result<(), String> {
     let server = ipc::Server::open().map_err(|e| format!("could not take the service's place, is it running? {e}"))?;
     let mounts = Arc::new(Mounts::default());
     let _ = crate::drive::ready();
-    let _ = STATE.set(State { mounts: mounts.clone(), scrub: Arc::default(), scrub_owner: Mutex::default() });
+    let _ = STATE.set(State { mounts: mounts.clone(), ..State::default() });
     automount(&mounts);
     server.run(handle)
 }
@@ -646,7 +694,6 @@ pub fn unregister() -> Result<(), String> {
 #[cfg(test)]
 mod permission_tests {
     use super::*;
-    use crate::mounts::MountRequest;
 
     fn mount(target: volumes::Target, key: bool) -> Request {
         let mount = MountRequest {
@@ -681,6 +728,86 @@ mod permission_tests {
         ] {
             assert!(!for_everyone(&r), "{r:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+    use fscore::{BlockDev, MemDev, MountOpts};
+    use std::io::Read;
+
+    /// A disk whose reads wait for as long as somebody holds the lock.
+    struct Slow(MemDev, Arc<Mutex<()>>);
+
+    impl BlockDev for Slow {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> fscore::Result<()> {
+            drop(locked(&self.1));
+            self.0.read_at(off, buf)
+        }
+        fn write_at(&self, off: u64, data: &[u8]) -> fscore::Result<()> {
+            self.0.write_at(off, data)
+        }
+        fn flush(&self) -> fscore::Result<()> {
+            self.0.flush()
+        }
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+    }
+
+    fn volume(gate: &Arc<Mutex<()>>) -> Arc<dyn Filesystem> {
+        let mut image = vec![];
+        let packed = include_bytes!("../../tests/fixtures/btrfs-default.img.gz");
+        flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut image).unwrap();
+        let dev = Arc::new(Slow(MemDev::new(image), gate.clone()));
+        Arc::new(btrfs::Btrfs::open(vec![dev], MountOpts { write: false, cache_bytes: 0 }).unwrap())
+    }
+
+    fn done(scrubs: &Scrubs, job: u64, who: &Caller) -> ScrubState {
+        loop {
+            let s = scrubs.progress(job, who).unwrap();
+            if !s.running {
+                return s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn one_persons_verification_doesnt_keep_another_waiting() {
+        let scrubs = Scrubs::default();
+        let somebody = |user: &str, admin| {
+            let mut who = crate::caller::tests::me();
+            (who.user, who.admin) = (user.into(), admin);
+            who
+        };
+        let (one, two, admin) = (somebody("S-1-5-21-1", false), somebody("S-1-5-21-2", false), somebody("S-1-5-21-3", true));
+        let (gate, free) = (Arc::default(), Arc::default());
+        let (slow, quick) = (volume(&gate), volume(&free));
+        let hold = locked(&gate);
+        let first = scrubs.run(slow.clone(), "X:".into(), &one.user).unwrap();
+        // The same mount only once, but another one right away.
+        assert!(scrubs.run(slow.clone(), "X:".into(), &one.user).unwrap_err().contains("already being verified"));
+        let second = scrubs.run(quick.clone(), "Y:".into(), &two.user).unwrap();
+        let s = done(&scrubs, second.job, &two);
+        assert!(s.scanned_bytes > 0 && s.error_count == 0 && s.point == "Y:");
+        assert!(scrubs.progress(first.job, &one).unwrap().running);
+        // Everybody hears about their own, and administrators about all.
+        assert!(scrubs.progress(first.job, &two).is_err() && scrubs.progress(second.job, &one).is_err());
+        assert!(scrubs.progress(first.job, &admin).unwrap().running);
+        drop(hold);
+        assert_eq!(done(&scrubs, first.job, &one).error_count, 0);
+        // Finished, it can be done again, and the last result makes room.
+        let again = scrubs.run(slow, "X:".into(), &one.user).unwrap();
+        done(&scrubs, again.job, &one);
+        assert!(scrubs.progress(first.job, &one).is_err());
+        // Results of people who never come back for them don't pile up.
+        for _ in 0..RESULTS + 5 {
+            let s = scrubs.run(volume(&free), "Z:".into(), &two.user).unwrap();
+            done(&scrubs, s.job, &two);
+        }
+        assert_eq!(locked(&scrubs.0).len(), RESULTS);
     }
 }
 

@@ -3,7 +3,7 @@
 //! each request before it does anything, see `service::handle`.
 use crate::caller::Caller;
 use crate::mounts::{DriverState, MountRequest, MountStatus, Notice};
-use crate::volumes::{Target, Volume};
+use crate::volumes::Volume;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -112,7 +112,8 @@ pub enum Request {
     Unmount { point: String },
     Sync,
     Scrub { point: String },
-    ScrubProgress,
+    /// `job` is the number that starting it gave.
+    ScrubProgress { job: u64 },
     Snapshot { point: String, name: String, read_only: bool },
     CreateSubvolume { point: String, name: String },
     DeleteSubvolume { point: String, name: String },
@@ -351,7 +352,8 @@ fn connect(name: &str, lend: bool) -> std::io::Result<Pipe> {
 /// Sends one request to the service, once sure of who is answering. A refusal comes back as
 /// an error response, so what people see is the reason and not a missing service.
 pub fn call(req: &Request) -> std::io::Result<Response> {
-    let lend = matches!(req, Request::Mount { mount: MountRequest { target: Target::Image { .. }, .. }, .. });
+    // The service opens these images, and looks for free letters, as whoever asks.
+    let lend = matches!(req, Request::Mount { .. } | Request::SetAutomount { .. } | Request::Scan);
     let p = connect(PIPE, lend)?;
     if let Err(e) = check_server(&p, matches!(req, Request::Mount { key: Some(_), .. })) {
         return Ok(Response::Error(e));
