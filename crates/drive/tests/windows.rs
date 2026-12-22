@@ -477,3 +477,62 @@ fn an_abandoned_open_never_deletes_its_file() {
         w.session.detach().unwrap();
     }
 }
+
+#[test]
+fn a_new_file_never_passes_for_the_deleted_one_whose_inode_it_reuses() {
+    for kind in KINDS {
+        let mut w = Worker::new(mount(kind, image(kind), true));
+        let old = w.create(ROOT, "temporary");
+        let (second, node) = w.node(ROOT, "temporary");
+        w.close(second);
+        let object = w.info(old).object;
+        w.call(Op::Disposition, old, 1, &[], Status::Ok);
+        assert!(w.info(old).deleting);
+        // Deleted, but a mapping still holds the old file.
+        w.call(Op::Cleanup, old, 0, &[], Status::Ok);
+        let new = w.create(ROOT, "document");
+        let info = w.info(new);
+        assert_eq!(info.object, object, "{kind}: the number is not reused");
+        assert!(!info.deleting);
+        let (again, fresh) = w.node(ROOT, "document");
+        let (third, same) = w.node(ROOT, "document");
+        assert_ne!(fresh, node);
+        assert_eq!(fresh, same);
+        w.call(Op::WriteBack, old, 0, &[1; 8], Status::Missing);
+        w.call(Op::Close, old, 0, &[], Status::Ok);
+        let (fourth, same) = w.node(ROOT, "document");
+        assert_eq!(fresh, same);
+        for h in [new, again, third, fourth] {
+            w.close(h);
+        }
+        w.session.detach().unwrap();
+    }
+}
+
+#[test]
+fn each_hard_link_is_deleted_by_its_own_handles() {
+    for kind in KINDS {
+        let dev = image(kind);
+        let fs = mount(kind, dev.clone(), true);
+        let ino = fs.lookup(fs.root(), b"hello.txt").unwrap();
+        for name in [b"second".as_slice(), b"third"] {
+            fs.link(ino, fs.root(), name).unwrap();
+        }
+        let mut w = Worker::new(fs);
+        let [first, second] = ["hello.txt", "second"].map(|name| w.open(ROOT, name));
+        w.call(Op::Disposition, first, 1, &[], Status::Ok);
+        assert!(w.info(first).deleting && !w.info(second).deleting);
+        w.refused(ROOT, "hello.txt", Status::Pending);
+        let third = w.open(ROOT, "third");
+        w.call(Op::Disposition, second, 1, &[], Status::Ok);
+        w.close(first);
+        w.refused(ROOT, "hello.txt", Status::Missing);
+        w.refused(ROOT, "second", Status::Pending);
+        w.close(second);
+        w.refused(ROOT, "second", Status::Missing);
+        assert_eq!(w.read(third, 0, 5), b"hello");
+        assert_eq!(w.info(third).links, 1);
+        w.close(third);
+        w.session.detach().unwrap();
+    }
+}

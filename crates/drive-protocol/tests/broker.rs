@@ -279,13 +279,13 @@ fn replies_cannot_exceed_the_buffer_or_name_an_unusable_handle() {
     req.offset = READ_ONLY.pack();
     let size = req.encode(&mut buf).unwrap();
     let open = Expected::for_request(&req).unwrap();
-    let mut payload = vec![OPENED, 0, 0, 0, 0, 0, 0, 0];
+    let mut payload = vec![OPENED, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0];
     payload.extend(info().encode());
     for (value, good) in [(0, false), (ROOT, false), (2, true)] {
         let reply = response(&buf[..size], Status::Ok, value, &payload);
         assert_eq!(open.decode(&reply).is_some(), good);
     }
-    for (index, bad) in [(0, 0), (0, 3), (1, 1), (8, 3)] {
+    for (index, bad) in [(0, 0), (0, 3), (1, 1), (8, 0), (16, 3)] {
         let mut payload = payload.clone();
         payload[index] = bad;
         let reply = response(&buf[..size], Status::Ok, 2, &payload);
@@ -297,6 +297,7 @@ fn info() -> FileInfo {
     FileInfo {
         kind: FILE,
         read_only: true,
+        deleting: true,
         links: 2,
         object: 3,
         size: 17,

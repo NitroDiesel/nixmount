@@ -21,15 +21,21 @@ pub const OPENED: u8 = 1;
 pub const CREATED: u8 = 2;
 pub const EXISTS: u8 = 4;
 pub const DOES_NOT_EXIST: u8 = 5;
-/// Eight bytes, the first naming the outcome, then a [`FileInfo`].
-pub const OPEN_REPLY: usize = 8 + FileInfo::SIZE;
+/// Eight bytes, the first naming the outcome, then a u64 node, then a
+/// [`FileInfo`]. All opens of one file share its node. Unlike the object
+/// number, no other file ever gets the same node in this session, even when
+/// it takes the place of a deleted one.
+pub const OPEN_REPLY: usize = NODE + 8 + FileInfo::SIZE;
+pub const NODE: usize = 8;
 
-/// Fixed-layout metadata. The object number identifies one inode for the whole
-/// session. It is shared by all of its opens and is never an address.
+/// Fixed-layout metadata. The object number identifies one inode for as long as
+/// that exists. It is shared by all of its opens and is never an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileInfo {
     pub kind: u8,
     pub read_only: bool,
+    /// The link this handle was opened by goes away with its last handle.
+    pub deleting: bool,
     pub links: u32,
     pub object: u64,
     pub size: u64,
@@ -58,6 +64,7 @@ impl FileInfo {
         let mut b = [0; Self::SIZE];
         b[0] = self.kind;
         b[1] = self.read_only as u8;
+        b[2] = self.deleting as u8;
         b[4..8].copy_from_slice(&self.links.to_le_bytes());
         b[8..16].copy_from_slice(&self.object.to_le_bytes());
         b[16..24].copy_from_slice(&self.allocated.to_le_bytes());
@@ -70,7 +77,7 @@ impl FileInfo {
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let b: &[u8; Self::SIZE] = bytes.try_into().ok()?;
-        if !matches!(b[0], FILE | DIRECTORY) || b[1] > 1 || b[2..4] != [0; 2] {
+        if !matches!(b[0], FILE | DIRECTORY) || b[1] > 1 || b[2] > 1 || b[3] != 0 {
             return None;
         }
         let object = u64::from_le_bytes(b[8..16].try_into().ok()?);
@@ -90,6 +97,7 @@ impl FileInfo {
         Some(Self {
             kind: b[0],
             read_only: b[1] != 0,
+            deleting: b[2] != 0,
             size,
             links: u32::from_le_bytes(b[4..8].try_into().ok()?),
             object,
@@ -246,10 +254,11 @@ impl Expected {
         } else {
             match self.op {
                 Op::Open => {
-                    let (h, info) = payload.split_at_checked(8)?;
+                    let (h, info) = payload.split_at_checked(NODE + 8)?;
                     value > ROOT
                         && matches!(h[0], OPENED | CREATED | EXISTS | DOES_NOT_EXIST)
-                        && h[1..] == [0; 7]
+                        && h[1..NODE] == [0; 7]
+                        && h[NODE..] != [0; 8]
                         && FileInfo::decode(info).is_some()
                 }
                 Op::Close

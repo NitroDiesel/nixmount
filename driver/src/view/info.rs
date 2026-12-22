@@ -71,7 +71,7 @@ impl Context<'_> {
         put(b, 0, &info.allocated.to_le_bytes())?;
         put(b, 8, &info.size.to_le_bytes())?;
         put(b, 16, &info.links.to_le_bytes())?;
-        b[20] = self.fcb.delete_pending.load(Relaxed) as u8;
+        b[20] = info.deleting as u8;
         b[21] = self.fcb.dir as u8;
         Ok(())
     }
@@ -357,7 +357,6 @@ impl Context<'_> {
             Err(STATUS_ACCESS_DENIED) => return Err(STATUS_CANNOT_DELETE),
             Err(e) => return Err(e),
         }
-        self.fcb.delete_pending.store(delete, Relaxed);
         // SAFETY: Windows only reads this field for its own diagnostics.
         unsafe { (*self.fo).DeletePending = delete };
         Ok(())

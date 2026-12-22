@@ -3,7 +3,7 @@ use fscore::{BlockDev, Filesystem, FsError, MemDev, MountOpts, Result};
 use nixmount_drive::Session;
 use nixmount_protocol::{
     broker::{Broker, ANSWER, CONNECT, FETCH},
-    reply::{FileInfo, Status, FRAME},
+    reply::{FileInfo, Status, FRAME, NODE},
     request::*,
     VERSION,
 };
@@ -149,9 +149,23 @@ impl Worker {
         let (status, handle, payload) =
             self.raw(Op::Open, dir, args.pack(), path.len() as u32, path);
         match status {
-            Status::Ok => Ok((handle, payload[0], FileInfo::decode(&payload[8..]).unwrap())),
+            Status::Ok => Ok((
+                handle,
+                payload[0],
+                FileInfo::decode(&payload[NODE + 8..]).unwrap(),
+            )),
             status => Err(status),
         }
+    }
+
+    /// Handle and node of a second open.
+    pub fn node(&mut self, dir: u64, path: &str) -> (u64, u64) {
+        let data = wide(path);
+        let (status, handle, payload) =
+            self.raw(Op::Open, dir, OPEN_ALL.pack(), data.len() as u32, &data);
+        assert_eq!(status, Status::Ok);
+        let node = payload[NODE..NODE + 8].try_into().unwrap();
+        (handle, u64::from_le_bytes(node))
     }
 
     pub fn open(&mut self, dir: u64, path: &str) -> u64 {

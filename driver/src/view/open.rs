@@ -4,7 +4,7 @@
 use super::*;
 use crate::queue::{begin_open, console_writer};
 use nixmount_protocol::{
-    reply::{CREATED, MAX_WRITE, OPENED, OPEN_REPLY},
+    reply::{CREATED, MAX_WRITE, NODE, OPENED, OPEN_REPLY},
     request::{
         OpenArgs, DELETE_ON_CLOSE, DIRECTORY_FILE, NON_DIRECTORY_FILE, OVERWRITE_IF, ROOT,
         TARGET_PARENT,
@@ -324,10 +324,11 @@ unsafe fn open(
             let _ = rpc(session, Op::Close, handle, 0, &[], &mut []);
             e
         };
-        let Some(info) = FileInfo::decode(&reply[8..]) else {
+        let (node, info) = reply[NODE..].split_at(8);
+        let (Some(node), Some(info)) = (node.first_chunk(), FileInfo::decode(info)) else {
             return Err(abandon(STATUS_DATA_ERROR));
         };
-        let fcb = match Fcb::get(session, &info) {
+        let fcb = match Fcb::get(session, u64::from_le_bytes(*node), &info) {
             Ok(fcb) => fcb,
             Err(e) => return Err(abandon(e)),
         };

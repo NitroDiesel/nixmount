@@ -31,9 +31,10 @@ use windows_sys::Win32::{
         ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
     },
     Storage::FileSystem::{
-        GetFinalPathNameByHandleW, LockFileEx, ReplaceFileW, UnlockFile, DELETE,
-        FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, VOLUME_NAME_NONE,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, LockFileEx, ReplaceFileW,
+        UnlockFile, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_FAIL_IMMEDIATELY, VOLUME_NAME_NONE,
     },
     System::{
         Memory::{
@@ -101,6 +102,7 @@ pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Resul
     locks(drive, added)?;
     sharing(drive)?;
     mapped(drive, added)?;
+    deleted_while_mapped(drive, added)?;
     program(drive, added)?;
     saves(drive, added)?;
     temporary(drive)?;
@@ -432,6 +434,52 @@ fn mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
     added.insert(rel, Node::File(model));
     println!("mapped files passed");
     Ok(())
+}
+
+/// The filesystem may give a new file the number of a deleted one at once,
+/// while a process still maps the old contents.
+fn deleted_while_mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    let rel = format!("{HOME}/successor.bin");
+    let old = pattern(47, 20_000);
+    guard(drive, "delete a mapped file")?;
+    let mut file = OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(on(drive, &format!("{HOME}/predecessor.bin")))?;
+    file.write_all(&old)?;
+    let view = Mapped::new(&file, old.len(), true).at("map a temporary file")?;
+    same(&view.copy(), &old, "temporary file")?;
+    let number = file_number(&file)?;
+    drop(file);
+    let mut model = pattern(48, 20_000);
+    let mut file = create_new(drive, &rel)?;
+    file.write_all(&model)?;
+    let reused = file_number(&file)? == number;
+    let new = Mapped::new(&file, model.len(), true).at("map its successor")?;
+    same(&new.copy(), &model, "successor")?;
+    view.put(5000, b"must go nowhere");
+    let _ = view.flush();
+    new.put(9000, b"its own");
+    model[9000..9007].copy_from_slice(b"its own");
+    drop(view);
+    same(&new.copy(), &model, "successor, after the old view")?;
+    drop((new, file));
+    reopen(drive, &rel, &model, "successor")?;
+    added.insert(rel, Node::File(model));
+    println!("deleting a mapped file passed, number reused: {reused}");
+    Ok(())
+}
+
+fn file_number(file: &File) -> io::Result<u64> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: an open handle and a writable result.
+    win_ok(
+        unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) },
+        "GetFileInformationByHandle",
+    )?;
+    Ok((info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64)
 }
 
 /// Programs run from the drive and cannot be changed or removed meanwhile.

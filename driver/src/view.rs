@@ -14,7 +14,6 @@ use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
     ptr, slice,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 use nixmount_protocol::{
     reply::{FileInfo, DIRECTORY},
@@ -88,9 +87,10 @@ struct Fcb {
     resource: [u64; 16],
     locks: *mut FILE_LOCK,
     session: u64,
+    /// What the service calls this file. Never used again, unlike `object`.
+    node: u64,
     object: u64,
     dir: bool,
-    delete_pending: AtomicBool,
     // The remaining fields belong to FILES.
     next: *mut Fcb,
     refs: u32,
@@ -122,8 +122,8 @@ static FILES: Locked<Files> = Locked::new(Files {
 });
 
 impl Files {
-    fn bucket(&mut self, object: u64) -> &mut *mut Fcb {
-        &mut self.buckets[(object ^ object >> 6) as usize % BUCKETS]
+    fn bucket(&mut self, node: u64) -> &mut *mut Fcb {
+        &mut self.buckets[(node ^ node >> 6) as usize % BUCKETS]
     }
 }
 
@@ -144,12 +144,13 @@ impl Fcb {
     }
 
     /// Adds a reference and a handle, released separately.
-    fn get(session: u64, info: &FileInfo) -> Result<*mut Fcb> {
+    fn get(session: u64, node: u64, info: &FileInfo) -> Result<*mut Fcb> {
         let new = allocate(size_of::<Fcb>())?.cast::<Fcb>();
         // SAFETY: fresh zeroed nonpaged memory, private until linked. Entries
         // in the table stay alive while it is locked.
         unsafe {
             (*new).session = session;
+            (*new).node = node;
             (*new).object = info.object;
             (*new).dir = info.kind == DIRECTORY;
             (*new).refs = 1;
@@ -177,10 +178,10 @@ impl Fcb {
             (*new).header_lock.Count = 1;
             KeInitializeEvent(&raw mut (*new).header_lock.Event, 1, false);
             let existing = FILES.with(|t| {
-                let head = t.bucket(info.object);
+                let head = t.bucket(node);
                 let mut f = *head;
                 while !f.is_null() {
-                    if (*f).session == session && (*f).object == info.object {
+                    if (*f).session == session && (*f).node == node {
                         (*f).refs += 1;
                         (*f).handles += 1;
                         return f;
@@ -219,7 +220,7 @@ impl Fcb {
                 if (*this).refs != 0 {
                     return false;
                 }
-                let mut link: *mut *mut Fcb = t.bucket((*this).object);
+                let mut link: *mut *mut Fcb = t.bucket((*this).node);
                 while !(*link).is_null() && *link != this {
                     link = &raw mut (**link).next;
                 }

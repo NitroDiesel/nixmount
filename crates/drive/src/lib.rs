@@ -8,7 +8,10 @@ pub mod names;
 mod transport;
 use fscore::{FileKind, Filesystem, FsError, Ino, NewNode, Owner, SetAttr, Time};
 use nixmount_protocol::{
-    reply::{FileInfo, Status, CREATED, DIRECTORY, DOES_NOT_EXIST, EXISTS, FILE, OPENED},
+    reply::{
+        FileInfo, Status, CREATED, DIRECTORY, DOES_NOT_EXIST, EXISTS, FILE, NODE, OPENED,
+        OPEN_REPLY,
+    },
     request::*,
 };
 use std::{
@@ -28,6 +31,9 @@ const MAX_STAGED: usize = 256 * 1024 * 1024;
 const SEPARATOR: u16 = b'\\' as u16;
 const READ_ONLY_ATTRIBUTE: u32 = 1;
 const WRITE_BITS: u32 = 0o222;
+
+/// A name in a directory.
+type Link = (Ino, Vec<u8>);
 
 /// A refusal the client sees as such, or an engine error.
 #[derive(Debug)]
@@ -90,6 +96,10 @@ impl Open {
     fn uses(&self) -> u8 {
         sharing(self.rights)
     }
+
+    fn link(&self) -> Link {
+        (self.parent, self.name.clone())
+    }
 }
 
 /// FILE_SHARE_READ, WRITE and DELETE bits another handle must permit.
@@ -104,8 +114,12 @@ struct State {
     handles: HashMap<u64, Open>,
     /// Live handles of each inode.
     live: HashMap<Ino, Vec<u64>>,
-    /// Inodes to unlink with their last live handle, by the marked link.
-    pending: HashMap<Ino, (Ino, Vec<u8>)>,
+    /// Links to remove with the last live handle opened by each, and the inode
+    /// they name.
+    pending: HashMap<Link, Ino>,
+    /// Node of each inode with handles, live or not, and their number. A new
+    /// file that reuses the number of a deleted one gets another node.
+    nodes: HashMap<Ino, (u64, usize)>,
 }
 
 impl State {
@@ -316,6 +330,7 @@ impl Session {
             kind,
             // Windows gives this attribute no such meaning on directories.
             read_only: kind == FILE && st.mode & WRITE_BITS == 0,
+            deleting: false,
             links: st.nlink,
             object: object(ino)?,
             size: if kind == FILE { st.size } else { 0 },
@@ -429,7 +444,9 @@ impl Session {
             Op::Flush => self.sync().map(|()| (0, 0)),
             Op::List => self.list(open, ino, r, out).map(|n| (0, n)),
             Op::Info => {
-                let info = self.info(ino)?.encode();
+                let mut info = self.info(ino)?;
+                info.deleting = state.pending.contains_key(&open.link());
+                let info = info.encode();
                 out[..info.len()].copy_from_slice(&info);
                 Ok((0, info.len()))
             }
@@ -492,12 +509,13 @@ impl Session {
     ) -> Result<(u64, usize)> {
         match r.op {
             Op::Open => {
-                let (handle, result, info) = self.open(state, r)?;
-                out[..8].fill(0);
-                out[0] = result;
-                let info = info.encode();
-                out[8..8 + info.len()].copy_from_slice(&info);
-                return Ok((handle, 8 + info.len()));
+                let (handle, result, node, info) = self.open(state, r)?;
+                let (head, rest) = out[..OPEN_REPLY].split_at_mut(NODE);
+                head.fill(0);
+                head[0] = result;
+                rest[..8].copy_from_slice(&node.to_le_bytes());
+                rest[8..].copy_from_slice(&info.encode());
+                return Ok((handle, OPEN_REPLY));
             }
             Op::Move | Op::Replace => self.rename(state, r)?,
             Op::Disposition => self.disposition(state, r)?,
@@ -509,7 +527,15 @@ impl Session {
                 }
                 let result = self.cleanup(state, r.handle);
                 if r.op == Op::Close {
-                    state.handles.remove(&r.handle);
+                    let ino = state.handles.remove(&r.handle).and_then(|f| f.ino);
+                    if let Some((ino, (_, handles))) =
+                        ino.and_then(|i| Some((i, state.nodes.get_mut(&i)?)))
+                    {
+                        *handles -= 1;
+                        if *handles == 0 {
+                            state.nodes.remove(&ino);
+                        }
+                    }
                 }
                 result?;
             }
@@ -518,7 +544,7 @@ impl Session {
     }
 
     fn directory(&self, state: &State, ino: Ino) -> Result<()> {
-        if state.pending.contains_key(&ino) {
+        if state.pending.values().any(|&i| i == ino) {
             return refuse(Status::Pending);
         }
         match self.fs.stat(ino)?.kind {
@@ -578,7 +604,7 @@ impl Session {
         }
     }
 
-    fn open(&self, state: &mut State, r: &Request<'_>) -> Result<(u64, u8, FileInfo)> {
+    fn open(&self, state: &mut State, r: &Request<'_>) -> Result<(u64, u8, u64, FileInfo)> {
         let args = OpenArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
         let (base, mut dir) = state.get(r.handle)?;
         if state.handles.len() >= MAX_HANDLES {
@@ -658,7 +684,7 @@ impl Session {
         if args.disposition == CREATE {
             return refuse(Status::Exists);
         }
-        if state.pending.contains_key(&ino) {
+        if state.pending.contains_key(&(parent, name.clone())) {
             return refuse(Status::Pending);
         }
         if info.kind == DIRECTORY && (not_dir || args.overwrites()) {
@@ -707,7 +733,7 @@ impl Session {
         path: Vec<u16>,
         args: OpenArgs,
         result: u8,
-    ) -> Result<(u64, u8, FileInfo)> {
+    ) -> Result<(u64, u8, u64, FileInfo)> {
         let info = self.info(ino)?;
         // Overwriting changes the data even if the handle cannot write.
         let uses = sharing(args.rights) | u8::from(args.overwrites()) << 1;
@@ -722,6 +748,9 @@ impl Session {
         }
         let handle = self.last_id.fetch_add(1, SeqCst) + 1;
         state.live.entry(ino).or_default().push(handle);
+        let (node, handles) = state.nodes.entry(ino).or_insert((handle, 0));
+        *handles += 1;
+        let node = *node;
         let open = Open {
             ino: Some(ino),
             parent,
@@ -734,7 +763,7 @@ impl Session {
             scan: Mutex::default(),
         };
         state.handles.insert(handle, open);
-        Ok((handle, result, info))
+        Ok((handle, result, node, info))
     }
 
     /// Never reconstruct a source path from caller text. Recheck the exact
@@ -752,8 +781,8 @@ impl Session {
 
     fn disposition(&self, state: &mut State, r: &Request<'_>) -> Result<()> {
         if r.offset == 0 {
-            let (_, ino) = state.get(r.handle)?;
-            state.pending.remove(&ino);
+            let link = state.get(r.handle)?.0.link();
+            state.pending.remove(&link);
             return Ok(());
         }
         let (f, ino) = self.link(state, r.handle)?;
@@ -770,13 +799,13 @@ impl Session {
                 return refuse(Status::NotEmpty);
             }
         }
-        let link = (f.parent, f.name.clone());
-        state.pending.insert(ino, link);
+        let link = f.link();
+        state.pending.insert(link, ino);
         Ok(())
     }
 
-    /// The last live handle completes a pending delete. The handle stops
-    /// counting for sharing even if that fails.
+    /// The last live handle opened by a link completes its pending delete. The
+    /// handle stops counting for sharing even if that fails.
     fn cleanup(&self, state: &mut State, handle: u64) -> Result<()> {
         let Some(f) = state.handles.get_mut(&handle).filter(|_| handle != ROOT) else {
             return refuse(Status::Invalid);
@@ -785,20 +814,25 @@ impl Session {
             return Ok(());
         }
         let Some(ino) = f.ino else { return Ok(()) };
+        let link = f.link();
         if f.delete_on_close {
-            let link = (f.parent, f.name.clone());
-            state.pending.entry(ino).or_insert(link);
+            state.pending.insert(link.clone(), ino);
         }
         if let Some(live) = state.live.get_mut(&ino) {
             live.retain(|&h| h != handle);
-            if !live.is_empty() {
+            let handles = &state.handles;
+            let same = |h: &u64| handles.get(h).is_some_and(|o| o.link() == link);
+            if live.iter().any(same) {
                 return Ok(());
             }
+            if live.is_empty() {
+                state.live.remove(&ino);
+            }
         }
-        state.live.remove(&ino);
-        let Some((parent, name)) = state.pending.remove(&ino) else {
+        if state.pending.remove(&link).is_none() {
             return Ok(());
-        };
+        }
+        let (parent, name) = link;
         if self.failed() {
             return Err(io("a prior write or flush failed").into());
         }
@@ -818,16 +852,17 @@ impl Session {
             for other in state.handles.values_mut().filter(|f| f.ino == Some(ino)) {
                 other.ino = None;
             }
+            state.nodes.remove(&ino);
         }
         Ok(())
     }
 
     fn rename(&self, state: &mut State, r: &Request<'_>) -> Result<()> {
         let (f, ino) = self.link(state, r.handle)?;
-        if state.pending.contains_key(&ino) {
+        let (from, old) = f.link();
+        if state.pending.contains_key(&(from, old.clone())) {
             return refuse(Status::Pending);
         }
-        let (from, old) = (f.parent, f.name.clone());
         let (to, mut path) = if r.offset == 0 {
             let end = f.path.iter().rposition(|&c| c == SEPARATOR).unwrap_or(0);
             (from, f.path[..end].to_vec())
@@ -868,7 +903,7 @@ impl Session {
                 if target.tree != to.tree || target == self.fs.root() {
                     return refuse(Status::CrossDevice);
                 }
-                if state.pending.contains_key(&target) {
+                if state.pending.contains_key(&(to, name.clone())) {
                     return refuse(Status::Pending);
                 }
                 // Includes file mappings that outlived their handle.
