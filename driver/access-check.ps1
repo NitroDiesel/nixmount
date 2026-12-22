@@ -1,14 +1,16 @@
 # Disposable lab only. Run as the unelevated console user, with -Granted when
 # the mount was started with -AllowConsoleWrite. Checks what each handle really
 # grants, since Windows never asks the driver again once a handle exists.
+# With -Elevated only the drive's device is checked, as an administrator.
 [CmdletBinding()]
-param([ValidatePattern('^[M-Z]$')][string]$Letter = 'Z', [switch]$Granted)
+param([ValidatePattern('^[M-Z]$')][string]$Letter = 'Z', [switch]$Granted, [switch]$Elevated)
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-if (([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+$admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($admin -ne $Elevated.IsPresent -or
     (Get-CimInstance Win32_ComputerSystem).Model -ne 'Virtual Machine' -or
     !(Test-Path -LiteralPath 'C:\NixMount-Lab\lab-sign.id' -PathType Leaf)) {
-    throw 'Requires a non-elevated account in the disposable Windows lab'
+    throw 'Requires the disposable Windows lab, elevated only with -Elevated'
 }
 $drive = "${Letter}:"
 if ((New-Object IO.DriveInfo $drive).DriveFormat -ne 'NixMount') { throw 'Wrong lab mapping' }
@@ -27,6 +29,7 @@ public static class Access {
     [DllImport("ntdll.dll")] static extern int NtCreateLowBoxToken(out IntPtr t, IntPtr existing, uint access, IntPtr oa, byte[] sid, int caps, IntPtr capabilities, int handles, IntPtr list);
     [DllImport("ntdll.dll")] public static extern int NtReadFile(IntPtr h, IntPtr e, IntPtr a, IntPtr c, IntPtr[] iosb, byte[] b, int len, ref long at, IntPtr key);
     [DllImport("ntdll.dll")] public static extern int NtClose(IntPtr h);
+    [DllImport("ntdll.dll")] public static extern int RtlAdjustPrivilege(int privilege, bool enable, bool thread, out bool before);
     [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr MapViewOfFile(IntPtr s, uint a, uint hi, uint lo, IntPtr n);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool FlushViewOfFile(IntPtr p, IntPtr n);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool UnmapViewOfFile(IntPtr p);
@@ -139,6 +142,15 @@ function Refused([string]$what, $open) {
     Close $open
 }
 
+if ($Elevated) {
+    # Security, take ownership, backup, restore. With them, Windows itself has
+    # no reason left to refuse any of the opens below.
+    foreach ($privilege in 8, 9, 17, 18) {
+        $was = $false
+        $s = [Access]::RtlAdjustPrivilege($privilege, $true, $false, [ref]$was)
+        if ($s) { throw "privilege $privilege $(Hex $s)" }
+    }
+}
 $device = "\??\$drive"; $file = "\??\$drive\hello.txt"
 $plain = Open $device 0x20080
 if (!$plain.Ok) { throw "device open $(Hex $plain.Status)" }
@@ -150,6 +162,7 @@ $marked = $before + '(A;;RC;;;BG)'
 foreach ($access in $MAX, 0x40000, 0x80000, 0x1000000, 0x40002, 0x80002, 0x40001, ($MAX -bor 1)) {
     $o = Open $device $access
     if ($o.Ok) { "     SetKernelObjectSecurity on that handle: $([Access]::SetSecurity($o.Handle, $marked))" }
+    if ($Elevated) { Result ($o.Status -eq -1073741790) "device open $(Hex $access) is denied by the driver" }
     Refused "device open $(Hex $access)" $o
 }
 $data = Open $device 0x20001
@@ -164,6 +177,11 @@ if ($data.Ok) {
 Close $data
 Result ([Access]::Security($plain.Handle) -eq $before) 'device security unchanged'
 Close $plain
+if ($Elevated) {
+    if ($failures) { throw "$failures access checks failed" }
+    'all elevated access checks passed'
+    return
+}
 
 # 2. Everything I may do on a file: exactly what this user could ask for.
 $root = Open "\??\$drive\" 0x100021
@@ -220,6 +238,26 @@ foreach ($as in '', 'low', 'container') {
 $o = Open $file 0x120089 'low'
 Result $o.Ok 'low integrity can still read'
 Close $o
+Refused 'an app container that only reads' (Open $file 0x120089 'container')
+
+# The same from a real low-integrity process. Its current directory is an open
+# handle on the drive, and Windows opens plain names relative to it.
+$low = Join-Path $env:TEMP "$(& $new).exe"; $name = & $new
+Copy-Item -LiteralPath "$env:windir\System32\cmd.exe" $low
+try {
+    icacls.exe $low /setintegritylevel Low | Out-Null
+    if ($LASTEXITCODE) { throw "icacls $LASTEXITCODE" }
+    $length = (Get-Item "$drive\hello.txt").Length
+    $start = [Diagnostics.ProcessStartInfo]::new($low, "/d /c whoami /groups & type hello.txt & (echo x>$name) & (echo x>>hello.txt) & del hello.txt")
+    $start.WorkingDirectory = "$drive\"; $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($start)
+    $text = $process.StandardOutput.ReadToEnd(); $process.WaitForExit()
+    Result ($text.Contains('S-1-16-4096')) 'the process has low integrity'
+    Result ($text.Contains([IO.File]::ReadAllText("$drive\hello.txt").Trim())) 'low process reads a relative name'
+    Result (!(Test-Path -LiteralPath "$drive\$name")) 'low process cannot create a relative name'
+    Result ((Get-Item "$drive\hello.txt").Length -eq $length) 'low process cannot append to or delete a relative name'
+} finally { Remove-Item -LiteralPath $low }
 if ($Granted) {
     $name = & $new
     $o = Open "\??\$drive\$name" 0x12019f '' ([IntPtr]::Zero) 2
@@ -229,6 +267,22 @@ if ($Granted) {
     (Get-Item "$drive\$name").IsReadOnly = $true
     $o = Open "\??\$drive\$name" $MAX
     Result ($o.Rights -eq 0x1301f9) "maximum rights on a read-only file: $(if ($o.Ok) { Hex $o.Rights } else { Hex $o.Status })"
+    Close $o
+    # Nobody can write to a running program, but everything else still opens.
+    $name = "$(& $new).exe"
+    Copy-Item -LiteralPath "$env:windir\System32\PING.EXE" "$drive\$name"
+    $process = Start-Process "$drive\$name" '-n 60 127.0.0.1' -WindowStyle Hidden -PassThru
+    try {
+        $o = Open "\??\$drive\$name" $MAX
+        Result ($o.Rights -eq 0x1301f9) "maximum rights on a running program: $(if ($o.Ok) { Hex $o.Rights } else { Hex $o.Status })"
+        Close $o
+        $o = Open "\??\$drive\$name" ($MAX -bor 2)
+        Result ($o.Status -eq -1073741757) "maximum plus write on a running program: $(if ($o.Ok) { Hex $o.Rights } else { Hex $o.Status })"
+        Close $o
+        Result (!$process.HasExited) 'the program is still running'
+    } finally { $process.Kill(); $process.WaitForExit() }
+    $o = Open "\??\$drive\$name" $MAX
+    Result ($o.Rights -eq 0x1301ff) "maximum rights after it has ended: $(if ($o.Ok) { Hex $o.Rights } else { Hex $o.Status })"
     Close $o
 }
 Close $root
