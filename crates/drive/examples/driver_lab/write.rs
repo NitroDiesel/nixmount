@@ -155,10 +155,11 @@ fn image(mode: Mode, name: &str, compressed: &[u8]) -> io::Result<()> {
     } else {
         Arc::new(MemDev::new(bytes))
     };
-    let fs = mount(name, dev.clone(), true)?;
+    let mut fs = mount(name, dev.clone(), true)?;
     let mut added = Tree::new();
     if mode == Mode::Windows {
         super::apps::seed(&*fs, &mut added)?;
+        fs = Box::new(super::gate::Gate(fs));
     }
     let info = fs.info();
     ensure!(

@@ -313,6 +313,10 @@ impl Context<'_> {
                 let mut data = [0; 28];
                 data[..24].copy_from_slice(&b[..24]);
                 data[24..].copy_from_slice(&b[32..36]);
+                // Writing out changed pages later would set the time again.
+                if data[..24] != [0; 24] {
+                    self.write_back(None)?;
+                }
                 self.rpc(Op::SetInfo, 0, &data, &mut [])?;
             }
             _ => return Err(STATUS_NOT_SUPPORTED),

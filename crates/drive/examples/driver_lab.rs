@@ -187,6 +187,9 @@ mod write;
 #[path = "driver_lab/apps.rs"]
 mod apps;
 #[cfg(windows)]
+#[path = "driver_lab/gate.rs"]
+mod gate;
+#[cfg(windows)]
 #[path = "driver_lab/loss.rs"]
 mod loss;
 #[cfg(windows)]

@@ -151,13 +151,10 @@ impl Pages {
         Ok(Self(irp))
     }
 
-    fn copy_from(&self, src: &[u8]) -> Result<()> {
-        // SAFETY: the MDL describes locked pages of exactly this many bytes.
-        unsafe {
-            let p = system_address((*self.0).MdlAddress)?;
-            ptr::copy_nonoverlapping(src.as_ptr(), p.cast(), src.len());
-        }
-        Ok(())
+    /// Where the kernel can use them until they are unlocked.
+    fn address(&self) -> Result<*mut u8> {
+        // SAFETY: the MDL describes locked pages.
+        unsafe { Ok(system_address((*self.0).MdlAddress)?.cast()) }
     }
 }
 
@@ -176,6 +173,48 @@ impl Drop for Pages {
     }
 }
 
+/// Mapped pages that a write is about to make old. Everything that can fail
+/// happens before the service changes the file. Afterwards the new bytes only
+/// have to be copied, or a failed write would have changed the file and the
+/// old pages could still replace it later.
+struct Stale {
+    // Fields are dropped in this order.
+    parts: [Option<Part>; Self::PARTS],
+    _section: Option<Section>,
+}
+
+struct Part {
+    to: *mut u8,
+    len: usize,
+    _pages: Pages,
+    _window: Window,
+}
+
+impl Stale {
+    /// Enough for the largest write at any offset.
+    const PARTS: usize = MAX_WRITE_REQUEST.div_ceil(Window::SIZE) + 1;
+    const NONE: Self = Self {
+        parts: [const { None }; Self::PARTS],
+        _section: None,
+    };
+
+    /// Exactly the new bytes, since a process may be changing their neighbors.
+    /// The pages count as changed afterwards, so if Windows was writing out an
+    /// older state of them at the same time, it writes them again.
+    fn update(self, src: &[u8]) {
+        let mut done = 0;
+        for part in &self.parts {
+            let Some(part) = part else { return };
+            let Some(src) = src.get(done..done + part.len) else {
+                return;
+            };
+            // SAFETY: locked and mapped pages of this many bytes.
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), part.to, part.len) };
+            done += part.len;
+        }
+    }
+}
+
 impl Context<'_> {
     fn transfer(&self) -> (usize, u32, i64) {
         // SAFETY: only called for IRP_MJ_READ and IRP_MJ_WRITE.
@@ -186,13 +225,14 @@ impl Context<'_> {
     }
 
     /// Changed mapped pages in a range, or all of them without one.
-    fn write_back(&self, range: Option<(i64, usize)>) -> Result<()> {
+    pub(super) fn write_back(&self, range: Option<(i64, usize)>) -> Result<()> {
         if !self.fcb.mapped() {
             return Ok(());
         }
         let mut result = IO_STATUS_BLOCK::default();
-        // SAFETY: at PASSIVE_LEVEL, no slot or lock held. This sends paging
-        // writes back into this driver from the same thread.
+        // SAFETY: at PASSIVE_LEVEL without a request slot. This sends paging
+        // writes back into this driver from the same thread. They take no
+        // lock, and the call may take the lock of this file again.
         unsafe {
             match &range {
                 Some((at, len)) => {
@@ -209,30 +249,54 @@ impl Context<'_> {
         }
     }
 
-    /// Puts bytes that the service has just written into the mapped pages.
-    /// Exactly these bytes, since a process may be changing their neighbors.
-    /// The pages count as changed afterwards, so if Windows was writing out an
-    /// older state of them at the same time, it writes them again.
-    fn update_pages(&self, at: i64, src: &[u8]) -> Result<()> {
+    /// Prepares the mapped pages for a write of `len` bytes at `at`. The lock
+    /// of the file must be held, exclusively if it is mapped.
+    fn stale(&self, at: i64, len: usize) -> Result<Stale> {
+        const PAGE: i64 = 4096;
         if !self.fcb.mapped() {
-            return Ok(());
+            return Ok(Stale::NONE);
         }
+        // Windows keeps no page that begins beyond the end of the file. The
+        // write itself may move the end.
+        let size = self.info()?.size as i64;
+        let last = size.checked_add(PAGE - 1).ok_or(STATUS_DATA_ERROR)? & -PAGE;
+        if at >= last {
+            return Ok(Stale::NONE);
+        }
+        let len = smaller(len, (last - at) as usize);
         let section = Section::of(self.fo)?;
         // SAFETY: the device of the current request.
         let device = unsafe { (*self.sp).DeviceObject };
+        let mut stale = Stale::NONE;
         let mut done = 0;
-        while done < src.len() {
+        for part in &mut stale.parts {
+            if done == len {
+                break;
+            }
             let from = at + done as i64;
             let skip = from as usize % Window::STEP;
-            let len = smaller(src.len() - done, Window::SIZE - skip);
-            let part = src.get(done..done + len).ok_or(STATUS_DATA_ERROR)?;
-            let window = Window::new(&section, from - skip as i64, skip + len)?;
-            // SAFETY: inside the window.
+            let base = from - skip as i64;
+            let len = smaller(len - done, Window::SIZE - skip);
+            // A view must end with the section. Its last page is there as a
+            // whole all the same.
+            let view = smaller(skip + len, (size - base) as usize);
+            let window = Window::new(&section, base, view)?;
+            // SAFETY: inside the last page of the window at most.
             let p = unsafe { window.0.cast::<u8>().add(skip) };
-            Pages::lock(device, p.cast(), len)?.copy_from(part)?;
+            let pages = Pages::lock(device, p.cast(), len)?;
+            *part = Some(Part {
+                to: pages.address()?,
+                len,
+                _pages: pages,
+                _window: window,
+            });
             done += len;
         }
-        Ok(())
+        if done != len {
+            return Err(STATUS_DATA_ERROR);
+        }
+        stale._section = Some(section);
+        Ok(stale)
     }
 
     fn move_position(&self, end: i64) {
@@ -348,17 +412,28 @@ impl Context<'_> {
         while done < len {
             let next = smaller(done + MAX_WRITE_REQUEST, len);
             let part = src.get(done..next).ok_or(STATUS_DATA_ERROR)?;
-            let to = if append {
-                APPEND
+            // The end only stays where it is while this is the only writer,
+            // which holds for every mapped file.
+            let start = if !append {
+                Some(at + done as i64)
+            } else if self.fcb.mapped() {
+                Some(self.info()?.size as i64)
             } else {
-                at as u64 + done as u64
+                None
+            };
+            let stale = match start {
+                Some(start) => self.stale(start, part.len())?,
+                None => Stale::NONE,
+            };
+            let to = match start {
+                Some(start) if !append => start as u64,
+                _ => APPEND,
             };
             end = self.write_part(to, part)? as i64;
-            let start = end - part.len() as i64;
-            if start < 0 || !append && start as u64 != to {
+            if end < part.len() as i64 || start.is_some_and(|s| s + part.len() as i64 != end) {
                 return Err(STATUS_DATA_ERROR);
             }
-            self.update_pages(start, part)?;
+            stale.update(part);
             done = next;
         }
         drop(held);
@@ -438,8 +513,9 @@ impl Context<'_> {
         self.write_back(None)?;
         self.rpc(Op::Truncate, size, &[], &mut [])?;
         if shrinks && self.fcb.mapped() {
-            // SAFETY: as in `write_back`. No process maps these pages, and
-            // all changes have been written out.
+            // SAFETY: as in `write_back`. No process maps data beyond the new
+            // end, and changes before it have been written out. Pages that a
+            // process still maps stay.
             unsafe { CcPurgeCacheSection(self.fcb.sections(), ptr::null(), 0, 0) };
         }
         Ok(())

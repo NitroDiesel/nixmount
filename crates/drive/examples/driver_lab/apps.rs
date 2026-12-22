@@ -4,6 +4,7 @@
 //! transfers at once. Everything happens in directories created here, on a
 //! fresh exclusive scratch image that the caller remounts and compares.
 use super::{
+    gate::Closed,
     view::Mapping,
     write::{create_new, guard, mkdir, on, pattern, reopen, same, win_ok, Node, Step, Tree},
 };
@@ -23,7 +24,7 @@ use std::{
     ptr,
     sync::Barrier,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -31,10 +32,11 @@ use windows_sys::Win32::{
         ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
     },
     Storage::FileSystem::{
-        GetFileInformationByHandle, GetFinalPathNameByHandleW, LockFileEx, ReplaceFileW,
-        UnlockFile, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_DELETE_ON_CLOSE,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, LOCKFILE_EXCLUSIVE_LOCK,
-        LOCKFILE_FAIL_IMMEDIATELY, VOLUME_NAME_NONE,
+        FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW, LockFileEx,
+        ReplaceFileW, SetFileInformationByHandle, UnlockFile, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_DISPOSITION_INFO, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        VOLUME_NAME_NONE,
     },
     System::{
         Memory::{
@@ -71,6 +73,8 @@ const NAMES: [&[u8]; 20] = [
     "e\u{301}".as_bytes(),
 ];
 const HOME: &str = "apps";
+/// One file, which the engine creates and the checks delete.
+const LINKS: [&str; 2] = ["first link", "second link"];
 
 pub(super) fn seed(fs: &dyn Filesystem, added: &mut Tree) -> io::Result<()> {
     let owner = |mode| Owner {
@@ -84,6 +88,9 @@ pub(super) fn seed(fs: &dyn Filesystem, added: &mut Tree) -> io::Result<()> {
             let ino = fs.create(dir, name, NewNode::File, owner(0o644))?;
             fs.write_full(ino, 0, name)?;
         }
+        let [first, second] = LINKS.map(str::as_bytes);
+        let ino = fs.create(fs.root(), first, NewNode::File, owner(0o644))?;
+        fs.link(ino, fs.root(), second)?;
         fs.sync()
     };
     make().map_err(io::Error::other)?;
@@ -103,7 +110,10 @@ pub(super) fn checks(name: &str, drive: &Mapping, added: &mut Tree) -> io::Resul
     sharing(drive)?;
     mapped(drive, added)?;
     written_while_mapped(name, drive, added)?;
+    failed_while_mapped(drive)?;
+    times_while_mapped(drive, added)?;
     deleted_while_mapped(drive, added)?;
+    hard_links(drive)?;
     program(drive, added)?;
     saves(drive, added)?;
     temporary(drive)?;
@@ -538,27 +548,119 @@ fn written_while_mapped(name: &str, drive: &Mapping, added: &mut Tree) -> io::Re
     Ok(())
 }
 
+/// A write that Windows reports as failed must not have changed the file. Here
+/// the pages of the mapping cannot be loaded in the middle of it.
+fn failed_while_mapped(drive: &Mapping) -> io::Result<()> {
+    let rel = format!("{HOME}/failed.bin");
+    let path = on(drive, &rel);
+    let mut model = pattern(50, 1_300_000);
+    create_new(drive, &rel)?.write_all(&model)?;
+    let file = open_rw(&path)?;
+    let view = Mapped::new(&file, model.len(), true).at("map without touching")?;
+    // Within a page, whole pages, several parts, and beyond the end.
+    let writes = [
+        (1000, 500),
+        (65_536, 8192),
+        (300_001, 900_000),
+        (model.len() - 100, 70_000),
+    ];
+    for (i, (at, len)) in writes.into_iter().enumerate() {
+        let new = pattern(51 + i as u64, len);
+        let closed = Closed::new();
+        let result = file.seek_write(&new, at as u64);
+        drop(closed);
+        ensure!(result.is_err(), "write {i} worked without its pages");
+        same(&fs::read(&path)?, &model, "file after a failed write")?;
+    }
+    same(&view.copy(), &model, "view after failed writes")?;
+    for (i, (at, len)) in writes.into_iter().enumerate() {
+        let new = pattern(61 + i as u64, len);
+        ensure!(file.seek_write(&new, at as u64)? == len, "short write");
+        if model.len() < at + len {
+            model.resize(at + len, 0);
+        }
+        model[at..at + len].copy_from_slice(&new);
+        let old = view.copy();
+        same(&old, &model[..old.len()], "view after a write")?;
+    }
+    same(&fs::read(&path)?, &model, "file after the writes")?;
+    drop((view, file));
+    // The fixtures are small.
+    fs::remove_file(path)?;
+    println!("failed writes to a mapped file passed");
+    Ok(())
+}
+
+/// Copy and sync tools set the time of a file after writing it. Pages that a
+/// mapping keeps must not replace it later with the same bytes.
+fn times_while_mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
+    let rel = format!("{HOME}/dated.bin");
+    let path = on(drive, &rel);
+    let model = pattern(49, 50_000);
+    create_new(drive, &rel)?.write_all(&pattern(48, 50_000))?;
+    let reader = File::open(&path)?;
+    let view = Mapped::new(&reader, model.len(), false).at("map for reading")?;
+    ensure!(view.copy() != model, "the old contents are already new");
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let mut writer = open_rw(&path)?;
+    writer.write_all(&model)?;
+    writer.set_modified(time)?;
+    drop(writer);
+    // Each of these writes out what is left in the pages.
+    let step = |what: &str| -> io::Result<()> {
+        let now = fs::metadata(&path)?.modified()?;
+        ensure!(now == time, "{what}: modified {now:?}, not {time:?}");
+        Ok(())
+    };
+    step("after closing")?;
+    same(&fs::read(&path)?, &model, "read beside the mapping")?;
+    step("after reading")?;
+    open_rw(&path)?.sync_all()?;
+    step("after a flush")?;
+    same(&view.copy(), &model, "view of a dated file")?;
+    drop((view, reader));
+    step("after unmapping")?;
+    added.insert(rel, Node::File(model));
+    println!("times of a mapped file passed");
+    Ok(())
+}
+
 /// The filesystem may give a new file the number of a deleted one at once,
 /// while a process still maps the old contents.
 fn deleted_while_mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
     let rel = format!("{HOME}/successor.bin");
     let old = pattern(47, 20_000);
-    guard(drive, "delete a mapped file")?;
-    let mut file = OpenOptions::new()
-        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
-        .create_new(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(on(drive, &format!("{HOME}/predecessor.bin")))?;
-    file.write_all(&old)?;
-    let view = Mapped::new(&file, old.len(), true).at("map a temporary file")?;
-    same(&view.copy(), &old, "temporary file")?;
-    let number = file_number(&file)?;
-    drop(file);
     let mut model = pattern(48, 20_000);
-    let mut file = create_new(drive, &rel)?;
-    file.write_all(&model)?;
-    let reused = file_number(&file)? == number;
+    let pair = || -> io::Result<(Mapped, File, bool)> {
+        guard(drive, "delete a mapped file")?;
+        let mut file = OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+            .create_new(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(on(drive, &format!("{HOME}/predecessor.bin")))?;
+        file.write_all(&old)?;
+        let view = Mapped::new(&file, old.len(), true).at("map a temporary file")?;
+        same(&view.copy(), &old, "temporary file")?;
+        let number = file_number(&file)?;
+        drop(file);
+        let mut file = create_new(drive, &rel)?;
+        file.write_all(&model)?;
+        let reused = file_number(&file)? == number;
+        Ok((view, file, reused))
+    };
+    // Without a reused number this would not test anything.
+    let mut found = None;
+    for _ in 0..50 {
+        let (view, file, reused) = pair()?;
+        if reused {
+            found = Some((view, file));
+            break;
+        }
+        drop((view, file));
+        fs::remove_file(on(drive, &rel))?;
+    }
+    let (view, file) = found.ok_or(io::Error::other("no new file reused a number"))?;
     let new = Mapped::new(&file, model.len(), true).at("map its successor")?;
     same(&new.copy(), &model, "successor")?;
     view.put(5000, b"must go nowhere");
@@ -570,7 +672,45 @@ fn deleted_while_mapped(drive: &Mapping, added: &mut Tree) -> io::Result<()> {
     drop((new, file));
     reopen(drive, &rel, &model, "successor")?;
     added.insert(rel, Node::File(model));
-    println!("deleting a mapped file passed, number reused: {reused}");
+    println!("deleting a mapped file whose number is reused passed");
+    Ok(())
+}
+
+/// Two names of one file, both marked for deletion before either goes.
+fn hard_links(drive: &Mapping) -> io::Result<()> {
+    let mut open = vec![];
+    for name in LINKS {
+        guard(drive, "delete a hard link")?;
+        let file = OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(drive.path(name))?;
+        open.push(file);
+    }
+    ensure!(
+        file_number(&open[0])? == file_number(&open[1])?,
+        "not the same file"
+    );
+    for file in &open {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: an open handle and an initialized structure of this size.
+        win_ok(
+            unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    size_of_val(&info) as u32,
+                )
+            },
+            "mark a hard link for deletion",
+        )?;
+    }
+    drop(open);
+    for name in LINKS {
+        ensure!(!drive.path(name).try_exists()?, "{name} is still there");
+    }
+    println!("deleting two hard links at once passed");
     Ok(())
 }
 
