@@ -25,6 +25,9 @@ if (Test-Path "$env:ProgramFiles\NixMount") { throw 'Existing program directory'
 if (Test-Path "$env:ProgramData\NixMount") { throw 'Existing settings' }
 Invoke-NativeMount driver status
 try {
+    # The Rust cache can bring back this folder from an earlier run. Start empty so
+    # the uploaded images are only this run's.
+    Remove-Item -LiteralPath 'target/verified-images' -Recurse -Force -ErrorAction SilentlyContinue
     $verified = (New-Item -ItemType Directory -Path 'target/verified-images').FullName
     (Get-FileHash $exe).Hash.ToLowerInvariant() | Set-Content -Encoding ascii -NoNewline "$verified/import.sha256"
     Invoke-NativeMount install
