@@ -39,6 +39,11 @@ $image = "$Out\upgrade.img"
 $dst = [IO.File]::Create($image)
 $gz.CopyTo($dst)
 $dst.Close(); $gz.Close(); $src.Close()
+# An image only mounts automatically if nobody but administrators can change it, and what a new
+# file allows depends on the runner's disk.
+icacls $image /inheritance:r /grant '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Host
+icacls $image /setowner '*S-1-5-32-544' | Out-Host
+if ($LASTEXITCODE) { throw 'The permissions of the image could not be set' }
 
 try {
     Run $Old install
