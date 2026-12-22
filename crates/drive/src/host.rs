@@ -240,10 +240,8 @@ impl View {
         let answer = || -> io::Result<usize> {
             let mut request = [0; FRAME];
             let mut response = [0; FRAME];
-            let mut served = 0;
-            // LAB_WAIT idles in the driver for a short bounded time. Busy means
-            // nothing arrived, so the stop flag is due for a look.
-            loop {
+            // LAB_WAIT idles in the driver for a short bounded time.
+            until_stopped(stop, || {
                 if self.service.failed() {
                     return Err(io::Error::other("the image failed"));
                 }
@@ -257,13 +255,12 @@ impl View {
                         self.link
                             .exchange(ANSWER, reply, &mut [])
                             .map_err(|e| io::Error::other(format!("answer: {e:?}")))?;
-                        served += 1;
+                        Ok(true)
                     }
-                    Err(Refusal::Busy) if stop.load(Ordering::Acquire) => return Ok(served),
-                    Err(Refusal::Busy) => {}
-                    Err(e) => return Err(io::Error::other(format!("LAB_WAIT: {e:?}"))),
+                    Err(Refusal::Busy) => Ok(false),
+                    Err(e) => Err(io::Error::other(format!("LAB_WAIT: {e:?}"))),
                 }
-            }
+            })
         };
         work(stop, &answer, Duration::from_secs(1), &|| {
             self.service.tick()
@@ -276,6 +273,20 @@ impl View {
             .detach()
             .map_err(|e| io::Error::other(format!("detach session {}: {e}", self.id)))
     }
+}
+
+/// Calls `next`, which says whether there was a request, until `stop` is set,
+/// and returns the number of requests. The flag is looked at after every call:
+/// a program that never pauses can't keep the drive from ending.
+fn until_stopped(
+    stop: &AtomicBool,
+    mut next: impl FnMut() -> io::Result<bool>,
+) -> io::Result<usize> {
+    let mut served = 0;
+    while !stop.load(Ordering::Acquire) {
+        served += usize::from(next()?);
+    }
+    Ok(served)
 }
 
 /// Runs `answer` on several threads until each has returned, and `tick` on
@@ -615,6 +626,21 @@ mod tests {
             };
             assert_eq!(e.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn constant_requests_dont_keep_a_drive_from_ending() {
+        let (stop, all) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let next = || {
+            let n = all.fetch_add(1, Ordering::AcqRel);
+            assert!(n < 1000, "still serving after it was stopped");
+            if n == 100 {
+                stop.store(true, Ordering::Release);
+            }
+            Ok(true)
+        };
+        let served = work(&stop, &|| until_stopped(&stop, next), PERIOD, &|| {}).unwrap();
+        assert_eq!(served, all.load(Ordering::Acquire));
     }
 
     #[test]

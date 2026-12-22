@@ -500,7 +500,8 @@ impl Fs {
             ino = next;
         }
         if deleted > 0 {
-            self.notes.push(format!("Finished deleting {deleted} files that were still in use when the volume was last written"));
+            let files = if deleted == 1 { "a file that was" } else { &format!("{deleted} files that were") };
+            self.notes.push(format!("Finished deleting {files} still in use when the volume was last written"));
         }
         if seen.is_empty() { Ok(()) } else { self.commit() }
     }
