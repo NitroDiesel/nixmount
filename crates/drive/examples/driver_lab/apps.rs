@@ -351,7 +351,7 @@ impl Mapped {
         }
     }
 
-    fn copy(&self) -> Vec<u8> {
+    pub(super) fn copy(&self) -> Vec<u8> {
         // SAFETY: `len` readable bytes until the view is dropped. No other
         // thread writes to it.
         unsafe { std::slice::from_raw_parts(self.0.Value.cast(), self.1) }.to_vec()

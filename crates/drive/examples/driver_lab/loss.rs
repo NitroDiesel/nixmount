@@ -6,7 +6,7 @@ use super::{
     decompress, mount,
     view::{delete_points, managed, Mapping, HELLO},
     write::{marker, pattern, walk, Node, Step, CAPTURE},
-    FIXTURES,
+    LabDevice, FIXTURES,
 };
 use fscore::{BlockDev, FileDev};
 use sha2::{Digest, Sha256};
@@ -16,12 +16,12 @@ use std::{
     io::{self, Write},
     os::windows::{fs::FileExt, fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{atomic::Ordering, Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
 const LAB: &str = r"C:\NixMount-Lab";
 const ROUNDS: u64 = 4;
@@ -32,10 +32,11 @@ pub(super) fn run() -> io::Result<()> {
     marker()?;
     for (kind, compressed) in FIXTURES {
         for round in 0..ROUNDS {
-            killed(kind, round).at(format_args!("{kind} killed service {round}"))?;
+            interrupted(kind, round).at(format_args!("{kind} killed service {round}"))?;
         }
         unplugged(kind, compressed).at(format_args!("{kind} detached disk"))?;
     }
+    outlived("btrfs").at("files that outlive the service")?;
     println!("loss checks passed");
     Ok(())
 }
@@ -47,10 +48,15 @@ fn stamp() -> io::Result<u128> {
         .as_nanos())
 }
 
-/// A session in another process, ended without any chance to clean up.
-fn killed(kind: &str, round: u64) -> io::Result<()> {
+/// A session in another process, which `body` ends without any chance to clean
+/// up. Returns the path of each file that the session left behind.
+fn killed<T>(
+    kind: &str,
+    body: impl FnOnce(&Mapping, &mut Child) -> io::Result<T>,
+) -> io::Result<(T, impl Fn(&str) -> PathBuf)> {
     let id = format!("{:032x}", stamp()?);
-    let file = |ext: &str| Path::new(LAB).join(format!("mount-{id}-{kind}-Z-0.{ext}"));
+    let name = format!("mount-{id}-{kind}-Z-0");
+    let file = move |ext: &str| Path::new(LAB).join(format!("{name}.{ext}"));
     let mut service = Command::new(std::env::current_exe()?)
         .args(["--lab-session", kind, "Z", &id, "0"])
         .stdout(Stdio::null())
@@ -64,8 +70,18 @@ fn killed(kind: &str, round: u64) -> io::Result<()> {
             );
             thread::sleep(Duration::from_millis(50));
         }
-        let drive = Mapping::of_session('Z')?;
-        let kept = storm(kind, &drive, 150 + round * 230, || service.kill())?;
+        body(&Mapping::of_session('Z')?, &mut service)
+    })();
+    let _ = service.kill();
+    service.wait()?;
+    let result = result?;
+    ensure!(!file("clean").try_exists()?, "the session ended cleanly");
+    Ok((result, file))
+}
+
+fn interrupted(kind: &str, round: u64) -> io::Result<()> {
+    let (kept, file) = killed(kind, |drive, service| {
+        let kept = storm(kind, drive, 150 + round * 230, || service.kill())?;
         let start = Instant::now();
         ensure!(
             fs::read(drive.path("hello.txt")).is_err()
@@ -75,11 +91,7 @@ fn killed(kind: &str, round: u64) -> io::Result<()> {
         );
         ensure!(start.elapsed() < SOON, "the dead letter is slow");
         Ok(kept)
-    })();
-    let _ = service.kill();
-    service.wait()?;
-    let kept = result?;
-    ensure!(!file("clean").try_exists()?, "the session ended cleanly");
+    })?;
     recovered(
         kind,
         &format!("loss-{kind}-killed-{round}"),
@@ -96,6 +108,46 @@ fn killed(kind: &str, round: u64) -> io::Result<()> {
             "the dead letter is still there"
         );
     }
+    Ok(())
+}
+
+/// Applications that map files or run a program from the drive can outlive the
+/// service. Windows remembers such files after their last use, which would
+/// keep the driver loaded. This runs last, and the driver must then unload
+/// right away.
+fn outlived(kind: &str) -> io::Result<()> {
+    let ((), file) = killed(kind, |drive, service| {
+        let home = drive.path("outlived");
+        fs::create_dir(&home)?;
+        let map = |name: &str, write: bool| -> io::Result<Mapped> {
+            create(&home.join(name), &pattern(7, 65_536))?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(home.join(name))?;
+            Mapped::new(&file, 65_536, write)
+        };
+        let (clean, dirty) = (map("clean", false)?, map("dirty", true)?);
+        ensure!(clean.copy() == pattern(7, 65_536), "mapped contents");
+        dirty.put(100, b"never written back");
+        let path = home.join("whoami.exe");
+        fs::copy(r"C:\Windows\System32\whoami.exe", &path)?;
+        let mut program = Command::new(&path)
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()?;
+        let ended = service.kill().and_then(|()| service.wait());
+        program.kill()?;
+        program.wait()?;
+        ended?;
+        drop((clean, dirty));
+        Ok(())
+    })?;
+    fs::remove_file(file("img"))?;
+    fs::remove_file(file("ready"))?;
+    delete_points()?;
+    // Closing any control handle lets go of the files of ended sessions.
+    drop(LabDevice::open()?);
+    println!("{kind}: mapped files and a program outlived the service");
     Ok(())
 }
 
@@ -264,6 +316,18 @@ fn storm(
                 .metadata()?;
         }
     };
+    // The driver has to load mapped pages in the middle of each write, which
+    // then fails at any point.
+    let unloaded = || -> io::Result<()> {
+        let path = home.join("unloaded");
+        create(&path, &pattern(8, 262_144))?;
+        for n in 9.. {
+            let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let _view = Mapped::new(&file, 262_144, true)?;
+            file.seek_write(&pattern(n, 200_000), 1000)?;
+        }
+        Ok(())
+    };
     thread::scope(|scope| {
         let timed = |job: &(dyn Fn() -> io::Result<()> + Sync)| {
             let error = job().expect_err("the job only ends with an error");
@@ -275,6 +339,7 @@ fn storm(
             scope.spawn(move || timed(&|| copies(0))),
             scope.spawn(move || timed(&|| copies(1))),
             scope.spawn(move || timed(&lists)),
+            scope.spawn(move || timed(&unloaded)),
         ];
         thread::sleep(Duration::from_millis(delay));
         view.put(100, b"never written back");

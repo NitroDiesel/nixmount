@@ -97,7 +97,7 @@ pub unsafe fn init() {
 #[cfg(feature = "lab")]
 use exchange::*;
 #[cfg(feature = "lab")]
-pub(crate) use exchange::{begin_open, console_writer, end_open, rpc, Permit};
+pub(crate) use exchange::{begin_open, console_writer, end_open, live_session, rpc, Permit};
 
 #[cfg(feature = "lab")]
 mod exchange {
@@ -218,7 +218,7 @@ mod exchange {
     /// answering meanwhile: closing idle mappings can write their last pages.
     pub(super) fn quiesce(owner: usize, id: &[u8]) -> NTSTATUS {
         match QUEUE.with(|q| q.owned(owner, id)) {
-            Ok(session) => crate::view::close_idle(session),
+            Ok(session) => crate::view::close_idle(|s| s == session),
             Err(e) => return e,
         }
         QUEUE.with(|q| match q.owned(owner, id) {
@@ -240,6 +240,11 @@ mod exchange {
             q.view.opens += 1;
             Some((q.view.session, q.view.writable))
         })
+    }
+
+    /// Zero without one.
+    pub(crate) fn live_session() -> u64 {
+        QUEUE.with(|q| q.view.session)
     }
 
     pub(crate) fn end_open(session: u64) {
@@ -356,6 +361,9 @@ mod exchange {
     }
 }
 
+/// A control handle was closed. Without its service nothing else would let go
+/// of files that Windows still remembers, and they keep the driver loaded.
+/// Closing any later control handle does it for programs that outlived theirs.
 pub fn cleanup(file: usize) {
     QUEUE.with(|q| {
         #[cfg(feature = "lab")]
@@ -364,6 +372,11 @@ pub fn cleanup(file: usize) {
         }
         q.broker.cleanup(file);
     });
+    #[cfg(feature = "lab")]
+    {
+        let live = live_session();
+        crate::view::close_idle(|session| session != live);
+    }
 }
 
 pub fn supported(code: u32) -> bool {

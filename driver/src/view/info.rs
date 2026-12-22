@@ -419,7 +419,7 @@ impl Context<'_> {
             // The target may only be open because of pages left from an
             // earlier mapping.
             Err(STATUS_SHARING_VIOLATION) if op == Op::Replace => {
-                close_idle(self.fcb.session);
+                close_idle(|session| session == self.fcb.session);
                 self.rpc(op, to, name, &mut []).map(|_| ())
             }
             Err(e) => Err(e),

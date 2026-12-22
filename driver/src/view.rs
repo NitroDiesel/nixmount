@@ -9,7 +9,7 @@ mod info;
 mod open;
 pub(crate) use open::open_device;
 
-use crate::queue::{end_open, rpc, Locked};
+use crate::queue::{end_open, live_session, rpc, Locked};
 use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
@@ -246,13 +246,19 @@ impl Fcb {
     }
 
     /// Write out and drop everything Windows keeps for this file, as far as no
-    /// process still maps it. This can close file objects.
+    /// process still maps it. This can close file objects. Changes to a file
+    /// of an ended session have nowhere to go. They are discarded, or else
+    /// Windows would keep the file to try again.
     fn close_sections(&self) {
         // SAFETY: at PASSIVE_LEVEL without locks. The caller's reference keeps
         // the section pointers alive.
         unsafe {
             if self.mapped() {
-                CcFlushCache(self.sections(), ptr::null(), 0, ptr::null_mut());
+                if live_session() == self.session {
+                    CcFlushCache(self.sections(), ptr::null(), 0, ptr::null_mut());
+                } else {
+                    CcPurgeCacheSection(self.sections(), ptr::null(), 0, 0);
+                }
             }
             let image = ptr::read_volatile(&raw const self.sections.ImageSectionObject);
             if self.mapped() || !image.is_null() {
@@ -263,8 +269,9 @@ impl Fcb {
 }
 
 /// Files whose handles are all closed stay open while Windows remembers their
-/// mapped pages, for example after a program has exited.
-pub(crate) fn close_idle(session: u64) {
+/// mapped pages, for example after a program has exited. This lets go of them
+/// in the chosen sessions. The choice is made under a spin lock.
+pub(crate) fn close_idle(chosen: impl Fn(u64) -> bool) {
     let pass = FILES.with(|t| {
         t.pass = t.pass.wrapping_add(1);
         t.pass
@@ -277,7 +284,10 @@ pub(crate) fn close_idle(session: u64) {
                 // SAFETY: entries stay alive while the table is locked.
                 unsafe {
                     while !f.is_null() {
-                        if (*f).session == session && (*f).handles == 0 && (*f).pass != pass {
+                        // Not yet seen by this pass or a later one, which may
+                        // run at the same time.
+                        let unseen = ((*f).pass.wrapping_sub(pass) as i32) < 0;
+                        if chosen((*f).session) && (*f).handles == 0 && unseen {
                             (*f).pass = pass;
                             (*f).refs += 1;
                             return f;
