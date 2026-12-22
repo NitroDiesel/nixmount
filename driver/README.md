@@ -46,7 +46,8 @@ does not load the driver.
   ambiguous.
 - **[Files](src/view/data.rs).** The driver caches nothing. A mapped file has pages in
   Windows, which are written out before a read and updated by a write, so both ways
-  of access see the same data. Byte-range locks use the Windows lock package.
+  of access see the same data. A write of up to 16 MiB prepares them first, so it either
+  fails without a change or reaches both. Byte-range locks use the Windows lock package.
 - **[Volume](src/volume.rs).** The letter is registered with the Windows mount manager,
   so programs can run from it and final paths resolve. A letter left by a crashed
   service is replaced by the next session.
@@ -56,14 +57,17 @@ does not load the driver.
 The control device accepts only SYSTEM and administrators. Signed-in users can read
 the drive. SYSTEM and elevated administrators can write, and so can one desktop logon
 that the service names when it starts a session. The grant ends with that session or
-logon and never applies to a mount restored at boot. Programs in an app container or
-below medium integrity cannot write, even in a granted logon.
+logon and never applies to a mount restored at boot. Programs below medium integrity
+can only read, even in a granted logon. Programs in an app container, such as many
+Store apps, cannot open anything on the drive themselves: its access list has no entry
+for them, as on an ordinary data drive.
 
 [The driver](src/view/open.rs) decides on every right when a handle is opened, because
 Windows does not ask again afterwards. A request for "everything allowed" gets only
-what the user could have asked for by name. Nobody can change the security of the
-drive device itself, administrators included. An open without a file name is refused
-if it asks for such rights.
+what the user could have asked for by name, and leaves out writing to a read-only file
+or a running program. Nobody can change the security of the drive device itself,
+administrators included. An open without a file name is refused if it asks for such
+rights.
 
 **File permissions are not supported.** Linux modes are not enforced, and every file
 reports the same access. A tool that tightens permissions on the drive gets no error
@@ -91,7 +95,7 @@ Everything except the first two commands refuses to run without the marker
 | `--pressure-checks`, `--disk-checks` | Full disks and 32 MiB transfers, in memory and on a disk |
 | `--namespace-checks`, `--shell-checks` | Rename, replace, delete, Windows Shell file operations |
 | `--windows-checks` | Linux names, long paths, locks, mapped files, programs, atomic saves, parallel transfers |
-| `--loss-checks` | Killing the service or detaching the disk during saves and copies |
+| `--loss-checks` | Killing the service, detaching the disk or failing the image during saves and copies, unloading afterwards |
 
 Each writable check changes a fresh image through the letter, detaches it, mounts it
 again and compares every file. If `C:\NixMount-Lab\capture` exists, images are kept
@@ -119,7 +123,8 @@ Each generation is a new copy of the previous image and requires its clean dismo
 A dismount is refused while files are open. Never use this controller for personal data.
 
 As the unelevated desktop user, run [`access-check.ps1`](access-check.ps1) for the
-rights each handle really gets, [`desktop-check.ps1`](desktop-check.ps1),
+rights each handle really gets (and once elevated, with `-Elevated`, for the drive
+device), [`desktop-check.ps1`](desktop-check.ps1),
 [`apps-check.ps1`](apps-check.ps1) for Command Prompt, PowerShell, Robocopy, tar and
 scripts, [`explorer-transfer.ps1`](explorer-transfer.md) for File Explorer and
 [`sevenzip-check.ps1`](sevenzip-check.ps1) for 7-Zip. The
@@ -135,8 +140,8 @@ they left.
   enabled.
 - After a restart, both filesystems were back on their letter with the saved file before
   anyone had signed in.
-- Ten images whose service was killed or whose disk was detached were replayed by the
-  Linux kernel. Every file that had been flushed was intact, and `e2fsck` and
+- Twelve images whose service was killed, whose disk was detached or which failed
+  themselves were replayed by the Linux kernel. Every file that had been flushed was intact, and `e2fsck` and
   `btrfs check` found no errors. Interrupted requests failed within 0.3 seconds.
 - Writing 32 MiB to Btrfs in 4 MiB calls, flushing each one, took a median of 351 ms
   (91 MiB/s) over six runs. This measures the guest, filesystem and virtual disk
@@ -151,6 +156,8 @@ they left.
   notifications, hard link creation or opens by file ID.
 - A rename cannot replace a directory or a file that is still open. Moves between
   Btrfs subvolumes are refused, so applications have to copy instead.
+- A single write of more than 16 MiB is applied in parts of that size. If it fails, the
+  parts before that stay.
 - An acknowledged write still needs a successful flush to survive a crash.
 - If the service is lost, changes made through a mapping and not yet flushed are lost.
 - **Unloading.** A program that still maps a file, runs from the drive or holds a handle

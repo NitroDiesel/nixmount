@@ -23,7 +23,8 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
   or in new files under `C:\NixMount-Lab`. The control device accepts only SYSTEM
   and administrators. Signed-in users can read the lab drive. Writing takes elevation or
   a [grant for one desktop logon](../driver/README.md#who-may-do-what), and never works
-  from an app container or below medium integrity. File permissions have no effect.
+  below medium integrity. Programs in an app container cannot even read it. File
+  permissions have no effect.
   The guest marker guards against running a test by mistake. It does not prove
   isolation or protect against another administrator. Use an offline VM with
   no disk passthrough and no other clients.
