@@ -234,9 +234,15 @@ pub unsafe extern "system" fn DriverEntry(
             }
             let mut volume = ptr::null_mut();
             RtlInitUnicodeString(&mut name, w!("\\Device\\NixMountLabView"));
-            // A filtered desktop token may browse disposable fixture files.
-            // Control and write access stay restricted to SYSTEM and admins.
-            RtlInitUnicodeString(&mut acl, w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)"));
+            // Only the fixture view accepts desktop requests, including DELETE
+            // and CopyFile's WRITE_DAC, but not WRITE_OWNER. The create path
+            // enforces the binding's logon policy and never grants security
+            // rights on the device itself. Security changes on its files are
+            // denied. Control stays SY/BA only.
+            RtlInitUnicodeString(
+                &mut acl,
+                w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1701ff;;;IU)"),
+            );
             let view_class = GUID::from_u128(0x6746e660_a17f_4cdc_a053_71f54c529a81);
             let status = WdmlibIoCreateDeviceSecure(
                 driver,

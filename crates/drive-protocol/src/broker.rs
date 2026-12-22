@@ -28,6 +28,37 @@ pub const LAB_WAIT: u32 = ioctl(0x809);
 /// Refuse a busy view or seal it against new opens. Owner and session scoped.
 /// The binding stays reserved until the worker has detached and sent CANCEL.
 pub const LAB_QUIESCE: u32 = ioctl(0x80a);
+/// Privileged lab worker grants one desktop logon access for this bind only.
+pub const LAB_BIND_CONSOLE_WRITE: u32 = ioctl(0x80b);
+
+/// The login identifier is a Windows authentication LUID, never a reusable
+/// terminal session number. Exclude reserved local service/system identities.
+pub fn console_writer(input: &[u8]) -> Option<u64> {
+    let bytes = input.strip_prefix(&VERSION.to_le_bytes())?;
+    let id = u64::from_le_bytes(bytes.try_into().ok()?);
+    (id > 0x3ff).then_some(id)
+}
+
+#[test]
+fn console_grant_requires_exact_version_and_logon() {
+    let mut bytes = [0; 10];
+    bytes[..2].copy_from_slice(&VERSION.to_le_bytes());
+    for id in [0u64, 0x3e5, 0x3e6, 0x3e7] {
+        bytes[2..].copy_from_slice(&id.to_le_bytes());
+        assert_eq!(console_writer(&bytes), None);
+    }
+    let id = 0x1234_5678_90ab_cdefu64;
+    bytes[2..].copy_from_slice(&id.to_le_bytes());
+    assert_eq!(console_writer(&bytes), Some(id));
+    for n in 0..10 {
+        assert_eq!(console_writer(&bytes[..n]), None);
+    }
+    let mut long = [0; 11];
+    long[..10].copy_from_slice(&bytes);
+    assert_eq!(console_writer(&long), None);
+    bytes[0] ^= 1;
+    assert_eq!(console_writer(&bytes), None);
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

@@ -608,10 +608,15 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
                 rights: (*sc).DesiredAccess,
                 share: (*args).share as u32,
             };
+            // An empty name opens the device itself. The I/O manager applies
+            // a security change on that handle directly to the device object
+            // and never sends IRP_MJ_SET_SECURITY. Only administrators may
+            // hold such a handle, whatever the desktop grant allows.
+            let device_security = path.is_empty() && access.rights & open::SECURITY_RIGHTS != 0;
             // A create disposition can change the namespace even when the
             // resulting handle requests only read access (CreateDirectory).
             // Check the effective subject captured for this specific open.
-            if access.mutating(opts) {
+            if access.mutating(opts) || device_security {
                 let state = (*sc).AccessState;
                 if state.is_null() {
                     return Err(STATUS_ACCESS_DENIED);
@@ -627,8 +632,22 @@ unsafe fn process(session: u64, irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Re
                     }
                     subject.ClientToken
                 };
-                if token.is_null() || !SeTokenIsAdmin(token) || SeTokenIsRestricted(token) {
+                if token.is_null() || SeTokenIsRestricted(token) {
                     return Err(STATUS_ACCESS_DENIED);
+                }
+                if !SeTokenIsAdmin(token) {
+                    if device_security {
+                        return Err(STATUS_ACCESS_DENIED);
+                    }
+                    let mut id = LUID::default();
+                    if SeQueryAuthenticationIdToken(token, &mut id) != STATUS_SUCCESS
+                        || !crate::queue::console_writer(
+                            session,
+                            ((id.HighPart as u64) << 32) | u64::from(id.LowPart),
+                        )
+                    {
+                        return Err(STATUS_ACCESS_DENIED);
+                    }
                 }
             }
             let target_dir = (*sp).Flags as u32 & SL_OPEN_TARGET_DIRECTORY != 0;

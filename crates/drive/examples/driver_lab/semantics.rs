@@ -28,6 +28,7 @@ pub(super) fn run(fs: Box<dyn fscore::Filesystem>) -> io::Result<usize> {
         fs,
         true,
         None,
+        None,
         move |frame| {
             let req = Request::decode(frame).unwrap();
             if first && req.op == Op::Flush {

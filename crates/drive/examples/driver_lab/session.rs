@@ -98,9 +98,54 @@ impl<'a> Profile<'a> {
     }
 }
 
+/// Query the console as SYSTEM. Never accept a caller-supplied logon ID or
+/// infer authority from a process name or a reusable desktop session number.
+fn console_logon() -> io::Result<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TokenStatistics, TOKEN_STATISTICS},
+        System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+    };
+    // SAFETY: WTS returns an owned handle on success. The query uses the exact
+    // output type for TokenStatistics and finishes before the handle is closed.
+    unsafe {
+        let session = WTSGetActiveConsoleSessionId();
+        ensure!(session != 0 && session != u32::MAX, "no console session");
+        let mut raw = std::ptr::null_mut();
+        if WTSQueryUserToken(session, &mut raw) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle::from_raw_handle(raw);
+        let mut stats = TOKEN_STATISTICS::default();
+        let size = std::mem::size_of_val(&stats) as u32;
+        let mut returned = 0;
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenStatistics,
+            (&raw mut stats).cast(),
+            size,
+            &mut returned,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        ensure!(
+            returned == size && WTSGetActiveConsoleSessionId() == session,
+            "console changed"
+        );
+        let id = stats.AuthenticationId;
+        Ok(((id.HighPart as u64) << 32) | u64::from(id.LowPart))
+    }
+}
+
 pub(super) fn run(args: &[String]) -> io::Result<()> {
+    let (args, grant) = match args {
+        [profile @ .., flag] if flag == "--console-write" => (profile, true),
+        _ => (args, false),
+    };
     let p = Profile::parse(args)?;
     write::marker()?;
+    let writer = grant.then(console_logon).transpose()?;
     let dir = fs::symlink_metadata(r"C:\NixMount-Lab")?;
     ensure!(
         dir.is_dir() && dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
@@ -128,6 +173,7 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
         fs,
         true,
         Some(p.letter),
+        writer,
         |_| {},
         |drive, control, stopped| {
             write::guard(drive, "session start")?;

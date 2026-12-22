@@ -7,10 +7,10 @@ keys. Neither WinFsp nor WinBtrfs participates in this design.
 **Development only.** The normal driver creates a restricted control device and
 reports zero mount and write capabilities. The separate lab build also exposes
 a file namespace for testing Windows requests against a service. It is read-only
-unless the service binds with a distinct write opt-in. Interactive users have
-read access to the lab view. Writes and control require SYSTEM or an elevated
-administrator. Neither driver opens
-physical disks. Both are excluded from installation and release.
+unless the service binds with a distinct write opt-in. Interactive users can
+read the lab view. Writes require SYSTEM, an elevated administrator or the one
+desktop logon named by an explicit console grant. Control always requires
+SYSTEM or an administrator. Neither driver opens physical disks. Both are excluded from installation and release.
 
 ## Build and inspect
 
@@ -213,6 +213,20 @@ image against its clean SHA-256 record and copies it into a new, exclusively
 created file. This costs one full image per run. The digest detects incomplete
 or changed copies and relies on the protected lab folder for authenticity.
 A missing clean record blocks automatic reuse. Preserve the image for diagnosis.
+
+By default the desktop user can only read. `-AllowConsoleWrite` with `Start`
+lets the console user's current logon write without elevation. The worker reads
+the logon's authentication ID itself and binds it with the session, so signing
+out, another user or a new mount ends the grant. It is never used for a mount
+restored at boot. The grant covers files only. A nameless open of the device
+cannot request security rights, because Windows would apply such a change to
+the device ACL without asking the driver.
+
+[`desktop-check.ps1`](desktop-check.ps1) tests both policies,
+[`explorer-transfer.ps1`](explorer-transfer.md) drives File Explorer and
+[`sevenzip-check.ps1`](sevenzip-check.ps1) the 7-Zip File Manager copy dialog,
+each in both directions and as the unelevated user. After one run of both, check
+the image in Linux with [`check-desktop.sh`](check-desktop.sh).
 
 `LAB_QUIESCE` checks the session owner and attempts to acquire the dispatch
 gate without waiting. An active request, an open handle or deferred cleanup

@@ -38,6 +38,7 @@ struct View {
     session: u64,
     sequence: u64,
     writable: bool,
+    console_writer: u64,
     sealed: bool,
 }
 
@@ -55,6 +56,7 @@ static QUEUE: Queue = Queue {
             session: 0,
             sequence: 0,
             writable: false,
+            console_writer: 0,
             sealed: false,
         },
         #[cfg(feature = "lab")]
@@ -76,7 +78,7 @@ pub unsafe fn init() {
 #[cfg(feature = "lab")]
 use exchange::*;
 #[cfg(feature = "lab")]
-pub(crate) use exchange::{files, rpc, serialized, writable};
+pub(crate) use exchange::{console_writer, files, rpc, serialized, writable};
 
 #[cfg(feature = "lab")]
 mod exchange {
@@ -233,6 +235,17 @@ mod exchange {
         locked(|q| q.view.session == session && q.view.writable)
     }
 
+    pub(crate) fn console_writer(session: u64, id: u64) -> bool {
+        locked(|q| {
+            session != 0
+                && q.view.session == session
+                && q.view.writable
+                && !q.view.sealed
+                && id != 0
+                && q.view.console_writer == id
+        })
+    }
+
     /// Called at PASSIVE_LEVEL. No spin lock, kernel pointer or IRP is handed
     /// to user mode. A timeout invalidates the entire service handle table.
     pub(crate) fn rpc(
@@ -360,6 +373,7 @@ pub fn supported(code: u32) -> bool {
                 | broker::LAB_TAKE
                 | broker::LAB_BIND
                 | broker::LAB_BIND_WRITE
+                | broker::LAB_BIND_CONSOLE_WRITE
                 | broker::LAB_WAIT
                 | broker::LAB_QUIESCE
         ))
@@ -404,9 +418,21 @@ pub unsafe fn control(
         if q.view.owner != 0 && matches!(code, broker::LAB_POST | broker::LAB_TAKE) {
             return (STATUS_ACCESS_DENIED, 0);
         }
+        // Save the logon before the buffered reply overwrites the input.
+        #[cfg(feature = "lab")]
+        let (bytes, writer) = if code == broker::LAB_BIND_CONSOLE_WRITE {
+            let Some(id) = broker::console_writer(bytes) else {
+                return (STATUS_INVALID_PARAMETER, 0);
+            };
+            (&bytes[..2], id)
+        } else {
+            (bytes, 0)
+        };
         let operation = match code {
             #[cfg(feature = "lab")]
-            broker::LAB_BIND | broker::LAB_BIND_WRITE => broker::CONNECT,
+            broker::LAB_BIND | broker::LAB_BIND_WRITE | broker::LAB_BIND_CONSOLE_WRITE => {
+                broker::CONNECT
+            }
             #[cfg(feature = "lab")]
             broker::LAB_WAIT => broker::FETCH,
             _ => code,
@@ -418,10 +444,11 @@ pub unsafe fn control(
                 let n = data.len();
                 #[cfg(feature = "lab")]
                 match code {
-                    broker::LAB_BIND | broker::LAB_BIND_WRITE => {
+                    broker::LAB_BIND | broker::LAB_BIND_WRITE | broker::LAB_BIND_CONSOLE_WRITE => {
                         clear_posted();
                         q.view.owner = file;
-                        q.view.writable = code == broker::LAB_BIND_WRITE;
+                        q.view.writable = code != broker::LAB_BIND;
+                        q.view.console_writer = writer;
                         q.view.session = unsafe { ptr::read_unaligned(buf.cast::<u64>()) };
                     }
                     broker::LAB_WAIT | broker::FETCH if q.view.owner == file => clear_posted(),

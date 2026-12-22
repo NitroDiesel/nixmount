@@ -9,7 +9,10 @@ use super::{fixture, LabDevice, Link, Refusal, FIXTURES};
 use fscore::Filesystem;
 use nixmount_drive::Session;
 use nixmount_protocol::{
-    broker::{ANSWER, CANCEL, FETCH, LAB_BIND, LAB_BIND_WRITE, LAB_QUIESCE, LAB_WAIT},
+    broker::{
+        ANSWER, CANCEL, FETCH, LAB_BIND, LAB_BIND_CONSOLE_WRITE, LAB_BIND_WRITE, LAB_QUIESCE,
+        LAB_WAIT,
+    },
     reply::FRAME,
     VERSION,
 };
@@ -169,7 +172,14 @@ pub(super) fn check(
     writable: bool,
     checks: impl FnOnce(&Mapping) -> io::Result<()>,
 ) -> io::Result<usize> {
-    managed(fs, writable, None, |_| {}, |drive, _, _| checks(drive))
+    managed(
+        fs,
+        writable,
+        None,
+        None,
+        |_| {},
+        |drive, _, _| checks(drive),
+    )
 }
 
 pub(super) struct Control {
@@ -217,6 +227,7 @@ pub(super) fn managed(
     fs: Box<dyn Filesystem>,
     writable: bool,
     preferred: Option<char>,
+    writer: Option<u64>,
     before_reply: impl FnMut(&[u8]) + Send,
     checks: impl FnOnce(&Mapping, &mut Control, &AtomicBool) -> io::Result<()>,
 ) -> io::Result<usize> {
@@ -225,7 +236,7 @@ pub(super) fn managed(
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let _finished = Stop(&stop);
-            serve(fs, writable, &stop, bound, before_reply)
+            serve(fs, writable, writer, &stop, bound, before_reply)
         });
         let checks = (|| {
             let _stop = Stop(&stop);
@@ -256,6 +267,7 @@ pub(super) fn managed(
 fn serve(
     fs: Box<dyn Filesystem>,
     writable: bool,
+    writer: Option<u64>,
     stop: &AtomicBool,
     bound: mpsc::Sender<io::Result<Control>>,
     mut before_reply: impl FnMut(&[u8]),
@@ -268,8 +280,18 @@ fn serve(
             )));
         }
         let mut link = LabDevice::open()?;
-        let code = if writable { LAB_BIND_WRITE } else { LAB_BIND };
-        let id = link.call(code, &VERSION.to_le_bytes())?;
+        let id = if let Some(logon) = writer {
+            if !writable {
+                return Err(io::Error::other("desktop grant requires writable engine"));
+            }
+            let mut payload = [0; 10];
+            payload[..2].copy_from_slice(&VERSION.to_le_bytes());
+            payload[2..].copy_from_slice(&logon.to_le_bytes());
+            link.call(LAB_BIND_CONSOLE_WRITE, &payload)?
+        } else {
+            let code = if writable { LAB_BIND_WRITE } else { LAB_BIND };
+            link.call(code, &VERSION.to_le_bytes())?
+        };
         let session = u64::from_le_bytes(
             id.as_slice()
                 .try_into()

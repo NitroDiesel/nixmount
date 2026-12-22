@@ -7,9 +7,13 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{32}$')][string]$Id,
     [Parameter(Mandatory)][uint32]$Generation,
     [ValidatePattern('^[M-Z]$')][string]$Letter = 'Z',
-    [string]$ClientHash, [string]$DriverHash
+    [string]$ClientHash, [string]$DriverHash,
+    [switch]$AllowConsoleWrite
 )
 $ErrorActionPreference = 'Stop'
+if ($AllowConsoleWrite -and $Action -notin 'Start','Serve') {
+    throw 'Console writes require an explicit live Start and cannot be scheduled for boot'
+}
 $root = 'C:\NixMount-Lab'
 $scriptPath = "$root\session-lab.ps1"
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -72,13 +76,16 @@ if ($Action -eq 'Serve') {
     if (!$identity.IsSystem -or (Get-FileHash $client).Hash -ne $ClientHash -or
         (Get-FileHash $sys).Hash -ne $DriverHash) { throw 'Run identity or lab binaries changed' }
     if ((Get-Service NixMountLab).Status -eq 'Stopped') { Start-Service NixMountLab }
-    & $client --lab-session $Kind $Letter $Id $Generation *> "$root\$name.log"
+    $options = @()
+    if ($AllowConsoleWrite) { $options += '--console-write' }
+    & $client --lab-session $Kind $Letter $Id $Generation @options *> "$root\$name.log"
     exit $LASTEXITCODE
 }
 if ($Generation -gt 0 -and !(Test-Path "mount-$Id-$Kind-$Letter-$($Generation-1).clean")) {
     throw 'A clean predecessor is required'
 }
 $arguments += " -ClientHash $((Get-FileHash $client).Hash) -DriverHash $((Get-FileHash $sys).Hash)"
+if ($AllowConsoleWrite) { $arguments += ' -AllowConsoleWrite' }
 $parameters = @{
     TaskName = $name
     TaskPath = '\'

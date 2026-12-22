@@ -21,6 +21,9 @@ const _: () = {
     assert!(offset_of!(CreateArgs, ea_len) == 24);
 };
 
+/// Includes ACCESS_SYSTEM_SECURITY, which guards the audit list.
+pub(super) const SECURITY_RIGHTS: u32 = WRITE_DAC | WRITE_OWNER | 0x0100_0000;
+
 #[derive(Clone, Copy)]
 pub(super) struct Access {
     pub rights: u32,
