@@ -142,8 +142,18 @@ impl Fs {
         }
     }
 
-    fn dir_blocks(&self, raw: &[u8]) -> u64 {
-        raw.size().div_ceil(self.g.bs as u64)
+    /// The most blocks a directory can have. Linux stops at 2 GiB without `large_dir`. A size
+    /// beyond it is made up, and going through that many blocks would never end.
+    fn max_dir_blocks(&self) -> u64 {
+        (2 << 30) / self.g.bs as u64 * if self.g.large_dir { 32 } else { 1 }
+    }
+
+    fn dir_blocks(&self, raw: &[u8]) -> Result<u64> {
+        let n = raw.size().div_ceil(self.g.bs as u64);
+        if n > self.max_dir_blocks() {
+            return corrupt("directory larger than any can be");
+        }
+        Ok(n)
     }
 
     fn is_inline(&self, raw: &[u8]) -> bool {
@@ -206,7 +216,7 @@ impl Fs {
     }
 
     fn dir_scan(&self, dir: u32, raw: &[u8], f: &mut dyn FnMut(Ent) -> bool) -> Result<()> {
-        for lblk in 0..self.dir_blocks(raw) {
+        for lblk in 0..self.dir_blocks(raw)? {
             let p = self.dir_phys(dir, raw, lblk)?;
             let b = self.block(p)?;
             let end = self.scan_end(raw, lblk, &b);
@@ -242,8 +252,15 @@ impl Fs {
             });
         }
         let bs = self.g.bs as u64;
-        for lblk in cookie / bs..self.dir_blocks(raw) {
-            let Some(p) = self.map(dir, raw, lblk)?.phys else { continue };
+        let (mut next_blk, blocks) = (cookie / bs, self.dir_blocks(raw)?);
+        while next_blk < blocks {
+            let lblk = next_blk;
+            let run = self.map(dir, raw, lblk)?;
+            let Some(p) = run.phys else {
+                next_blk = lblk.saturating_add(run.len);
+                continue;
+            };
+            next_blk += 1;
             let b = self.block(p)?;
             let end = self.scan_end(raw, lblk, &b);
             let base = lblk * bs;
@@ -322,7 +339,7 @@ impl Fs {
             }
             nodes.push(DxNode { lblk, base, idx: i });
             let child = cur.u32_at(base + i * 8 + 4);
-            if child == 0 || child as u64 >= self.dir_blocks(raw) {
+            if child == 0 || child as u64 >= self.dir_blocks(raw)? {
                 return corrupt("htree child outside directory");
             }
             if level == levels {
@@ -365,7 +382,7 @@ impl Fs {
             return self.dx_add(dir, raw, name, ino, ft);
         }
         let gen = raw.generation();
-        let blocks = self.dir_blocks(raw);
+        let blocks = self.dir_blocks(raw)?;
         for lblk in 0..blocks {
             let p = self.dir_phys(dir, raw, lblk)?;
             let b = self.block(p)?;
@@ -392,7 +409,10 @@ impl Fs {
 
     /// Adds a block to a directory, formatted as one empty record.
     fn dir_grow(&mut self, dir: u32, raw: &mut [u8]) -> Result<(u32, u64)> {
-        let lblk = self.dir_blocks(raw);
+        let lblk = self.dir_blocks(raw)?;
+        if lblk >= self.max_dir_blocks() {
+            return Err(FsError::NoSpace);
+        }
         let p = self.alloc_file_block(dir, raw, lblk)?;
         let mut b = vec![0u8; self.g.bs];
         put_rec_len(&mut b, 0, self.usable());
@@ -623,7 +643,7 @@ impl Fs {
             return Err(FsError::ReadOnly);
         }
         let gen = raw.generation();
-        for lblk in 0..self.dir_blocks(raw) {
+        for lblk in 0..self.dir_blocks(raw)? {
             let p = self.dir_phys(dir, raw, lblk)?;
             let b = self.block(p)?;
             let end = self.scan_end(raw, lblk, &b);
@@ -695,8 +715,15 @@ impl Fs {
             return Ok(());
         }
         let seed = self.inode_seed(dir, raw.generation());
-        for lblk in 0..self.dir_blocks(raw) {
-            let Some(p) = self.map(dir, raw, lblk)?.phys else { continue };
+        let (mut next_blk, blocks) = (0, self.dir_blocks(raw)?);
+        while next_blk < blocks {
+            let lblk = next_blk;
+            let run = self.map(dir, raw, lblk)?;
+            let Some(p) = run.phys else {
+                next_blk = lblk.saturating_add(run.len);
+                continue;
+            };
+            next_blk += 1;
             let b = self.block(p)?;
             let t = b.len() - TAIL;
             let expected = if let Some(base) = self.index_base(raw, lblk, &b) {
@@ -721,7 +748,7 @@ fn linux_htree_root_can_retain_a_leaf_tail_marker() -> Result<()> {
     let dir = crate::ROOT_INO;
     let mut raw = f.inode(dir)?;
     assert!(f.g.metadata_csum && f.g.dir_index);
-    assert_eq!(f.dir_blocks(&raw), 1);
+    assert_eq!(f.dir_blocks(&raw)?, 1);
     f.make_indexed(dir, &mut raw)?;
     let p = f.dir_phys(dir, &raw, 0)?;
     let t = f.g.bs - TAIL;

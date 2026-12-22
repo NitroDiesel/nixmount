@@ -4,6 +4,7 @@ use crate::extent::Run;
 use crate::inode::I_BLOCK;
 use crate::{corrupt, Fs, Result};
 use fscore::{Le, LeMut};
+use std::collections::HashSet;
 
 impl Fs {
     /// Splits a logical block into the pointer path that reaches it.
@@ -27,28 +28,31 @@ impl Fs {
         corrupt("file offset is beyond the indirect map limit")
     }
 
-    fn ind_get(&self, raw: &[u8], lblk: u64) -> Result<u64> {
+    /// The block behind `lblk`, or 0 for a hole, and for how many blocks that answer holds at
+    /// least. A missing map block is a hole as long as everything it would have mapped.
+    fn ind_get(&self, raw: &[u8], lblk: u64) -> Result<(u64, u64)> {
         let (slot, path) = self.ind_path(lblk)?;
         let mut cur = raw.u32_at(I_BLOCK + slot * 4) as u64;
-        for i in path {
+        for (k, i) in path.iter().enumerate() {
             if cur == 0 {
-                return Ok(0);
+                let p = (self.g.bs / 4) as u64;
+                let (all, before) = path[k..].iter().fold((1, 0), |(all, before), i| (all * p, before * p + *i as u64));
+                return Ok((0, all - before));
             }
             cur = self.block(cur)?.u32_at(i * 4) as u64;
         }
-        Ok(cur)
+        Ok((cur, 1))
     }
 
     /// Finds what backs `lblk`, coalescing physically adjacent blocks into a run.
     pub fn ind_map(&self, raw: &[u8], lblk: u64) -> Result<Run> {
-        let first = self.ind_get(raw, lblk)?;
-        let mut len = 1;
+        let (first, mut len) = self.ind_get(raw, lblk)?;
         while len < 256 {
-            let n = self.ind_get(raw, lblk + len).unwrap_or(0);
+            let (n, more) = self.ind_get(raw, lblk + len).unwrap_or((0, 1));
             if (first == 0) != (n == 0) || (first != 0 && n != first + len) {
                 break;
             }
-            len += 1;
+            len += more;
         }
         Ok(Run { phys: (first != 0).then_some(first), len, unwritten: false })
     }
@@ -101,11 +105,12 @@ impl Fs {
                 }
             }
         }
+        let mut seen = HashSet::new();
         // Each subtree covers `span` logical blocks starting at `base`.
         let levels = [(12usize, 1u32, 12u64), (13, 2, 12 + p), (14, 3, 12 + p + p * p)];
         for (slot, level, base) in levels {
             let root = raw.u32_at(I_BLOCK + slot * 4) as u64;
-            if root != 0 && self.ind_free_tree(root, level, base, from, &mut freed)? {
+            if root != 0 && self.ind_free_tree(root, level, base, from, &mut freed, &mut seen)? {
                 raw.put_u32(I_BLOCK + slot * 4, 0);
             }
         }
@@ -113,8 +118,20 @@ impl Fs {
         Ok(freed)
     }
 
-    /// Returns true when `n` became empty and was released.
-    fn ind_free_tree(&mut self, n: u64, level: u32, base: u64, from: u64, freed: &mut u64) -> Result<bool> {
+    /// Returns true when `n` became empty and was released. `seen` has the map blocks met so far:
+    /// a crafted map that repeats one can stand for more blocks than anybody could wait for.
+    fn ind_free_tree(
+        &mut self,
+        n: u64,
+        level: u32,
+        base: u64,
+        from: u64,
+        freed: &mut u64,
+        seen: &mut HashSet<u64>,
+    ) -> Result<bool> {
+        if !seen.insert(n) {
+            return corrupt(format!("block {n} is in one file's block map twice"));
+        }
         let p = (self.g.bs / 4) as u64;
         let span = p.pow(level - 1);
         let mut empty = true;
@@ -133,7 +150,7 @@ impl Fs {
                     false
                 }
             } else if start + span > from {
-                self.ind_free_tree(child, level - 1, start, from, freed)?
+                self.ind_free_tree(child, level - 1, start, from, freed, seen)?
             } else {
                 false
             };

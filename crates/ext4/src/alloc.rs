@@ -4,6 +4,8 @@ use fscore::{crc32c_raw, FsError, Le, LeMut};
 
 pub const BG_INODE_UNINIT: u16 = 1;
 pub const BG_BLOCK_UNINIT: u16 = 2;
+/// How many separate pieces of free space a transaction can hold back until its commit.
+const MAX_PENDING: usize = 1 << 23;
 
 /// CRC-16 (reflected 0x8005) used by the older `uninit_bg` group checksum.
 pub fn crc16(mut crc: u16, data: &[u8]) -> u16 {
@@ -337,7 +339,17 @@ impl Fs {
                 }
             }
         }
-        self.pending_free.push((start, len));
+        // What this operation frees in a row counts as one piece, up to the length of an extent.
+        // Earlier pieces are part of what a failure goes back to.
+        let kept = self.undo.as_ref().map_or(0, |u| u.pending);
+        let count = self.pending_free.len();
+        match self.pending_free.last_mut() {
+            Some(p) if count > kept && p.0 + p.1 as u64 == start && p.1.saturating_add(len) <= crate::extent::MAX_LEN => p.1 += len,
+            _ if count >= MAX_PENDING => {
+                return Err(FsError::Unsupported("the file is in too many pieces to delete at once".into()))
+            }
+            _ => self.pending_free.push((start, len)),
+        }
         Ok(())
     }
 

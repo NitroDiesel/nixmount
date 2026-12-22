@@ -24,6 +24,67 @@ impl Rng {
     }
 }
 
+/// A device of any size that is all zeroes except where something was put, as a sparse image file
+/// is. It counts reads, so a test can tell work that has an end from work that doesn't.
+pub struct SparseDev {
+    len: u64,
+    pages: Mutex<BTreeMap<u64, Box<[u8; 4096]>>>,
+    pub reads: std::sync::atomic::AtomicU64,
+}
+
+impl SparseDev {
+    pub fn new(len: u64) -> SparseDev {
+        SparseDev { len, pages: Mutex::default(), reads: Default::default() }
+    }
+
+    pub fn put(&self, off: u64, data: &[u8]) {
+        self.write_at(off, data).unwrap();
+    }
+
+    /// Calls `f` with each piece of the range that lies in one page, as (page, start, range of the buffer).
+    fn pieces(&self, off: u64, len: usize, mut f: impl FnMut(u64, usize, std::ops::Range<usize>)) -> Result<()> {
+        if off.checked_add(len as u64).is_none_or(|end| end > self.len) {
+            return Err(FsError::Corrupt("access past end of device".into()));
+        }
+        let mut done = 0;
+        while done < len {
+            let at = off + done as u64;
+            let start = (at % 4096) as usize;
+            let n = (4096 - start).min(len - done);
+            f(at / 4096, start, done..done + n);
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+impl BlockDev for SparseDev {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pages = self.pages.lock().unwrap();
+        self.pieces(off, buf.len(), |page, start, part| {
+            let n = part.len();
+            match pages.get(&page) {
+                Some(p) => buf[part].copy_from_slice(&p[start..start + n]),
+                None => buf[part].fill(0),
+            }
+        })
+    }
+    fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
+        let mut pages = self.pages.lock().unwrap();
+        self.pieces(off, data.len(), |page, start, part| {
+            let n = part.len();
+            pages.entry(page).or_insert_with(|| Box::new([0; 4096]))[start..start + n].copy_from_slice(&data[part]);
+        })
+    }
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     File(Vec<u8>),

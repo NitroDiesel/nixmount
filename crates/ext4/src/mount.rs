@@ -5,11 +5,14 @@ use crate::journal::Journal;
 use crate::{corrupt, Fs, Geo, Shared};
 use fscore::cache::BlockCache;
 use fscore::{crc32c_raw, fmt_uuid, BlockDev, FsError, Le, LeMut, MountOpts, Result, Time, VolumeInfo};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 const SB_OFFSET: u64 = 1024;
 const MAGIC: u16 = 0xEF53;
+/// The most memory the group descriptors may take, which they do for as long as the volume is
+/// mounted. It is enough for 128 TiB in blocks of 4 KiB.
+const MAX_DESCRIPTORS: u64 = 64 << 20;
 
 const COMPAT_HAS_JOURNAL: u32 = 0x4;
 const COMPAT_DIR_INDEX: u32 = 0x20;
@@ -163,6 +166,13 @@ fn parse_geo(sb: &[u8], dev_len: u64) -> Result<Geo> {
     if bpg == 0 || ipg == 0 || blocks <= first_data || first_data != (bs == 1024) as u64 {
         return corrupt("bad block group geometry");
     }
+    // A cluster is a power of two of blocks, and as many of them make a group as fit its bitmap.
+    if bigalloc {
+        let ratio = sb.u32_at(0x1C).checked_sub(log).filter(|r| *r <= 20);
+        if cpg == 0 || ratio.is_none_or(|r| (cpg as u64) << r != bpg as u64) {
+            return corrupt("bad cluster geometry");
+        }
+    }
     if cpg as usize > bs * 8 || ipg as usize > bs * 8 || (!bigalloc && bpg as usize > bs * 8) {
         return corrupt("block group larger than its bitmap");
     }
@@ -172,17 +182,23 @@ fn parse_geo(sb: &[u8], dev_len: u64) -> Result<Geo> {
     if isize < 128 || isize > bs || !isize.is_power_of_two() || first_ino < 3 || first_ino > inodes {
         return corrupt("bad inode geometry");
     }
+    if (ipg as usize) < bs / isize {
+        return corrupt("block group with too few inodes");
+    }
     let desc_size = if is_64bit { (sb.u16_at(0xFE) as usize).max(64) } else { 32 };
     if desc_size > bs.min(1024) || !desc_size.is_power_of_two() {
         return corrupt("bad group descriptor size");
     }
     let groups = (blocks - first_data).div_ceil(bpg as u64);
-    if groups > u32::MAX as u64 / 2 || groups.saturating_mul(ipg as u64) < inodes as u64 {
+    if groups > u32::MAX as u64 / 2 || groups.saturating_mul(ipg as u64) != inodes as u64 {
         return corrupt("group count disagrees with inode count");
     }
     let gd_bytes = groups * desc_size as u64;
     if gd_bytes > dev_len {
         return corrupt("group descriptors exceed the device");
+    }
+    if gd_bytes > MAX_DESCRIPTORS {
+        return Err(FsError::Unsupported("volumes with this many block groups aren't supported".into()));
     }
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&sb[0x68..0x78]);
@@ -284,7 +300,7 @@ impl Ext4 {
         let mut fs = Fs {
             cache,
             sb,
-            gds: vec![0; groups as usize * desc_size],
+            gds: fscore::zeroed(groups as usize * desc_size)?,
             dirty: HashMap::new(),
             overlay: HashMap::new(),
             pending_free: vec![],
@@ -312,7 +328,8 @@ impl Ext4 {
                 // Validate the recovered view before the first write, including
                 // clearing the journal. A veto must leave the source untouched.
                 let mut replay = fs.scan_journal(&j)?;
-                fs.overlay = replay.blocks;
+                fs.overlay = std::mem::take(&mut replay.blocks);
+                fs.cache.clear();
                 fs.reload_superblock()?;
                 for why in write_blockers(&fs.sb) {
                     if !reasons.contains(&why) {
@@ -382,7 +399,8 @@ impl Fs {
     /// Re-reads superblock and descriptors after journal recovery changed them.
     fn reload_superblock(&mut self) -> Result<()> {
         let (blk, off) = self.sb_location();
-        if let Some(b) = self.overlay.get(&blk) {
+        if self.overlay.contains_key(&blk) {
+            let b = self.block(blk)?;
             let sb = &b[off..off + 1024];
             if self.g.metadata_csum && sb.u32_at(0x3FC) != sb_csum(sb) {
                 return corrupt("recovered superblock failed its checksum");
@@ -447,10 +465,9 @@ impl Fs {
     /// Finishes deletions that a crash interrupted.
     fn process_orphans(&mut self) -> Result<()> {
         let mut ino = self.sb.u32_at(0xE8);
-        let mut steps = 0;
+        let mut seen = HashSet::new();
         while ino != 0 {
-            steps += 1;
-            if steps > self.g.inodes {
+            if !seen.insert(ino) {
                 return corrupt("orphan list has a cycle");
             }
             let mut raw = self.inode(ino)?;

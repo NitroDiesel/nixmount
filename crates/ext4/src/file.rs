@@ -52,7 +52,8 @@ impl Fs {
                             let offset = in_blk as usize + at;
                             let lo = offset % self.g.bs;
                             let len = (self.g.bs - lo).min(n - at);
-                            if let Some(block) = self.overlay.get(&(p + (offset / self.g.bs) as u64)) {
+                            if let Some(l) = self.overlay.get(&(p + (offset / self.g.bs) as u64)) {
+                                let block = self.logged(*l)?;
                                 dst[at..at + len].copy_from_slice(&block[lo..lo + len]);
                             }
                             at += len;
