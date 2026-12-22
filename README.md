@@ -8,17 +8,19 @@ Neither driver is required.
 
 **Writable Windows drive letters work in the lab and are not released.** While the
 [independent Rust driver](driver/README.md) runs, the desktop app mounts an ext4 or
-Btrfs image file as a real drive, without administrator rights. Writing is off until
-you allow it for that mount. This was tested in an isolated Windows 11 VM, with File
-Explorer, Command Prompt and other programs, and Linux verified the images afterwards.
+Btrfs volume as a real drive: a partition of a disk as administrator, or an image file
+without those rights. Writing is off until you allow it for that mount. This was tested
+in an isolated Windows 11 VM with virtual disks, using File Explorer, Command Prompt and
+other programs, and Linux verified the disks and images afterwards. No physical disk has
+been written to yet.
 
 **NixMount never installs or starts that driver.** It is only test-signed, so an
 ordinary PC cannot load it, and the app says so and offers what works without it.
-Physical disks and encrypted volumes have no writable drive letters.
+Encrypted volumes and volumes on several disks have no writable drive letters.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|
-| Native (default) | Experimental read-only drive letters using Windows ProjFS. With the lab driver, writable ones for image files | Browse, export, verify images and import a new file offline |
+| Native (default) | Experimental read-only drive letters using Windows ProjFS. With the lab driver, writable ones for partitions and image files | Browse, export, verify images and import a new file offline |
 | `nixmount-image` | None | Portable read-only image inspection, verification and export |
 
 **The native build contains no WinFsp driver or installer.** Its optional Explorer integration

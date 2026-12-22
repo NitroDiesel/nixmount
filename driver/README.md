@@ -7,8 +7,8 @@ translates Windows requests for it. Neither WinFsp nor WinBtrfs is involved.
 **Development only.** The normal driver creates a restricted control device and
 reports zero mount and write capabilities. The separate lab build adds a drive
 letter, for test images in an isolated VM. The [desktop app](../docs/guide.md#two-kinds-of-drive-letters)
-uses it for image files when it finds it running. Neither build opens physical disks.
-Both are excluded from installation and release, and the app never installs or starts them.
+uses it for image files and partitions when it finds it running. The driver itself never opens a
+disk or a file. Both are excluded from installation and release, and the app never installs or starts them.
 
 ## Build and inspect
 
@@ -165,6 +165,16 @@ work on its drives too. Unmount before stopping the driver.
   writes and how a drive ends. Eight more images had no errors on Linux. An administrator's forced
   unmount took 3.3 seconds while the owner kept writing, and a service stop 5.4 seconds. ext4
   images made to exhaust memory left the service at 101 MB at most.
+- On the same day the desktop app wrote to ext4 and Btrfs partitions of virtual disks that the guest
+  saw as physical ones, with GPT and MBR. The filesystems were made by Linux, which found no errors
+  afterwards and every file intact. Nothing outside the partitions had changed.
+- Disks in a state that forbids writing stayed the same to the last byte. The swap space with the
+  mark of a hibernated Linux was made by hand, and so was the mark of a RAID.
+- A disk was removed from the running guest four times while files were written. The letter was gone within
+  a second, and every file that had been flushed was intact, both after mounting again and on Linux.
+- The guest hibernated with a drive mounted and went on writing afterwards. When Linux had written to the
+  disk meanwhile, the drive went away and Linux found its own files and filesystem unharmed. The same
+  happened after a shutdown with Fast Startup.
 - Writing 32 MiB to Btrfs in 4 MiB calls, flushing each one, took a median of 351 ms
   (91 MiB/s) over six runs. This measures the guest, filesystem and virtual disk
   together.
@@ -190,9 +200,8 @@ work on its drives too. Unmount before stopping the driver.
 ## Before enabling everyday drive letters
 
 1. Serve several volumes at once, each with its own lifetime.
-2. Support change notifications and test long sessions with more applications, sleep
-   and surprise removal.
-3. Test on a dedicated physical disk, then compare it on Linux.
+2. Support change notifications and test long sessions with more applications.
+3. Test on a dedicated physical disk, also with sleep and unplugging, then compare it on Linux.
 4. Package and submit the tested driver through the applicable
    [Microsoft driver signing process](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs).
    Validate installation and rollback with Secure Boot enabled before distribution.

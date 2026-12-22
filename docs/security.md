@@ -167,7 +167,21 @@ makes installers a classic target:
 - A drive that loses its image or its service disappears at once, and its owner is told. Programs
   get an error and are not left waiting.
 - Volumes mount read-only by default, and read-only mounts open the device without write access.
-- Offline import locks the partition so nothing else can write to it at the same time.
+- **A partition is locked before anything is written,** also by the offline import. That fails while another
+  program has it open or Windows uses it itself, and a disk that Windows has offline is refused, since a
+  virtual machine may have it. An administrator's tool can still wipe the whole disk; the drive then goes away.
+- **It has to be where the disk says.** The disk's own partition table is read again, and the partition must be
+  in it with the same start and length and overlap no other. No read or write goes past its end.
+- **It must not be somebody else's.** The [states that make a volume read-only](guide.md#before-you-write-to-a-disk)
+  are looked for on all disks, and once more on the volume after it is locked. Only an ext4 volume whose
+  last mount was one of this PC, going by the number and time of the mount in its superblock, is
+  recovered here after it was cut off.
+- **Others are noticed.** Every writer changes the superblock. It is compared with what NixMount wrote last
+  before it is changed, before other writes if the last look was a second ago, and before anything else after
+  the PC has slept. If it differs, nothing more is read or written. This is what protects a volume that Linux
+  used while Windows was hibernated. A program that writes to the disk without changing the superblock isn't noticed.
+- Before Windows sleeps, the service saves all volumes and holds writes back, so that none is left
+  to reach a disk after waking up.
 - Unknown features are never ignored: an unknown incompatible feature refuses the mount, and an
   unknown read-only feature refuses writing.
 - An I/O error during a commit switches the volume to read-only instead of guessing.
@@ -198,6 +212,9 @@ again. Windows doesn't restart the service by itself there.
   [guide](guide.md#permissions).
 - `NixMount-Setup.exe` isn't code-signed, so Windows can't vouch for it. Check it against the
   published SHA-256 hash, or build it from source.
+- A hibernated Linux is found by what it leaves in a swap partition or swap file. One whose swap space is
+  encrypted or on LVM isn't found. An ext4 volume that it had mounted is still refused, but Btrfs doesn't record
+  that it is in use.
 - An automatic image that somebody holds open when the service starts isn't mounted. The
   service tries again when a disk is connected or when it starts again.
 - Automount rechecks the UUID on the opened device before writable initialization.

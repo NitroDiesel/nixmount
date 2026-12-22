@@ -15,7 +15,7 @@ No third-party driver is installed. Files opened through Explorer occupy local s
 cleanup, cached data may remain. Use Browse for sensitive data. Windows may show the free
 space and type of the underlying NTFS drive. Local changes never sync back to Linux.
 
-**The NixMount driver** gives image files a real drive, which can be writable. It is a
+**The NixMount driver** gives partitions and image files a real drive, which can be writable. It is a
 [development driver](../driver/README.md) for a test VM. Setup never installs or starts it.
 
 **Upgrading from 0.2.4** replaces the service. Without the driver this version cannot
@@ -26,15 +26,16 @@ provide writable drive letters. Saved write rules stay inactive. Setup leaves th
 | | Real drive | Read-only view |
 |---|---|---|
 | Needs | The NixMount driver | Windows Projected File System |
-| For | An image file | Image files and disks |
-| Who can mount | Anyone signed in, with images they may open | Administrators |
+| For | A partition or an image file | Image files, partitions and volumes on several disks |
+| Who can mount | Administrators. Image files: anyone signed in who may open them | Administrators |
 | Writing | If you allow it | Never |
 | Copies files to your disk | No | Yes, those you open |
 | At once | One | Several |
 | Mount automatically | No | Yes |
 
-NixMount picks for you: an image gets a real drive while the driver runs, and anything
-else gets a view. A view cannot write, and a real drive is needed to do so safely.
+NixMount picks for you: a partition or image gets a real drive while the driver runs, and
+anything else gets a view. A partition that you only want to read also gets a view if the
+driver is busy with another volume. A view cannot write, and a real drive is needed to do so safely.
 Automatic mounts are always views, since the right to write belongs to one sign-in and
 nobody is signed in when Windows starts.
 
@@ -84,21 +85,44 @@ different keyboard layout, a key may produce another character on Windows.
 From the command line, commands that open an encrypted volume ask for its passphrase in a small
 window of their own, or read the first line of piped input.
 
-## Write to an image
+## Write to a drive
 
 With the driver running, turn on **Allow writing** before you select **Mount**. NixMount
-asks once more, and asks again for every later mount. You need permission to change the
-image file. On the command line add `--rw` to `nixmount mount`.
+asks once more, and asks again for every later mount. For a disk you need administrator
+rights, and for an image permission to change the file. On the command line add `--rw` to
+`nixmount mount`.
 
-While an image is mounted, for writing or not, no other program can open it. Everybody
-signed in to this PC can read the drive. Only programs you started from this sign-in, and
-administrators, can write to it. If you sign out and in again, unmount it and mount it
-again to write.
+While a volume is mounted for writing, no other program can open it. The same goes for an
+image that is mounted for reading. Everybody signed in to this PC can read the drive. Only
+programs you started from this sign-in, and administrators, can write to it. If you sign out
+and in again, unmount it and mount it again to write.
 
-Changes are saved to the image every few seconds, whenever a program flushes a file, and
-when you unmount. If the image's disk is unplugged or the service stops, the letter goes
-away and the window says why. Changes since the last save can then be missing, and the
-image can be mounted again.
+Changes are saved every few seconds, whenever a program flushes a file, and when you
+unmount. If the disk is unplugged or the service stops, the letter goes away and the window
+says why. Changes since the last save can then be missing, and the volume can be mounted
+again.
+
+### Before you write to a disk
+
+**Shut Linux down fully first.** A Linux that is hibernated or asleep still has the volume in
+use, and carries on with what it remembers. Writing to the volume meanwhile can destroy it.
+NixMount looks for that, and mounts the volume read-only and says why if
+
+- Linux didn't close it: Linux is still using it, or it crashed. Start Linux and shut it down.
+  If it was NixMount on this PC that was cut off, for example by unplugging the disk, you can
+  mount the volume here again and go on.
+- a swap partition or swap file on any disk of the PC holds a hibernated Linux. Then every
+  Linux volume is read-only.
+- the disk is write-protected or belongs to a Linux RAID, the volume spans several disks or
+  is damaged, or it uses a [feature that NixMount can't write](compatibility.md).
+
+**NixMount can't see everything.** A Linux that hibernated into encrypted or LVM swap space stays
+hidden. An ext4 volume still shows that it is in use then, but Btrfs doesn't record that. So nothing
+shows that a Btrfs disk was pulled out of a running or sleeping Linux either.
+
+**You can hibernate Windows, or shut it down with Fast Startup, while a disk is mounted.** Changes are
+saved first. If Linux or another PC writes to the disk before Windows is back, the letter goes
+away and NixMount writes nothing more to it. Unmount first to avoid that.
 
 ### Without the driver
 
@@ -156,7 +180,8 @@ nixmount scrub L:
 nixmount unmount L:
 ```
 
-Use a disk and partition number such as `1:3` for a physical partition, or
+Use a disk and partition number such as `1:3` for a physical partition, as in
+`nixmount mount 1:3 L: --rw`, `1:3+2:1` for a volume on several disks, or
 `backup.img#2` for a partition in an image. While you have an image mounted, `info` still works.
 `ls` and `export` tell you its drive letter to use instead. Only one partition of an image can be
 mounted at a time, also automatically.
@@ -173,7 +198,7 @@ administrator**. In Disk Management, check that Windows sees the disk.
 [above](#two-kinds-of-drive-letters). You can browse the image, or mount a read-only view
 as administrator.
 
-**"The driver serves one drive at a time."** Another image is mounted, perhaps by somebody
+**"The driver serves one drive at a time."** Another volume is mounted, perhaps by somebody
 else who uses this PC. It has to be unmounted first.
 
 **"Windows keeps Z: for a disk that isn't connected now."** Choose another letter, or leave the
@@ -191,13 +216,22 @@ after a crash.
 **Windows offers to format the disk.** Decline. Windows doesn't recognize Linux partitions and
 formatting erases them.
 
+**"Linux didn't close this volume" or "Linux is hibernated on this PC."** Start Linux and shut it
+down, not with its hibernate or suspend. See [Before you write to a disk](#before-you-write-to-a-disk).
+
+**"Something else wrote to the disk while it was mounted here."** NixMount let go of the disk to
+protect it. Mount it again to see what is on it now. Files you copied just before may be missing.
+
+**"The disk is offline in Windows."** A virtual machine or WSL may have it. If not, put it online in
+Disk Management.
+
 **"The partition is in use by another program."** Writing needs exclusive access. Close anything
 using the disk, such as a disk tool, a virtual machine or WSL. An image file gives the same
 message if something else has it open for writing, including NixMount itself under another
 drive letter.
 
-**Can I edit files on a mounted drive?** Only on an image, with the driver running. Offline
-import can add a new file without it.
+**Can I edit files on a mounted drive?** Only with the driver running, see
+[Write to a drive](#write-to-a-drive). Offline import can add a new file without it.
 
 **An encrypted volume won't unlock with the right passphrase.** If Linux unlocks it with a TPM
 or security key alone, it may have no passphrase at all. Add one in Linux with

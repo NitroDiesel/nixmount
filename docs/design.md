@@ -14,11 +14,12 @@ on Windows and Linux. The desktop executable uses two hosts for drive letters.
 * The [independent driver](../driver/README.md) builds separately. Its control
   device owns a bounded queue. Only the lab build exposes a file namespace.
   Its drive letter routes Windows requests to a user-mode worker. While it runs,
-  the service is that worker for image files. A writable session needs a request
-  for it, an image its owner may change and an engine that accepted a writable mount.
+  the service is that worker for image files and partitions. A writable session needs a
+  request for it, an image its owner may change or an administrator who asks for a disk, and
+  an engine that accepted a writable mount.
 
-An image goes to the driver if it runs, and everything else to ProjFS. ProjFS keeps
-its place because it needs no driver and serves disks and several volumes at once.
+An image or partition goes to the driver if it runs, and everything else to ProjFS. ProjFS
+keeps its place because it needs no driver and serves several volumes at once.
 Falling back from one to the other is never silent for writing: such a request fails
 without the driver. Mounts at startup stay with ProjFS, as a write grant names one
 desktop logon.
@@ -50,6 +51,8 @@ app             The Windows executable:
                   ipc.rs      Named-pipe protocol between the interface and the service
                   caller.rs   Who sent a request, and opening an image as them
                   disk.rs     Raw partition access and enumeration
+                    safe.rs   What speaks against writing to a partition
+                    watch.rs  Notices when something else wrote to it
                   gui.rs      The interface     canvas.rs  Its software renderer
                   access.rs   The interface for screen readers
                   cli.rs      The command line

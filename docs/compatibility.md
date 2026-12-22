@@ -4,9 +4,9 @@ The rule behind these tables: a volume is writable only if every feature it uses
 supported. Otherwise it mounts read-only and says why. NixMount never ignores a feature to get
 write access.
 
-These tables describe the Rust engines. The native Windows projection is read-only,
-omits symlinks and special files, and excludes LUKS to avoid plaintext caches.
-Use offline import for new files. Writable drive letters are [in development](../driver/README.md).
+These tables describe the Rust engines. Drive letters omit symlinks and special files, and exclude LUKS.
+Those that can be written to are [in development](../driver/README.md), and also leave out volumes on several
+disks. A partition can be read-only for [other reasons](guide.md#before-you-write-to-a-disk).
 
 ## ext2, ext3, ext4
 
