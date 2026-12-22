@@ -36,7 +36,11 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
 - **Memory safety.** The engines are `#![forbid(unsafe_code)]`. Out-of-bounds reads return zero
   or an error, and offsets and sizes from the disk are range-checked before use.
 - **Bounded work.** Tree walks, directory walks, journal scans, partition chains and decompression
-  all have limits, so a crafted loop or decompression bomb ends in an error.
+  all have limits, so a crafted loop or decompression bomb ends in an error. Memory has them too:
+  an ext4 image with an absurd number of block groups or an endless journal is refused, and a
+  block that a tree leads to twice is an error. Within the limits a crafted image can still
+  take a while: the slowest one tested took 18 seconds to mount for writing. Such a mount can be
+  cancelled.
 - **Contained failure.** A panic is caught at the Windows provider callback boundary and fails that one request.
 - **Checksums first.** Btrfs tree blocks are verified and structurally validated before any field
   is used.
@@ -53,9 +57,16 @@ The service runs as SYSTEM, so its boundaries matter:
 
 - **Who can ask.** Its named pipe admits SYSTEM, administrators and people signed in to this PC.
   It turns away remote clients, network and batch logons, app containers and programs below medium
-  integrity. Claiming the first instance detects an existing pipe, and clients may not create
-  another. Clients verify privileged ownership before they send anything, let the service act as
-  them only for a mount, and check the service manager's process ID before sending a key.
+  integrity. Clients verify privileged ownership before they send anything, let the service act as
+  them only to list, open or set up images, and check the service manager's process ID before
+  sending a key.
+- **Nobody can take its name.** The pipe is `\\.\pipe\ProtectedPrefix\Administrators\NixMount`.
+  Windows lets only administrators and SYSTEM create a pipe under that prefix, also while the
+  service is stopped. The service always keeps an instance open, so that the name never comes
+  free between two clients.
+- **It comes back.** If the service crashes or ends with an error, Windows starts it again: twice
+  after a second, and from the third time in a day after 30 seconds. The letter of a drive it was
+  serving stays until then, but the drive no longer works.
 - **What they can ask.** The service looks at the sender of every request. Without administrator
   rights they can mount an unencrypted image file, and see, verify and unmount their own drives.
   Everything else, such as disks, automatic mounts and snapshots, is refused. A letter that
@@ -65,15 +76,37 @@ The service runs as SYSTEM, so its boundaries matter:
   devices, raw volumes, streams and `\\?\` forms are refused before anything is opened. What was
   opened is checked again: it must be a real file, not a link, on a fixed or removable volume of
   this PC. The service uses that handle from then on and never opens the name a second time, so
-  swapping the file changes nothing. The handle is exclusive for writing.
+  swapping the file changes nothing. The handle is exclusive, for reading too: another program
+  could otherwise lock a part of the file and make the drive fail.
+- **Automatic images are opened as SYSTEM,** because nobody is signed in to ask. So the file must
+  be one that only SYSTEM, administrators and the administrator who set it up can change. It is
+  opened without following a link anywhere in its path, and its permissions are checked each time,
+  not only when the rule is made. An image that ordinary users can change is refused. A rule from
+  an older version doesn't say who made it, so there only SYSTEM and administrators count.
+  Automatic images are read-only views.
 - **Who can write.** The write grant names the one logon that asked, and no mount writes unless
   the request says so. Everybody else can only read, see
   [the driver's rules](../driver/README.md#who-may-do-what). A drive outlives a sign-out, but
   the grant does not.
 - **Nobody can tie it up.** One sign-in has at most 16 connections, a request has at most 64 KiB,
   and a client that stalls for 10 seconds is dropped. Messages are decoded with a schema, not
-  parsed by hand. The driver serves one drive, so a person who keeps one mounted does keep others
-  from mounting. An administrator can unmount it.
+  parsed by hand. Whoever owns an image can make opening it take forever. So opening gives up
+  after 10 seconds, happens before the driver is claimed, and holds up no other request. A mount
+  that isn't finished is listed, and its owner or an administrator can cancel it. Stopping the
+  service or Windows doesn't wait for it. Each mounted volume can be verified on its own, so one
+  person's pass doesn't block another's. The driver serves one drive, so a person who keeps one
+  mounted does keep others from mounting. An administrator can unmount it.
+- **A drive only gets a letter that is free for its owner.** A letter counts as taken if the person
+  who asks has a network drive or a `subst` there, which the service itself can't see.
+- **Letters of absent disks are kept.** Windows remembers the letter of a disk that isn't connected
+  under `HKLM\SYSTEM\MountedDevices`. Giving that letter to a drive replaces the entry, and
+  unmounting removes it, so the disk comes back under another letter. Worse, a backup or another
+  privileged task that expects the disk there would find files that somebody else chose. NixMount
+  therefore never picks such a letter by itself, and refuses it to people without administrator
+  rights. An administrator can still ask for one by name, and Windows then forgets the disk's
+  letter. A letter that Windows doesn't remember is open to everyone, just as `subst` and network
+  drives are for a person's own programs. But a real drive is there for the whole PC. A privileged
+  task shouldn't trust files only because of their letter.
 - It runs from `Program Files`, not from wherever it was downloaded, and its path is quoted. A
   service binary in a user-writable folder would be a privilege-escalation hole.
 - The settings decide what the service mounts, so they live in `settings` beside the installed
@@ -89,7 +122,11 @@ The service runs as SYSTEM, so its boundaries matter:
 - The driver's control device accepts only SYSTEM and administrators. For everyone else the
   service is the only way to it. The desktop installer never installs or starts the driver.
 - The window remembers added images in a list in the user's own profile. A window opened as
-  administrator reads the same list, and treats what is on it as an untrusted image.
+  administrator reads the same list, and treats what is on it as an untrusted image. It doesn't
+  save the list, since writing with administrator rights into a folder that the user controls
+  could be turned against another file.
+- If a commit crashes, the drive is taken down like one whose disk was unplugged, and its owner is
+  told. A drive never stays up with changes that can no longer be saved.
 
 ## Encrypted volumes
 
@@ -134,6 +171,15 @@ makes installers a classic target:
 | Read-only mounts could replay a journal to disk | Recovery happens in memory |
 | Secure Boot workarounds suggested in the documentation | Nothing to work around |
 
+## Older versions
+
+Version 0.2.4, version 0.3.0 and the `main` branch have the same loop that serves the pipe, with
+the same flaw: the pipe's name comes free for a moment between two clients, and if another program
+takes it then, the service stops. In those versions only SYSTEM and administrators can open the
+pipe. So an ordinary user can't cause that moment at will. They could still take the name by
+luck, or before the service starts, and NixMount would then not work until the service is started
+again. Windows doesn't restart the service by itself there.
+
 ## Limits to be aware of
 
 - Volume-level permissions: every signed-in user can read a mounted volume, including an image
@@ -141,6 +187,8 @@ makes installers a classic target:
   [guide](guide.md#permissions).
 - `NixMount-Setup.exe` isn't code-signed, so Windows can't vouch for it. Check it against the
   published SHA-256 hash, or build it from source.
+- An automatic image that somebody holds open when the service starts isn't mounted. The
+  service tries again when a disk is connected or when it starts again.
 - Automount rechecks the UUID on the opened device before writable initialization.
   It distinguishes image and physical sources and refuses ambiguous disk matches.
   A UUID is an identifier, which a crafted disk can copy. A disk with a remembered UUID

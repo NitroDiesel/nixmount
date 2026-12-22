@@ -156,6 +156,12 @@ work on its drives too. Unmount before stopping the driver.
   low-integrity program could not write, and the service refused images they may not open.
   Unplugging the image's disk, stopping and killing the service each removed the letter within
   three seconds with a message. The write and loss tests also passed with Driver Verifier.
+- After a security review the same tests passed again, and so did new ones. An ordinary user
+  couldn't take the service's pipe name in 570,000 attempts, and 14 crafted images didn't stop the
+  service. An image held open with an oplock didn't hold up the driver, a service stop or a
+  shutdown. A drive whose commit crashed was gone after 2.3 seconds, and ten drives lost while
+  they started left the next one alone. After a third crash in a day Windows waits 30 seconds to start
+  the service, and the letter of its drive stays that long.
 - Writing 32 MiB to Btrfs in 4 MiB calls, flushing each one, took a median of 351 ms
   (91 MiB/s) over six runs. This measures the guest, filesystem and virtual disk
   together.

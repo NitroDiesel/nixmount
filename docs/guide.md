@@ -38,6 +38,11 @@ else gets a view. A view cannot write, and a real drive is needed to do so safel
 Automatic mounts are always views, since the right to write belongs to one sign-in and
 nobody is signed in when Windows starts.
 
+If you don't choose a letter, NixMount takes a free one. It leaves out your network drives, and
+letters that Windows keeps for disks that aren't connected now, such as a backup disk. Only an
+administrator can ask for one of those by name. Windows then forgets it, and the disk gets
+another letter when you connect it again.
+
 ## Mount a volume
 
 Linux volumes appear in the list automatically. Pick one, choose a drive letter if you want a
@@ -53,6 +58,16 @@ The image must be a file on a disk of this PC, and not a link or on a network sh
 **Mount automatically** remembers the volume by its UUID, and mounts it at startup and whenever
 it is plugged in. If you unmount it yourself, it stays unmounted until you unplug it or restart
 Windows.
+
+An image can only mount automatically if other people can't change it. Keep it in a folder where
+only administrators can write, because most folders you make directly on `C:\` are open to
+everyone. This also applies to images you set up with an older version: **an image that
+ordinary users can change no longer comes back by itself.** Change its permissions or move it, then
+turn **Mount automatically** on again.
+
+Opening an image stops after 10 seconds if another program is holding on to it. Until then it is
+in the list as being opened, with a **Cancel** button. An administrator sees everybody's and can
+cancel them. On the command line, use `nixmount list` and `nixmount unmount`.
 
 ## Encrypted volumes
 
@@ -76,9 +91,10 @@ With the driver running, turn on **Allow writing** before you select **Mount**. 
 asks once more, and asks again for every later mount. You need permission to change the
 image file. On the command line add `--rw` to `nixmount mount`.
 
-While it is mounted, no other program can open the image. Everybody signed in to this PC
-can read the drive. Only programs you started from this sign-in, and administrators, can
-write to it. If you sign out and in again, unmount it and mount it again to write.
+While an image is mounted, for writing or not, no other program can open it. Everybody
+signed in to this PC can read the drive. Only programs you started from this sign-in, and
+administrators, can write to it. If you sign out and in again, unmount it and mount it
+again to write.
 
 Changes are saved to the image every few seconds, whenever a program flushes a file, and
 when you unmount. If the image's disk is unplugged or the service stops, the letter goes
@@ -157,6 +173,12 @@ as administrator.
 
 **"The driver serves one drive at a time."** Another image is mounted, perhaps by somebody
 else who uses this PC. It has to be unmounted first.
+
+**"Windows keeps Z: for a disk that isn't connected now."** Choose another letter, or leave the
+choice to NixMount.
+
+**"Other people can change this image."** See [Mount a volume](#mount-a-volume). An image that
+mounts automatically has to be in a folder that only administrators can change.
 
 **"Files are still open."** Close the programs and folders that use the drive, then unmount
 again.
