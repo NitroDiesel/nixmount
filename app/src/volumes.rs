@@ -18,6 +18,14 @@ pub enum Target {
     Group { members: Vec<(u32, u32)> },
 }
 
+impl Target {
+    /// Whether both are in the same image file. Windows ignores case, and so does this.
+    pub fn same_image(&self, other: &Target) -> bool {
+        let (Target::Image { path: a, .. }, Target::Image { path: b, .. }) = (self, other) else { return false };
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+}
+
 /// One row of the volume list.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Volume {
@@ -79,6 +87,23 @@ impl Volume {
             &self.title
         } else {
             &self.label
+        }
+    }
+}
+
+impl Volume {
+    /// As much as is known here of what the engine says about it.
+    pub fn info(&self) -> VolumeInfo {
+        VolumeInfo {
+            fs_type: self.kind.clone(),
+            label: self.label.clone(),
+            uuid: self.uuid.clone(),
+            total_bytes: self.size,
+            free_bytes: self.size.saturating_sub(self.used.unwrap_or(0)),
+            ro_reasons: self.ro_reasons.clone(),
+            notes: self.notes.clone(),
+            features: self.features.clone(),
+            ..VolumeInfo::default()
         }
     }
 }
@@ -278,9 +303,14 @@ pub fn describe_image(path: &Path) -> Volume {
 
 /// The same for one that was opened already, or couldn't be.
 pub fn describe_opened(path: &Path, file: Result<Arc<dyn BlockDev>>) -> Volume {
-    let mut v = unread(&Target::Image { path: path.to_path_buf(), partition: None }, "image");
+    describe_partition(path, None, file)
+}
+
+/// As [`describe_opened`], for a partition of the image.
+pub fn describe_partition(path: &Path, partition: Option<u32>, file: Result<Arc<dyn BlockDev>>) -> Volume {
+    let mut v = unread(&Target::Image { path: path.to_path_buf(), partition }, "image");
     v.size = file.as_ref().map_or(0, |f| f.len());
-    enrich(&mut v, file.and_then(|f| image_devices(f, None)));
+    enrich(&mut v, file.and_then(|f| image_devices(f, partition)));
     if v.error.is_some() {
         v.mountable = false;
     }

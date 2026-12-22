@@ -68,11 +68,13 @@ The service runs as SYSTEM, so its boundaries matter:
   free between two clients.
 - **It comes back.** If the service crashes or ends with an error, Windows starts it again: twice
   after a second, and from the third time in a day after 30 seconds. The letter of a drive it was
-  serving stays until then, but the drive no longer works.
+  serving stays until then, but the drive no longer works. An upgrade that is under way at that
+  moment stops it again.
 - **What they can ask.** The service looks at the sender of every request. Without administrator
   rights they can mount an unencrypted image file, and see, verify and unmount their own drives.
-  Everything else, such as disks, automatic mounts and snapshots, is refused. A letter that
-  belongs to somebody else gets the same answer as one that isn't mounted.
+  They can also ask what is in the image of such a drive, in any partition of it. Everything else,
+  such as disks, automatic mounts and snapshots, is refused. A letter or an image that belongs to
+  somebody else's drive gets the same answer as one that isn't mounted.
 - **Images are opened as the person who asked.** So the service reaches no file they couldn't,
   and writing needs their permission to change it. A path must be a plain `C:\folder\file`. Shares,
   devices, raw volumes, streams and `\\?\` forms are refused before anything is opened. What was

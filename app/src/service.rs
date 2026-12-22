@@ -199,7 +199,7 @@ fn automount(mounts: &Arc<Mounts>) -> bool {
 /// they can open themselves and drives they mounted. `Mounts` checks whose those are.
 fn for_everyone(r: &Request) -> bool {
     match r {
-        Request::Status { .. } | Request::Scan | Request::Scrub { .. } | Request::ScrubProgress { .. } => true,
+        Request::Status { .. } | Request::Scan | Request::Describe { .. } | Request::Scrub { .. } | Request::ScrubProgress { .. } => true,
         Request::Unmount { force, .. } => !force,
         Request::Mount { mount, key } => key.is_none() && matches!(mount.target, volumes::Target::Image { .. }),
         Request::Sync
@@ -233,6 +233,8 @@ fn handle(who: &Caller, r: Request) -> Response {
                 notices: s.mounts.notices(who, seen),
             }
         }
+        // One they may not know about is no different from one that isn't mounted.
+        Request::Describe { target } => Response::Volumes(s.mounts.describe(&target, who).into_iter().collect()),
         // Their images they can read themselves.
         Request::Scan if !who.admin => Response::Volumes(s.mounts.volumes(who)),
         Request::Scan => {
@@ -241,7 +243,13 @@ fn handle(who: &Caller, r: Request) -> Response {
                 Ok(c) => c,
                 Err(e) => return Response::Error(e),
             };
-            all.extend(cfg.images.iter().map(|p| look_at(p, who)));
+            for path in &cfg.images {
+                let target = volumes::Target::Image { path: path.clone(), partition: None };
+                let v = s.mounts.describe(&target, who).unwrap_or_else(|| look_at(path, who));
+                if !all.iter().any(|x| x.target == v.target) {
+                    all.push(v);
+                }
+            }
             // A partition mounted read-write is locked, so a rescan can't see it. An encrypted
             // one shows only its header to a scan, while the mount knows what it holds.
             for v in s.mounts.volumes(who) {
@@ -319,9 +327,9 @@ pub fn may_automount(m: &MountRequest, who: &Caller, mounts: &Mounts) -> Result<
     let encrypted = match &m.target {
         volumes::Target::Image { path, partition } => within(LOOK_LIMIT, |attempt| {
             who.check_automatic(path)?;
-            // One that is mounted can't be opened again, but its mount knows whether it is encrypted.
-            if let Some(encrypted) = mounts.encrypted_if_mounted(&m.target) {
-                return Ok(encrypted);
+            // One that is mounted can't be opened again, but its mount knows what is in it.
+            if let Some(v) = mounts.describe(&m.target, who) {
+                return v.error.map_or(Ok(v.encrypted), Err);
             }
             let file = FileDev::from_file(who.look_at_image(path)?, false).map_err(|e| e.to_string())?;
             let devs = volumes::image_devices(attempt.guard(Arc::new(file)), *partition).map_err(|e| e.to_string())?;
@@ -722,6 +730,7 @@ mod permission_tests {
         let point = || String::from("X:");
         assert!(for_everyone(&mount(image(), false)));
         assert!(for_everyone(&Request::Status { seen: 0 }) && for_everyone(&Request::Scan));
+        assert!(for_everyone(&Request::Describe { target: image() }));
         assert!(for_everyone(&Request::Unmount { point: point(), force: false }));
         for r in [
             mount(image(), true),

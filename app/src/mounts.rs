@@ -1,5 +1,5 @@
 //! Running mounts: the registry the service owns, plus the periodic commit.
-use crate::attempt::{within, Attempt, CANCELLED, OPEN_LIMIT};
+use crate::attempt::{within, Attempt, CANCELLED, LOOK_LIMIT, OPEN_LIMIT};
 use crate::caller::{self, Caller};
 use crate::drive::{self, Claim, Drive};
 use crate::host::Mount;
@@ -7,6 +7,7 @@ use crate::volumes::{self, Devices, Target, Volume};
 use fscore::{BlockDev, FileDev, Filesystem, MountOpts};
 use nixmount_drive::host::{Grant, TARGET};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -168,10 +169,6 @@ pub struct MountStatus {
     /// Whose it is, if it isn't the asker's own.
     #[serde(default)]
     pub owner: Option<String>,
-    /// The volume's. An image can't be opened to read it while it is mounted. Empty if it isn't
-    /// known yet.
-    #[serde(default)]
-    pub uuid: String,
 }
 
 impl MountStatus {
@@ -193,7 +190,6 @@ impl MountStatus {
             subvolumes: vec![],
             driver: false,
             owner: None,
-            uuid: String::new(),
         }
     }
 }
@@ -268,6 +264,8 @@ impl Place {
 struct View {
     place: Place,
     fs: Arc<dyn Filesystem>,
+    /// All of the image file, if it is one.
+    file: Option<Arc<dyn BlockDev>>,
     stats: Arc<Stats>,
     encrypted: bool,
     /// The logon that may write besides administrators.
@@ -314,6 +312,8 @@ struct Starting<'a> {
     mounts: &'a Mounts,
     place: Place,
     attempt: Arc<Attempt>,
+    /// All of the image file, once it is open.
+    file: OnceCell<Arc<dyn BlockDev>>,
 }
 
 impl Drop for Starting<'_> {
@@ -334,6 +334,7 @@ impl Starting<'_> {
         })?;
         let file: Arc<dyn BlockDev> = Arc::new(FileDev::from_file(file, write).map_err(|e| e.to_string())?);
         let file = self.attempt.guard(file);
+        let _ = self.file.set(file.clone());
         self.attempt.run(None, || volumes::image_devices(file, *partition).map_err(|e| e.to_string()))
     }
 
@@ -352,6 +353,11 @@ impl Starting<'_> {
             return Err(closed.map_or_else(|e| format!("{CANCELLED}. Closing the volume failed: {e}"), |()| CANCELLED.into()));
         }
         Ok(opened)
+    }
+
+    /// The mount that this becomes.
+    fn view(&self, fs: Arc<dyn Filesystem>, stats: Arc<Stats>) -> View {
+        View { place: self.place.clone(), fs, file: self.file.get().cloned(), stats, encrypted: false, writer: None }
     }
 
     /// Whether the letter is still to be had. If not, the volume is closed again.
@@ -529,7 +535,7 @@ impl Mounts {
         };
         let attempt = Arc::<Attempt>::default();
         pending.list.push((place.clone(), attempt.clone()));
-        Ok(Starting { mounts: self, place, attempt })
+        Ok(Starting { mounts: self, place, attempt, file: OnceCell::new() })
     }
 
     /// Mounts `r` for `who`. An encrypted volume needs `key`, which lives in the mount until
@@ -587,7 +593,7 @@ impl Mounts {
         start.recheck(r, By::Caller(who), &fs)?;
         let drive = Drive::start(claim, fs.clone(), letter, grant, stats.clone(), on_loss)?;
         let writer = match grant { Grant::Logon(id) => Some(id), _ => None };
-        let view = View { place: start.place.clone(), fs, stats, encrypted: false, writer };
+        let view = View { writer, ..start.view(fs, stats) };
         let status = status_of(&view);
         start.finish(Entry { view: view.clone(), devs, host: Host::Driver(drive) })?;
         // Lost before it was in the list, where nobody could find it.
@@ -607,7 +613,7 @@ impl Mounts {
         let (fs, devs) = start.read(devs, opts, key.as_ref(), r.expected_uuid.as_deref())?;
         start.recheck(&r, by, &fs)?;
         let mount = start_host(&fs, &start.place.point, r.host_options())?;
-        let view = View { place: start.place.clone(), fs, stats: mount.stats.clone(), encrypted: key.is_some(), writer: None };
+        let view = View { encrypted: key.is_some(), ..start.view(fs, mount.stats.clone()) };
         let status = status_of(&view);
         if !status.read_only {
             let weak = Arc::downgrade(&view.fs);
@@ -813,9 +819,28 @@ impl Mounts {
         })).collect()
     }
 
-    /// Whether the service itself has `target` open, and if so whether it is encrypted.
-    pub fn encrypted_if_mounted(&self, target: &Target) -> Option<bool> {
-        self.views().iter().find(|v| v.place.target == *target).map(|v| v.encrypted)
+    /// Describes `target` if it is in an image that is mounted and `who` may see that. Nobody can
+    /// open the image meanwhile, so this looks into it by way of the mount. Another partition of
+    /// it isn't mounted, and is only read.
+    pub fn describe(&self, target: &Target, who: &Caller) -> Option<Volume> {
+        let view = self.views().into_iter().find(|v| v.place.is_for(who) && v.place.target.same_image(target))?;
+        let (Target::Image { path, partition: mounted }, Target::Image { partition, .. }) = (&view.place.target, target) else { return None };
+        if mounted == partition {
+            return Some(describe(&view));
+        }
+        let file = view.file.as_ref()?;
+        let look = |attempt: &Arc<Attempt>| {
+            let file = attempt.guard(file.clone());
+            let number = |p: &Option<u32>| nixmount_image::image_partition(&file, *p).map_err(|e| e.to_string());
+            // Without a number it can be the one that is mounted all the same.
+            Ok(if number(mounted)? == number(partition)? {
+                describe(&view)
+            } else {
+                volumes::describe_partition(path, *partition, Ok(file.clone()))
+            })
+        };
+        let failed = |e| volumes::describe_partition(path, *partition, Err(fscore::FsError::Unsupported(e)));
+        Some(within(LOOK_LIMIT, look).unwrap_or_else(failed))
     }
 
     pub fn sync_all(&self) -> Result<(), String> {
@@ -916,7 +941,6 @@ fn status_of(e: &View) -> MountStatus {
         driver: e.place.driver,
         pending: false,
         owner: None,
-        uuid: info.uuid,
     }
 }
 
@@ -1096,7 +1120,7 @@ mod tests {
         let found = mounts.find(&start.place.point, &who).unwrap();
         assert!(matches!(found.0, What::Pending(..)));
         let (fs, devs) = read(&start);
-        let view = View { place: start.place.clone(), fs, stats: Default::default(), encrypted: false, writer: None };
+        let view = start.view(fs, Default::default());
         start.finish(Entry { view, devs, host: Host::Nothing }).unwrap();
         assert!(!mounts.status(&who)[0].pending);
         assert_eq!(mounts.unmount(found, false), Ok(true));
@@ -1122,56 +1146,84 @@ mod tests {
         }
     }
 
-    /// Nobody else can open an image that is mounted, so its UUID has to come from the service.
+    /// Nobody else can open an image that is mounted, so what is in it has to come from the service.
     #[test]
-    fn a_mounted_image_can_be_made_automatic_and_not() {
+    fn a_mounted_image_is_described_for_whoever_may_see_it() {
+        use crate::ipc::{Request, Response};
         use std::io::Read;
         let dir = std::env::temp_dir().join(format!("nixmount-auto-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = std::path::PathBuf::from(dir.canonicalize().unwrap().to_str().unwrap().trim_start_matches(r"\\?\"));
+        // One partition after another. The last one is encrypted.
+        let mut image = vec![0u8; 1 << 20];
+        let packed: [&[u8]; 3] = [
+            include_bytes!("../../tests/fixtures/ext4-default.img.gz"),
+            include_bytes!("../../tests/fixtures/ext2-2k.img.gz"),
+            include_bytes!("../../tests/fixtures/luks2-btrfs.img.gz"),
+        ];
+        for (i, packed) in packed.into_iter().enumerate() {
+            let start = image.len();
+            flate2::read::GzDecoder::new(packed).read_to_end(&mut image).unwrap();
+            let entry = 446 + i * 16;
+            image[entry + 4] = 0x83;
+            image[entry + 8..entry + 12].copy_from_slice(&(start as u32 / 512).to_le_bytes());
+            let len = (image.len() - start) as u32 / 512;
+            image[entry + 12..entry + 16].copy_from_slice(&len.to_le_bytes());
+        }
+        image[510..512].copy_from_slice(&[0x55, 0xaa]);
         let path = dir.join("Mounted.img");
-        let mut image = vec![];
-        let packed = include_bytes!("../../tests/fixtures/ext4-default.img.gz");
-        flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut image).unwrap();
         std::fs::write(&path, image).unwrap();
-        let mut who = crate::caller::tests::me();
+        let (mut who, mut other) = (crate::caller::tests::me(), crate::caller::tests::me());
         who.admin = true;
+        (other.user, other.admin) = ("S-1-5-21-2".into(), false);
         let mounts = Mounts::default();
-        let ask = |_: &crate::ipc::Request| Ok(crate::ipc::Response::Status {
-            mounts: mounts.status(&who),
-            automount_uuids: vec![],
-            host_available: true,
-            driver: DriverState::Missing,
-            notices: vec![],
-        });
-        let rule = |on, path: &std::path::Path| match crate::cli::automount_request(on, path.to_str().unwrap(), "", false, &ask) {
-            Ok(crate::ipc::Request::SetAutomount { uuid, mount }) => Ok((uuid, mount)),
+        let ask = |r: &Request| match r {
+            Request::Describe { target } => Ok(Response::Volumes(mounts.describe(target, &who).into_iter().collect())),
+            r => panic!("{r:?}"),
+        };
+        let rule = |on, name: &str| match crate::cli::automount_request(on, dir.join(name).to_str().unwrap(), "", false, &ask) {
+            Ok(Request::SetAutomount { uuid, mount }) => Ok((uuid, mount)),
             Ok(r) => panic!("{r:?}"),
             Err(e) => Err(e),
         };
-        let target = Target::Image { path: path.clone(), partition: None };
-        let (uuid, _) = rule(true, &path).unwrap();
-        assert!(!uuid.is_empty());
+        let part = |partition| Target::Image { path: path.clone(), partition };
+        let uuids = ["Mounted.img#1", "Mounted.img#2"].map(|name| rule(true, name).unwrap().0);
+        assert!(uuids[0] != uuids[1] && uuids.iter().all(|u| !u.is_empty()));
+        assert!(mounts.describe(&part(None), &who).is_none());
 
-        let r = request(target.clone(), false);
+        let r = request(part(None), false);
         let start = mounts.begin(&r, By::Caller(&who), false).ok().unwrap();
         let devs = start.open(By::Caller(&who), false).unwrap();
         let (fs, devs) = start.read(devs, MountOpts { write: false, cache_bytes: 0 }, None, None).ok().unwrap();
-        let view = View { place: start.place.clone(), fs, stats: Default::default(), encrypted: false, writer: None };
+        let view = start.view(fs, Default::default());
         start.finish(Entry { view, devs, host: Host::Nothing }).unwrap();
-        assert!(volumes::open(&target, MountOpts::default(), None).is_err_and(|e| e.to_string().contains("in use")));
+        assert!(volumes::open(&part(None), MountOpts::default(), None).is_err_and(|e| e.to_string().contains("in use")));
 
-        // Spelled another way it is still the same file, and the rule names the mounted one.
-        for name in ["Mounted.img", "MOUNTED.IMG"] {
-            let (known, mount) = rule(true, &dir.join(name)).unwrap();
+        // Spelled another way it is still the same file. So is the partition that was chosen for
+        // it, and the rule names what is mounted.
+        for (name, uuid, target) in [
+            ("Mounted.img", &uuids[0], None),
+            ("MOUNTED.IMG", &uuids[0], None),
+            ("mounted.img#1", &uuids[0], None),
+            ("Mounted.img#2", &uuids[1], Some(2)),
+        ] {
+            let (known, mount) = rule(true, name).unwrap();
             let mount = mount.unwrap();
-            assert!(known == uuid && mount.expected_uuid.as_ref() == Some(&uuid) && mount.target == target);
+            assert!(known == *uuid && mount.expected_uuid.as_ref() == Some(uuid) && mount.target == part(target), "{name}: {mount:?}");
             crate::service::may_automount(&mount, &who, &mounts).unwrap();
-            assert!(matches!(rule(false, &dir.join(name)), Ok((known, None)) if known == uuid));
+            assert!(matches!(rule(false, name), Ok((known, None)) if known == *uuid));
         }
+        assert_eq!(rule(true, "Mounted.img#3").unwrap_err(), crate::service::NO_AUTO_ENCRYPTED);
+        let locked = MountRequest { target: part(Some(3)), ..r.clone() };
+        assert_eq!(crate::service::may_automount(&locked, &who, &mounts).unwrap_err(), crate::service::NO_AUTO_ENCRYPTED);
+        assert!(rule(true, "Mounted.img#4").unwrap_err().contains("no ext or btrfs"));
         // Another image isn't taken for it.
-        assert!(rule(true, &dir.join("other.img")).is_err());
-        assert!(rule(true, &dir.join("Mounted.img#1")).is_err());
+        assert!(rule(true, "other.img").is_err());
+
+        // Somebody else gets the answer that an image without a mount gets.
+        for p in [None, Some(1), Some(2), Some(4)] {
+            assert!(mounts.describe(&part(p), &other).is_none());
+        }
         mounts.unmount_all().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }

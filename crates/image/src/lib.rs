@@ -1,29 +1,42 @@
 //! Read-only image access and non-overwriting export shared with the desktop app.
 #![forbid(unsafe_code)]
-use fscore::part::{self, FsKind};
+use fscore::part::{self, FsKind, Partition};
 use fscore::{BlockDev, FileKind, Filesystem, FsError, Ino, Result, SliceDev};
 use std::{io::Write, path::Path, sync::Arc};
 
-/// A whole image, or the slice of it holding one partition. With no partition given, the
-/// first one holding a mountable filesystem is chosen.
-pub fn image_slice(file: Arc<dyn BlockDev>, partition: Option<u32>) -> Result<Arc<dyn BlockDev>> {
+/// The partition of an image to use, or None for the whole of it. With none given, the first one
+/// holding a mountable filesystem is chosen.
+fn pick(file: &Arc<dyn BlockDev>, partition: Option<u32>) -> Result<Option<Partition>> {
     let usable = |d: &dyn BlockDev| {
         let k = part::probe(d);
         k.mountable() || k == FsKind::Luks
     };
     if partition.is_none() && usable(file.as_ref()) {
-        return Ok(file);
+        return Ok(None);
     }
     for p in part::partitions(file.as_ref(), 512)? {
-        let s: Arc<dyn BlockDev> = Arc::new(SliceDev::new(file.clone(), p.start, p.len));
         let wanted = partition.is_none_or(|n| n == p.index);
-        if wanted && usable(s.as_ref()) {
-            return Ok(s);
+        if wanted && usable(&SliceDev::new(file.clone(), p.start, p.len)) {
+            return Ok(Some(p));
         }
     }
     Err(FsError::Unsupported(
         "no ext or btrfs filesystem found".into(),
     ))
+}
+
+/// A whole image, or the slice of it holding one partition, chosen as by [`image_partition`].
+pub fn image_slice(file: Arc<dyn BlockDev>, partition: Option<u32>) -> Result<Arc<dyn BlockDev>> {
+    Ok(match pick(&file, partition)? {
+        Some(p) => Arc::new(SliceDev::new(file, p.start, p.len)),
+        None => file,
+    })
+}
+
+/// The number of the partition that `partition` leads to, or None for the whole image. With none
+/// given, that is the first one holding a mountable filesystem.
+pub fn image_partition(file: &Arc<dyn BlockDev>, partition: Option<u32>) -> Result<Option<u32>> {
+    Ok(pick(file, partition)?.map(|p| p.index))
 }
 
 const CHAR_BASE: u32 = 0xF000;

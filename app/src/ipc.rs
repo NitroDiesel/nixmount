@@ -3,7 +3,7 @@
 //! each request before it does anything, see `service::handle`.
 use crate::caller::Caller;
 use crate::mounts::{DriverState, MountRequest, MountStatus, Notice};
-use crate::volumes::Volume;
+use crate::volumes::{Target, Volume};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -107,6 +107,9 @@ pub enum Request {
     /// `seen` is the last notice the client has shown, which can then be forgotten.
     Status { seen: u64 },
     Scan,
+    /// What is in an image that the caller has mounted, which nobody else can open meanwhile. The
+    /// answer is [`Response::Volumes`], with nothing in it for any other image.
+    Describe { target: Target },
     /// `key` unlocks an encrypted volume. The passphrase itself never reaches the service.
     Mount { mount: MountRequest, key: Option<Secret> },
     /// Only administrators may use `force`, which cuts off whatever has files open there.
@@ -353,6 +356,14 @@ fn connect(name: &str, lend: bool) -> std::io::Result<Pipe> {
         }
     }
     unreachable!()
+}
+
+/// What is in the image `target`, going by the service, if it is mounted and `ask` may know.
+pub fn describe(target: &Target, ask: &dyn Fn(&Request) -> std::io::Result<Response>) -> Option<Volume> {
+    match ask(&Request::Describe { target: target.clone() }) {
+        Ok(Response::Volumes(v)) => v.into_iter().next(),
+        _ => None,
+    }
 }
 
 /// Sends one request to the service, once sure of who is answering. A refusal comes back as

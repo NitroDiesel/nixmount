@@ -991,7 +991,10 @@ impl App {
                 let target = Target::Image { path: path.clone(), partition: None };
                 // One that is on a disk that isn't connected now comes back with it.
                 if path.exists() && !found.iter().any(|v| v.target == target) {
-                    found.push(volumes::describe_image(&path));
+                    let v = describe_image(&path, &*call);
+                    if !found.iter().any(|x| x.target == v.target) {
+                        found.push(v);
+                    }
                 }
             }
             Some(Msg::Volumes(found))
@@ -1243,10 +1246,13 @@ impl App {
         }
         let path = from_buf(&buf);
         self.set_busy("Reading the image…");
-        let remember = self.host.remember;
+        let Host { call, remember, .. } = self.host.clone();
         self.wnd().work(Msg::Failed(format!("Couldn't read the image: {CRASHED}")), move |_| {
-            let volume = Box::new(volumes::describe_image(&path));
-            let warning = if volume.error.is_none() { remember(&path).err() } else { None };
+            let volume = Box::new(describe_image(&path, &*call));
+            let warning = match &volume.target {
+                Target::Image { path, .. } if volume.error.is_none() => remember(path).err(),
+                _ => None,
+            };
             Some(Msg::Added { volume, warning })
         });
     }
@@ -2821,6 +2827,13 @@ impl App {
     }
 }
 
+/// Describes an image file. One that this person has mounted can't be opened, so then the service
+/// says what is in it.
+fn describe_image(path: &Path, call: &Caller) -> Volume {
+    let v = volumes::describe_image(path);
+    if v.error.is_none() { v } else { ipc::describe(&v.target, &call).unwrap_or(v) }
+}
+
 /// Works out the key of `v` from its passphrase and reads what the volume holds, as attempt
 /// `job`. Attempts take turns, and one given up on before its turn comes never starts.
 fn try_unlock(v: &Volume, passphrase: &[u8], job: u64, wanted: &AtomicU64) -> Option<Unlock> {
@@ -3241,7 +3254,6 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
             driver: images,
             pending: false,
             owner: None,
-            uuid: String::new(),
         }]
     } else {
         vec![]
@@ -3399,7 +3411,7 @@ mod tests {
         let target = Target::Image { path: r"C:\mounted.img".into(), partition: None };
         let mounted = Volume::new(target, "mounted.img".into(), r"C:\".into(), 1 << 30, "ext4".into());
         let answer = mounted.clone();
-        connect(&mut a, move |_| Response::Volumes(vec![answer.clone()]));
+        connect(&mut a, move |r| Response::Volumes(if matches!(r, Request::Scan) { vec![answer.clone()] } else { vec![] }));
         a.host.images = mine;
         a.scan();
         pump(&mut a);
@@ -3415,6 +3427,35 @@ mod tests {
         a.scan();
         pump(&mut a);
         assert!(a.volumes.is_empty() && a.busy.is_none());
+    }
+
+    /// An image that is mounted can't be opened, so what is known about it comes from the service.
+    /// The one in this person's list can be the same file by another name.
+    #[test]
+    fn a_mounted_image_is_listed_once_and_can_be_added() {
+        fn mine() -> Vec<PathBuf> {
+            vec![std::env::current_exe().unwrap()]
+        }
+        let target = Target::Image { path: r"C:\mounted.img".into(), partition: Some(1) };
+        let mounted = Volume::new(target, "mounted.img".into(), r"C:\".into(), 1 << 30, "ext4".into());
+        for visible in [true, false] {
+            let mut a = staged(true, "image", 1000, 640, 1.0);
+            let answer = mounted.clone();
+            let known = move |r: &Request| match r {
+                Request::Describe { .. } if !visible => vec![],
+                _ => vec![answer.clone()],
+            };
+            let answers = known.clone();
+            connect(&mut a, move |r| Response::Volumes(answers(r)));
+            a.host.images = mine;
+            a.scan();
+            pump(&mut a);
+            // This file isn't a volume. That is what it says, unless the service knows better.
+            assert_eq!(a.volumes.len(), if visible { 1 } else { 2 });
+            assert_eq!(a.volumes.last().unwrap().error.is_none(), visible);
+            let v = describe_image(&mine()[0], &move |r: &Request| Ok(Response::Volumes(known(r))));
+            assert!(v.error.is_none() == visible && (v.target == mounted.target) == visible);
+        }
     }
 
     #[test]

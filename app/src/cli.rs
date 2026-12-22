@@ -211,22 +211,28 @@ fn key_for(target: &Target, name: &str) -> Result<Option<luks::Key>, String> {
 fn open_for_reading(t: &str) -> Result<Arc<dyn Filesystem>, String> {
     let target = parse_target(t);
     let key = key_for(&target, t)?;
-    volumes::open(&target, MountOpts::default(), key.as_ref()).map_err(|e| e.to_string())
+    volumes::open(&target, MountOpts::default(), key.as_ref()).map_err(|e| explain(&target, e))
 }
 
-/// The mount of the image `target`, if it is mounted, going by what the service answers `ask`.
-fn mounted(target: &Target, ask: &dyn Fn(&Request) -> std::io::Result<Response>) -> Option<MountStatus> {
-    let file = |t: &Target| match t {
-        Target::Image { path, partition } => Some((path.to_string_lossy().to_lowercase(), *partition)),
-        _ => None,
-    };
-    let wanted = file(target)?;
-    let Ok(Response::Status { mounts, .. }) = ask(&Request::Status { seen: 0 }) else { return None };
-    mounts.into_iter().find(|m| file(&m.target).as_ref() == Some(&wanted))
+/// The mount of the image that `target` is in, going by what the service tells this person.
+fn mounted(target: &Target) -> Option<MountStatus> {
+    let Target::Image { .. } = target else { return None };
+    let Ok(Response::Status { mounts, .. }) = ipc::call(&Request::Status { seen: 0 }) else { return None };
+    mounts.into_iter().find(|m| !m.pending && m.target.same_image(target))
+}
+
+/// Why `target` couldn't be opened. An image that is mounted is open to nobody else.
+fn explain(target: &Target, e: fscore::FsError) -> String {
+    mounted(target).map_or_else(|| e.to_string(), |m| in_use(&m))
+}
+
+fn in_use(m: &MountStatus) -> String {
+    let whose = m.owner.as_ref().map_or_else(String::new, |o| format!(" for {o}"));
+    format!("the image is mounted at {0}{whose}. Use {0}\\, or unmount it first", m.mount_point)
 }
 
 /// What to ask the service so that `name` mounts automatically from now on, or no longer does.
-/// A mounted image is open to nobody else, so what is in it has to come from the service.
+/// If it is mounted, nobody else can open it, and what is in it comes from the service.
 pub fn automount_request(
     on: bool,
     name: &str,
@@ -235,8 +241,10 @@ pub fn automount_request(
     ask: &dyn Fn(&Request) -> std::io::Result<Response>,
 ) -> Result<Request, String> {
     let target = parse_target(name);
-    let (target, uuid) = match mounted(&target, ask).filter(|m| !m.uuid.is_empty()) {
-        Some(m) => (m.target, m.uuid),
+    let (target, uuid) = match ipc::describe(&target, ask) {
+        Some(v) if v.encrypted => return Err(crate::service::NO_AUTO_ENCRYPTED.into()),
+        Some(Volume { error: Some(e), .. }) => return Err(e),
+        Some(v) => (v.target, v.uuid),
         None if volumes::luks_header(&target).is_some() => return Err(crate::service::NO_AUTO_ENCRYPTED.into()),
         None => (target, open_for_reading(name)?.info().uuid),
     };
@@ -255,8 +263,16 @@ pub fn automount_request(
 
 fn cmd_info(target: &str) -> Result<(), String> {
     let encryption = volumes::luks_header(&parse_target(target)).map(|h| format!("LUKS{}, {}", h.version, h.summary().join(", ")));
-    let fs = open_for_reading(target)?;
-    let i = fs.info();
+    let (i, mount) = match open_for_reading(target) {
+        Ok(fs) => (fs.info(), None),
+        Err(e) => {
+            let known = ipc::describe(&parse_target(target), &ipc::call).filter(|v| v.error.is_none()).ok_or(e)?;
+            if known.encrypted {
+                println!("Encryption: LUKS");
+            }
+            (known.info(), Some(known.target))
+        }
+    };
     if let Some(e) = encryption {
         println!("Encryption: {e}");
     }
@@ -264,10 +280,16 @@ fn cmd_info(target: &str) -> Result<(), String> {
     println!("Label:      {}", i.label);
     println!("UUID:       {}", i.uuid);
     println!("Size:       {} ({} free)", human(i.total_bytes), human(i.free_bytes));
-    println!("Block size: {}", i.block_size);
+    if i.block_size != 0 {
+        println!("Block size: {}", i.block_size);
+    }
     println!("Features:   {}", i.features.join(" "));
-    if i.ro_reasons.is_empty() {
-        println!("Writing:    available for explicit offline imports");
+    match mount.map(|t| (mounted(&t), t)) {
+        Some((Some(m), t)) if m.target == t => println!("Mounted:    at {}", m.mount_point),
+        Some((Some(m), _)) => println!("Mounted:    another partition of the image, at {}", m.mount_point),
+        Some((None, _)) => {}
+        None if i.ro_reasons.is_empty() => println!("Writing:    available for explicit offline imports"),
+        None => {}
     }
     for r in &i.ro_reasons {
         println!("Read-only:  {r}");
@@ -397,7 +419,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             if !meta.is_file() { return Err("choose a regular file".into()); }
             crate::import::validate(dest).map_err(|e| e.to_string())?;
             let opts = MountOpts { write: true, cache_bytes: 0 };
-            let (fs, _) = volumes::open_with_devices(&target, opts, key.as_ref(), Some(uuid)).map_err(|e| e.to_string())?;
+            let (fs, _) = volumes::open_with_devices(&target, opts, key.as_ref(), Some(uuid)).map_err(|e| explain(&target, e))?;
             let result = crate::import::copy_new(&*fs, &mut input, meta.len(), dest);
             fs.unmount().map_err(|e| format!("Commit failed. Check the volume before retrying. {e}"))?;
             result.map_err(|e| e.to_string())?;
@@ -457,7 +479,12 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             let (mode, target) = (args.first().cloned().ok_or(USAGE)?, args.get(1).cloned().ok_or(USAGE)?);
             if !matches!(mode.as_str(), "on" | "off") { return Err(USAGE.into()); }
             let point = args.get(2).map_or("", String::as_str);
-            call(&automount_request(mode == "on", &target, point, write, &ipc::call)?)?;
+            let r = automount_request(mode == "on", &target, point, write, &ipc::call)?;
+            let rule = if let Request::SetAutomount { mount: Some(m), .. } = &r { Some(m.target.clone()) } else { None };
+            call(&r)?;
+            if let Some(m) = rule.and_then(|t| mounted(&t).filter(|m| m.target != t)) {
+                println!("Saved. An image can only have one partition mounted at a time, and {} has another one now.", m.mount_point);
+            }
         }
         "sync" => {
             call(&Request::Sync)?;
@@ -528,6 +555,14 @@ mod tests {
             let error = run(args.into_iter().map(String::from).collect()).unwrap_err();
             assert!(error.contains("read-only"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_mounted_image_says_where_it_is() {
+        let mut m = MountStatus::pending(parse_target(r"C:\a.img"), "Z:".into());
+        assert_eq!(in_use(&m), r"the image is mounted at Z:. Use Z:\, or unmount it first");
+        m.owner = Some(r"PC\maya".into());
+        assert_eq!(in_use(&m), r"the image is mounted at Z: for PC\maya. Use Z:\, or unmount it first");
     }
 
     #[test]
