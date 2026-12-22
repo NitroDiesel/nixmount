@@ -265,53 +265,8 @@ impl View {
                 }
             }
         };
-        /// One failed thread stops the others, even by a panic.
-        struct Finished<'a>(&'a AtomicBool, bool);
-        impl Drop for Finished<'_> {
-            fn drop(&mut self) {
-                if !self.1 {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-        }
-        thread::scope(|scope| {
-            let workers: Vec<_> = (0..WORKERS)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut finished = Finished(stop, false);
-                        let result = answer();
-                        finished.1 = result.is_ok();
-                        result
-                    })
-                })
-                .collect();
-            let done = AtomicBool::new(false);
-            let done = &done;
-            thread::scope(|scope| {
-                let ticker = scope.spawn(move || {
-                    let second = Duration::from_secs(1);
-                    let mut next = Instant::now() + second;
-                    while !done.load(Ordering::Acquire) {
-                        let now = Instant::now();
-                        if now < next {
-                            thread::park_timeout(next - now);
-                        } else {
-                            next = now + second;
-                            self.service.tick();
-                        }
-                    }
-                });
-                let mut result = Ok(0);
-                for worker in workers {
-                    let one = worker
-                        .join()
-                        .unwrap_or_else(|_| Err(io::Error::other("a request crashed the service")));
-                    result = result.and_then(|all| Ok(all + one?));
-                }
-                done.store(true, Ordering::Release);
-                ticker.thread().unpark();
-                result
-            })
+        work(stop, &answer, Duration::from_secs(1), &|| {
+            self.service.tick()
         })
     }
 
@@ -321,6 +276,65 @@ impl View {
             .detach()
             .map_err(|e| io::Error::other(format!("detach session {}: {e}", self.id)))
     }
+}
+
+/// Runs `answer` on several threads until each has returned, and `tick` on
+/// another one every `period` meanwhile. A failure or a panic in any of them
+/// sets `stop` and is the result: without the ticks nothing would be committed
+/// any more, while everything still looked fine.
+fn work(
+    stop: &AtomicBool,
+    answer: &(dyn Fn() -> io::Result<usize> + Sync),
+    period: Duration,
+    tick: &(dyn Fn() + Sync),
+) -> io::Result<usize> {
+    /// One failed thread stops the others, even by a panic.
+    struct Finished<'a>(&'a AtomicBool, bool);
+    impl Drop for Finished<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+    }
+    let crashed = |what: &str| Err(io::Error::other(format!("{what} crashed")));
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut finished = Finished(stop, false);
+                    let result = answer();
+                    finished.1 = result.is_ok();
+                    result
+                })
+            })
+            .collect();
+        let ticker = scope.spawn(|| {
+            let mut finished = Finished(stop, false);
+            let mut next = Instant::now() + period;
+            while !done.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now < next {
+                    thread::park_timeout(next - now);
+                } else {
+                    next = now + period;
+                    tick();
+                }
+            }
+            finished.1 = true;
+        });
+        let mut result = Ok(0);
+        for worker in workers {
+            let one = worker.join().unwrap_or_else(|_| crashed("a request"));
+            result = result.and_then(|all| Ok(all + one?));
+        }
+        done.store(true, Ordering::Release);
+        ticker.thread().unpark();
+        // Joined here, or its panic would go on in this thread.
+        let ticked = ticker.join().or_else(|_| crashed("a commit").map(drop));
+        result.and_then(|all| ticked.map(|()| all))
+    })
 }
 
 /// Ends the use of a drive while its workers keep answering.
@@ -556,5 +570,65 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         let _ = self.remove();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const PERIOD: Duration = Duration::from_millis(5);
+
+    /// Stands in for a worker: it looks at the flag as often as the driver lets it.
+    fn idle(stop: &AtomicBool) -> io::Result<usize> {
+        while !stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(1)
+    }
+
+    #[test]
+    fn a_commit_that_panics_ends_the_drive_with_an_error() {
+        let stop = AtomicBool::new(false);
+        let result = work(&stop, &|| idle(&stop), PERIOD, &|| panic!("injected"));
+        assert_eq!(result.unwrap_err().to_string(), "a commit crashed");
+        assert!(stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_request_that_panics_or_fails_does_too() {
+        for panics in [true, false] {
+            let (stop, first) = (AtomicBool::new(false), AtomicBool::new(true));
+            let answer = || {
+                if first.swap(false, Ordering::AcqRel) {
+                    assert!(!panics, "injected");
+                    return Err(io::Error::other("a request failed"));
+                }
+                idle(&stop)
+            };
+            let e = work(&stop, &answer, PERIOD, &|| {}).unwrap_err();
+            let expected = if panics {
+                "a request crashed"
+            } else {
+                "a request failed"
+            };
+            assert_eq!(e.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_drive_that_is_stopped_ends_well() {
+        let (stop, ticks) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let tick = || {
+            if ticks.fetch_add(1, Ordering::AcqRel) == 3 {
+                stop.store(true, Ordering::Release);
+            }
+        };
+        assert_eq!(
+            work(&stop, &|| idle(&stop), PERIOD, &tick).unwrap(),
+            WORKERS
+        );
+        assert!(ticks.load(Ordering::Acquire) > 3);
     }
 }

@@ -91,6 +91,11 @@ impl Drive {
         })?;
         drop(fs);
         let shared = Arc::new(Shared::default());
+        // Held until the letter is there or has been taken back. Should the drive end by itself
+        // meanwhile, that waits for this, and so does the claim. Otherwise the letter could be
+        // taken back only once the driver has its next drive, and it would be that one's.
+        let held = shared.clone();
+        let mut mapping = lock(&held.mapping);
         let (send, done) = mpsc::channel();
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -103,16 +108,11 @@ impl Drive {
             .map_err(|e| format!("could not serve the drive: {e}"))?;
         let drive = Drive { shared, control: Arc::new(Mutex::new(control)), done };
         // Windows looks at a new drive as soon as it has a letter, so it is served first.
-        match Mapping::new(letter) {
-            Ok(m) => *lock(&drive.shared.mapping) = Some(m),
-            Err(e) => {
-                let _ = drive.finish(Duration::from_secs(30));
-                return Err(format!("could not assign {letter}: {e}"));
-            }
-        }
-        if drive.lost().is_some() {
-            // It ended before the letter was there to be removed.
-            lock(&drive.shared.mapping).take();
+        let mapped = Mapping::new(letter).map(|m| *mapping = Some(m));
+        drop(mapping);
+        if let Err(e) = mapped {
+            let lost = drive.finish(Duration::from_secs(30)).err();
+            return Err(lost.unwrap_or_else(|| format!("could not assign {letter}: {e}")));
         }
         Ok(drive)
     }
@@ -164,8 +164,10 @@ fn serve(view: View, control: &Control, shared: &Shared, stats: &Stats, on_loss:
             _ => {}
         }
     };
-    let result = view.run(&shared.stop, &count);
-    if result.is_err() {
+    // However it ends, unless it was asked to, the drive is lost: the letter has to go, and its
+    // owner has to hear of it.
+    let result = catch_unwind(AssertUnwindSafe(|| view.run(&shared.stop, &count)));
+    if !matches!(result, Ok(Ok(_))) {
         lock(&shared.lost).get_or_insert_with(|| FAILED.into());
     }
     let lost = lock(&shared.lost).clone();
@@ -182,3 +184,6 @@ fn serve(view: View, control: &Control, shared: &Shared, stats: &Stats, on_loss:
     let _ = control.cancel();
     closed.map_err(|e| format!("the last changes could not be saved: {e}"))
 }
+
+#[cfg(test)]
+mod lab;
