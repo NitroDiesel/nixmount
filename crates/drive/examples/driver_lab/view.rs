@@ -114,6 +114,30 @@ fn disconnect_checks() -> io::Result<()> {
     assert_eq!(probe(&mut owner, &id), Err(Refusal::Busy));
     serving(&owner, &id, &service, move || drop(handles));
     println!("500 open handles and their cleanup passed");
+    // Anyone with a control handle can use up a wake-up. The request behind it
+    // must still be answered, long before the driver gives up on the service.
+    let start = Instant::now();
+    let done = AtomicBool::new(false);
+    let strangers: Vec<_> = (0..4)
+        .map(|_| LabDevice::open())
+        .collect::<io::Result<_>>()?;
+    thread::scope(|scope| -> io::Result<()> {
+        let _done = Stop(&done);
+        for mut stranger in strangers {
+            let (done, id) = (&done, &id);
+            scope.spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    assert_eq!(stranger.call(LAB_WAIT, id), Err(Refusal::Denied));
+                }
+            });
+        }
+        serving(&owner, &id, &service, || {
+            (0..5).try_for_each(|_| open_root().map(drop))
+        })
+    })?;
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    println!("requests survived stolen wake-ups for {took:?}");
     for stall in [false, true] {
         drive.verify()?;
         let root = serving(&owner, &id, &service, || -> io::Result<_> {

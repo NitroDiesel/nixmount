@@ -186,12 +186,12 @@ mod exchange {
         unsafe { KeSetEvent(answered(slot), 0, false) };
     }
 
-    pub(super) fn wait_for_request() -> bool {
+    /// Only a hint. Another caller may have used up the wake-up of a request
+    /// that is still waiting, so look for one after a timeout as well.
+    pub(super) fn wait_for_request() {
         // SAFETY: bounded non-alertable wait at PASSIVE_LEVEL without a lock.
         // The fetch that follows checks the owner and session.
-        unsafe {
-            KeWaitForSingleObject((&raw mut POSTED).cast(), 0, 0, false, &IDLE) == STATUS_SUCCESS
-        }
+        unsafe { KeWaitForSingleObject((&raw mut POSTED).cast(), 0, 0, false, &IDLE) };
     }
 
     impl State {
@@ -405,8 +405,8 @@ pub unsafe fn control(
         );
     }
     #[cfg(feature = "lab")]
-    if code == broker::LAB_WAIT && !wait_for_request() {
-        return (STATUS_DEVICE_BUSY, 0);
+    if code == broker::LAB_WAIT {
+        wait_for_request();
     }
     QUEUE.with(|q| {
         // SAFETY: these exact METHOD_BUFFERED codes provide one resident buffer
