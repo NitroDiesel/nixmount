@@ -17,7 +17,10 @@ use std::{
     os::windows::{fs::FileExt, fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +38,7 @@ pub(super) fn run() -> io::Result<()> {
             interrupted(kind, round).at(format_args!("{kind} killed service {round}"))?;
         }
         unplugged(kind, compressed).at(format_args!("{kind} detached disk"))?;
+        cancelled(kind, compressed).at(format_args!("{kind} slow failed image"))?;
     }
     outlived("btrfs").at("files that outlive the service")?;
     println!("loss checks passed");
@@ -147,8 +151,118 @@ fn outlived(kind: &str) -> io::Result<()> {
     delete_points()?;
     // Closing any control handle lets go of the files of ended sessions.
     drop(LabDevice::open()?);
-    println!("{kind}: mapped files and a program outlived the service");
+    let took = driver_unloads()?;
+    println!("{kind}: mapped files and a program outlived the service, unloaded in {took:?}");
     Ok(())
+}
+
+/// Stops the driver, which ends with its unload, and starts it again.
+fn driver_unloads() -> io::Result<Duration> {
+    let sc = |verb: &str| -> io::Result<String> {
+        let out = Command::new(r"C:\Windows\System32\sc.exe")
+            .args([verb, "NixMountLab"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        ensure!(out.status.success(), "sc {verb}: {text}");
+        Ok(text)
+    };
+    let start = Instant::now();
+    sc("stop")?;
+    // STOPPED means unloaded. A driver whose objects are still in use stays in
+    // STOP_PENDING.
+    while !sc("query")?.contains("STOPPED") {
+        ensure!(start.elapsed() < SOON, "the driver is still loaded");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let took = start.elapsed();
+    sc("start")?;
+    Ok(took)
+}
+
+/// An image that fails at some point and then takes long to let go of.
+struct Failing {
+    image: FileDev,
+    failed: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+impl Failing {
+    /// Longer than any request may take to fail.
+    const LAG: Duration = Duration::from_secs(8);
+
+    fn check(&self) -> fscore::Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("the test image failed").into());
+        }
+        Ok(())
+    }
+}
+
+impl BlockDev for Failing {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> fscore::Result<()> {
+        self.image.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, data: &[u8]) -> fscore::Result<()> {
+        self.check()?;
+        self.image.write_at(off, data)
+    }
+    fn flush(&self) -> fscore::Result<()> {
+        self.check()?;
+        self.image.flush()
+    }
+    fn len(&self) -> u64 {
+        self.image.len()
+    }
+}
+
+impl Drop for Failing {
+    fn drop(&mut self) {
+        thread::sleep(Self::LAG);
+        self.released.store(true, Ordering::Release);
+    }
+}
+
+/// Applications must not wait until a failed image is closed. Reads still work
+/// here, so what only reads ends with the cancelled session and nothing else.
+fn cancelled(kind: &str, compressed: &[u8]) -> io::Result<()> {
+    let path = Path::new(LAB).join(format!("loss-{:x}.img", stamp()?));
+    let bytes = decompress(compressed)?;
+    let image = FileDev::new_lab_image(&path, bytes.len() as u64).map_err(io::Error::other)?;
+    image.write_at(0, &bytes).map_err(io::Error::other)?;
+    image.flush().map_err(io::Error::other)?;
+    let (failed, released) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let dev = Failing {
+        image,
+        failed: failed.clone(),
+        released: released.clone(),
+    };
+    let fs = mount(kind, Arc::new(dev), true)?;
+    let mut kept = None;
+    let ended = managed(fs, true, Some('Z'), None, &|_| {}, |drive, _, _| {
+        let result = storm(kind, drive, 400, || {
+            failed.store(true, Ordering::Release);
+            Ok(())
+        });
+        ensure!(
+            !released.load(Ordering::Acquire),
+            "requests waited until the image was closed"
+        );
+        kept = Some(result?);
+        Ok(())
+    });
+    let kept = match (kept, ended) {
+        (Some(kept), Err(_)) => kept,
+        (None, Err(e)) => return Err(e),
+        (_, Ok(_)) => return Err(io::Error::other("the failure was not reported")),
+    };
+    ensure!(
+        released.load(Ordering::Acquire),
+        "the image was not closed at all"
+    );
+    recovered(kind, &format!("loss-{kind}-failed"), &path, &kept)?;
+    println!("{kind}: every request failed before the image was closed");
+    fs::remove_file(path)
 }
 
 /// The service survives, but the disk with the image does not.
