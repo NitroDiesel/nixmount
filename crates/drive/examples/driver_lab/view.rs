@@ -421,13 +421,18 @@ fn serve(
             Ok::<_, io::Error>(all + worker.join().expect("worker panicked")?)
         })
     });
+    let mut cancel = || {
+        link.call(CANCEL, &id)
+            .map_err(|e| io::Error::other(format!("cancel session {session}: {e:?}")))
+    };
+    // After a failure nobody answers anymore, and unmounting a broken image can
+    // take long. Applications should not wait for that.
+    let failed = result.is_err().then(&mut cancel);
     // The final unmount, and a writable engine's last write.
     let detached = service
         .detach()
         .map_err(|e| io::Error::other(format!("detach session {session}: {e:?}")));
-    let cancelled = link
-        .call(CANCEL, &id)
-        .map_err(|e| io::Error::other(format!("cancel session {session}: {e:?}")));
+    let cancelled = failed.unwrap_or_else(cancel);
     let served = result?;
     cancelled?;
     detached?;
