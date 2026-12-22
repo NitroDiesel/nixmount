@@ -76,7 +76,7 @@ fn start(fs: Arc<Faulty>, flag: &Arc<AtomicBool>) -> (std::result::Result<Drive,
     let on_loss = move || {
         count.fetch_add(1, Ordering::AcqRel);
     };
-    (Drive::start(claim, fs, LETTER, Grant::Administrators, Arc::default(), on_loss), losses)
+    (Drive::start(claim, fs, LETTER, Grant::Administrators, Arc::default(), Arc::new(|| FAILED.into()), on_loss), losses)
 }
 
 fn until(what: &str, limit: u64, f: impl Fn() -> bool) {

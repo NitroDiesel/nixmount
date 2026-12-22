@@ -125,6 +125,7 @@ pub(crate) struct Fs {
     pub ro_reasons: Vec<String>,
     pub notes: Vec<String>,
     pub features: Vec<String>,
+    pub unclosed: Option<String>,
     /// Savepoint of the operation in progress, for rollback on failure.
     pub undo: Option<Undo>,
 }

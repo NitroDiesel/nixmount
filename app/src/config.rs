@@ -33,7 +33,14 @@ pub struct Config {
     /// their own, see `images`.
     #[serde(default)]
     pub images: Vec<PathBuf>,
+    /// The last writable mount of each partition: its UUID, and how the volume identifies the
+    /// mount. If that was cut off, this PC may pick it up again, and nobody else's mount.
+    #[serde(default)]
+    pub mounted: Vec<(String, String)>,
 }
+
+/// How many of those are kept.
+const MOUNTED: usize = 64;
 
 const FILE: &str = "config.json";
 const TEMPORARY: &str = "config.tmp";
@@ -49,6 +56,19 @@ fn old_dir() -> PathBuf {
 }
 
 impl Config {
+    /// Remembers that this PC mounts a partition for writing.
+    pub fn note_mount(&mut self, uuid: &str, mount: &str) {
+        self.mounted.retain(|(u, _)| u != uuid);
+        let extra = (self.mounted.len() + 1).saturating_sub(MOUNTED);
+        self.mounted.drain(..extra);
+        self.mounted.push((uuid.into(), mount.into()));
+    }
+
+    /// This PC's last writable mount of a partition.
+    pub fn cut_off(&self, uuid: &str) -> Option<&str> {
+        self.mounted.iter().find(|(u, _)| u == uuid).map(|(_, mount)| mount.as_str())
+    }
+
     pub fn load() -> Result<Config, String> {
         let folder = dir();
         if folder.try_exists().map_err(|e| e.to_string())? && !locked_down(&folder) {
@@ -222,6 +242,19 @@ mod tests {
         assert!(update_settings(&dir, |c| c.images.clear()).is_err());
         assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), b"broken");
         remove_from(&dir);
+    }
+
+    #[test]
+    fn the_last_mount_of_each_volume_is_remembered() {
+        let mut c = Config::default();
+        c.note_mount("a", "1@1");
+        c.note_mount("b", "1@1");
+        c.note_mount("a", "2@5");
+        assert_eq!((c.cut_off("a"), c.cut_off("b"), c.cut_off("c")), (Some("2@5"), Some("1@1"), None));
+        (0..100).for_each(|i| c.note_mount(&format!("{i}"), "1@1"));
+        assert!(c.mounted.len() == MOUNTED && c.cut_off("a").is_none() && c.cut_off("99").is_some());
+        // Settings from before this was kept.
+        assert!(serde_json::from_str::<Config>("{}").unwrap().mounted.is_empty());
     }
 
     #[test]

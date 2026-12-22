@@ -5,6 +5,7 @@ use crate::caller::Caller;
 use crate::config::{Automount, Config};
 use crate::ipc::{self, Request, Response, ScrubState, Secret};
 use crate::mounts::{Found, MountRequest, Mounts, NEEDS_ADMIN};
+use crate::disk::watch;
 use crate::volumes;
 use crate::wide;
 use fscore::{FileDev, Filesystem, FsError};
@@ -17,7 +18,7 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    RegisterDeviceNotificationW, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W,
+    RegisterDeviceNotificationW, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
 };
 
 pub const NAME: &str = "NixMount";
@@ -65,9 +66,40 @@ unsafe extern "system" fn control(code: u32, ty: u32, _data: *mut std::ffi::c_vo
             }
             NO_ERROR
         }
+        SERVICE_CONTROL_POWEREVENT => {
+            match ty {
+                PBT_APMSUSPEND => before_sleep(),
+                PBT_APMRESUMEAUTOMATIC => after_sleep(),
+                _ => {}
+            }
+            NO_ERROR
+        }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
         _ => ERROR_CALL_NOT_IMPLEMENTED,
     }
+}
+
+/// How long Windows is kept from sleeping. It doesn't wait for much longer.
+const SLEEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Saves everything and lets nothing more reach the disks: Linux may start before Windows wakes
+/// up. "Shut down" is one of these too, unless fast startup is off.
+fn before_sleep() {
+    let (send, done) = std::sync::mpsc::channel();
+    // On its own thread, because a broken disk can take forever.
+    std::thread::spawn(move || {
+        if let Some(s) = STATE.get() { let _ = s.mounts.sync_all(); }
+        watch::hold();
+        let _ = send.send(());
+    });
+    let _ = done.recv_timeout(SLEEP_LIMIT);
+}
+
+/// Gives up what somebody else changed meanwhile, or took away.
+fn after_sleep() {
+    watch::release();
+    std::thread::spawn(|| if let Some(s) = STATE.get() { s.mounts.prune_missing() });
+    device_changed();
 }
 
 /// Reacts to disks coming and going. One unplug raises a burst of events, and control
@@ -117,7 +149,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let mounts = Arc::new(Mounts::default());
     let _ = STATE.set(State { mounts: mounts.clone(), ..State::default() });
     watch_devices(h);
-    set_state(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN, NO_ERROR);
+    set_state(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_POWEREVENT, NO_ERROR);
     // Scanning disks can take a while, and the service manager shouldn't wait for it.
     std::thread::spawn(move || {
         // A service that was killed can have left the letter of a drive that no longer works.
@@ -170,7 +202,7 @@ fn automount(mounts: &Arc<Mounts>) -> bool {
         return true;
     }
     let present = volumes::scan_disks();
-    let mounted = mounts.projected_uuids();
+    let mounted = mounts.trusted_uuids();
     let is_image = |a: &Automount| matches!(a.mount.target, volumes::Target::Image { .. });
     // An image file never gets unplugged, so its dismissal lasts until the service restarts.
     dismissed().retain(|u| {
@@ -271,7 +303,7 @@ fn handle(who: &Caller, r: Request) -> Response {
             };
             // Dismissed before it is detached, or an automount running now would see a
             // remembered volume that is neither mounted nor dismissed, and bring it back.
-            let uuid = found.projected_uuid();
+            let uuid = found.trusted_uuid();
             if let Some(u) = &uuid {
                 dismissed().insert(u.clone());
             }

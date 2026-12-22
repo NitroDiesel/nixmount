@@ -1,5 +1,6 @@
 //! What can be mounted, and how to open it.
-use crate::disk::{self, RawDev};
+use crate::config::Config;
+use crate::disk::{self, safe, watch::Watched, RawDev};
 use btrfs::Btrfs;
 use ext4::Ext4;
 use fscore::part::{self, FsKind};
@@ -125,6 +126,65 @@ pub fn devices(target: &Target, write: bool) -> Result<Devices> {
     }
 }
 
+/// Opens a volume for writing, if everything speaks for that. If not, it is only for reading, and
+/// comes with the reasons. An image file is opened as it is: the engine's own checks do there.
+///
+/// A partition is looked at along with everything else that is on the disks of this PC, and once
+/// more when nobody else can touch it any longer. What an encrypted one holds takes its key.
+pub fn devices_to_write(target: &Target, key: Option<&luks::Key>) -> Result<(Devices, Vec<String>)> {
+    if matches!(target, Target::Image { .. }) {
+        return Ok((devices(target, true)?, vec![]));
+    }
+    let listed = scan_disks().into_iter().find(|v| v.target == *target);
+    let Some(listed) = listed else {
+        return Err(FsError::Unsupported("there is no Linux volume there, or Windows uses it itself".into()));
+    };
+    if listed.encrypted && key.is_none() || !listed.ro_reasons.is_empty() {
+        return Ok((devices(target, false)?, listed.ro_reasons));
+    }
+    let devs = devices(target, true)?;
+    let reasons = objections(&devs, &open_devices(devs.clone(), PEEK, key, None)?.0.info(), &saved_mounts());
+    if reasons.is_empty() {
+        return Ok((devs, reasons));
+    }
+    // The lock has to go first.
+    drop(devs);
+    Ok((devices(target, false)?, reasons))
+}
+
+/// Partitions that notice when something else has written to them, and those once more to ask.
+pub fn watch(devs: Devices) -> Result<(Devices, Vec<Arc<Watched>>)> {
+    let watched = devs.into_iter().map(|d| Watched::new(d).map(Arc::new)).collect::<Result<Vec<_>>>()?;
+    Ok((watched.iter().map(|w| w.clone() as _).collect(), watched))
+}
+
+/// Opens a volume to change it right away, or says why that isn't safe.
+pub fn open_to_write(target: &Target, key: Option<&luks::Key>, expected_uuid: &str) -> Result<Arc<dyn Filesystem>> {
+    let (devs, reasons) = devices_to_write(target, key)?;
+    if let Some(why) = reasons.first() {
+        return Err(FsError::Unsupported(why.clone()));
+    }
+    let opts = MountOpts { write: true, cache_bytes: 0 };
+    let devs = if matches!(target, Target::Image { .. }) { devs } else { watch(devs)?.0 };
+    open_devices(devs, opts, key, Some(expected_uuid)).map(|(fs, _)| fs)
+}
+
+/// Everything that speaks against writing to a volume on a disk that is open, apart from what is
+/// elsewhere on this PC.
+fn objections(devs: &Devices, info: &VolumeInfo, saved: &Config) -> Vec<String> {
+    let mut all = info.ro_reasons.clone();
+    for d in devs {
+        all.extend(safe::objections(d.as_ref(), info, saved.cut_off(&info.uuid)));
+    }
+    all.dedup();
+    all
+}
+
+/// The settings, for the mounts that were cut off. Without them there were none.
+fn saved_mounts() -> Config {
+    Config::load().unwrap_or_default()
+}
+
 /// The encryption header, if `target` is a LUKS volume. Reading it needs no passphrase.
 pub fn luks_header(target: &Target) -> Option<luks::Header> {
     luks_on(&devices(target, false).ok()?)
@@ -203,7 +263,8 @@ pub fn open_devices(
     Ok((fs, devs))
 }
 
-fn enrich(v: &mut Volume, devs: Result<Devices>) {
+/// Fills in what a volume holds, and hands it back if it can be read.
+fn enrich(v: &mut Volume, devs: Result<Devices>) -> Option<(Arc<dyn Filesystem>, Devices)> {
     if let Some(h) = devs.as_ref().ok().and_then(luks_on) {
         v.encrypted = true;
         v.locked = true;
@@ -211,15 +272,19 @@ fn enrich(v: &mut Volume, devs: Result<Devices>) {
         v.label = h.label.clone();
         v.uuid = h.uuid.clone();
         v.features = h.summary();
-        return;
+        return None;
     }
     match devs.and_then(|d| open_devices(d, PEEK, None, None)) {
-        Ok((fs, _)) => fill_from(v, &fs.info()),
+        Ok(opened) => {
+            fill_from(v, &opened.0.info());
+            return Some(opened);
+        }
         Err(FsError::Io(e)) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) => {
             v.error = Some("In use by another program, or mounted by somebody else".into());
         }
         Err(e) => v.error = Some(reason(e)),
     }
+    None
 }
 
 /// An error in the words that are meant for people.
@@ -256,9 +321,16 @@ pub fn fill_from(v: &mut Volume, info: &VolumeInfo) {
     }
 }
 
-/// Lists Linux volumes on the physical disks, merging multi-device Btrfs filesystems.
+/// Lists Linux volumes on the physical disks, merging multi-device Btrfs filesystems. Whatever
+/// speaks against writing to one is among its reasons.
 pub fn scan_disks() -> Vec<Volume> {
     let found = disk::scan();
+    let saved = saved_mounts();
+    let is_asleep = |p: &disk::FoundPartition| {
+        let dev = RawDev::open(p.disk, p.part, false).ok().filter(|_| p.kind == FsKind::Swap);
+        dev.is_some_and(|d| part::hibernated(&mut |off, buf| d.read_at(off, buf)))
+    };
+    let mut hibernated = found.iter().any(is_asleep);
     let mut out: Vec<Volume> = vec![];
     // The filesystem id of each multi-device Btrfs, and the partitions that belong to it.
     type Group = ([u8; 16], Vec<(u32, u32)>);
@@ -297,9 +369,31 @@ pub fn scan_disks() -> Vec<Volume> {
                 *members = g.1.clone();
             }
         }
-        if v.mountable {
-            enrich(v, devices(&v.target, false));
+        if !v.mountable {
+            continue;
         }
+        let opened = enrich(v, devices(&v.target, false));
+        let on = |p: &disk::FoundPartition| match &v.target {
+            Target::Partition { disk, part } => (p.disk, p.part) == (*disk, *part),
+            Target::Group { members } => members.contains(&(p.disk, p.part)),
+            Target::Image { .. } => false,
+        };
+        let mut reasons = vec![];
+        if found.iter().any(|p| p.protected && on(p)) {
+            reasons.push(safe::PROTECTED.into());
+        }
+        if matches!(v.target, Target::Group { .. }) {
+            reasons.push(safe::SPREAD.into());
+        }
+        if let Some((fs, devs)) = opened {
+            reasons.extend(objections(&devs, &fs.info(), &saved));
+            hibernated = hibernated || safe::hibernated_in_file(&*fs);
+        }
+        v.ro_reasons = reasons;
+    }
+    if hibernated {
+        // Whatever it had mounted, on any disk, is only up to date in its memory.
+        out.iter_mut().filter(|v| v.mountable).for_each(|v| v.ro_reasons.insert(0, safe::HIBERNATED.into()));
     }
     out
 }
@@ -318,7 +412,7 @@ pub fn describe_opened(path: &Path, file: Result<Arc<dyn BlockDev>>) -> Volume {
 pub fn describe_partition(path: &Path, partition: Option<u32>, file: Result<Arc<dyn BlockDev>>) -> Volume {
     let mut v = unread(&Target::Image { path: path.to_path_buf(), partition }, "image");
     v.size = file.as_ref().map_or(0, |f| f.len());
-    enrich(&mut v, file.and_then(|f| image_devices(f, partition)));
+    let _ = enrich(&mut v, file.and_then(|f| image_devices(f, partition)));
     if v.error.is_some() {
         v.mountable = false;
     }

@@ -533,7 +533,7 @@ fn write_warning(v: &Volume, auto: bool) -> (String, String) {
     let text = format!(
         "{what}\n\nIf {}, or the volume is in use anywhere else, writing can destroy data. Shut Linux down fully \
          first{every}, and keep a backup of anything you can't lose.",
-        if is_image(v) { "a virtual machine using this image is running or suspended" } else { "Linux is hibernated on this disk" }
+        if is_image(v) { "a virtual machine using this image is running or suspended" } else { "Linux is hibernated or asleep" }
     );
     (title, text)
 }
@@ -781,9 +781,14 @@ impl App {
         v.mountable && !(self.projected && v.encrypted)
     }
 
-    /// Whether mounting `v` gives it a real drive, which the driver only does for images.
+    /// Whether mounting `v` gives it a real drive, now or once the driver is free. A disk can have
+    /// a view meanwhile, and one volume on several disks never has anything else.
     fn by_driver(&self, v: &Volume) -> bool {
-        is_image(v) && self.driver != DriverState::Missing
+        match v.target {
+            Target::Image { .. } => self.driver != DriverState::Missing,
+            Target::Partition { .. } => self.driver == DriverState::Ready,
+            Target::Group { .. } => false,
+        }
     }
 
     /// Whether the letter `v` has, or would get, is only a projection.
@@ -2137,7 +2142,7 @@ impl App {
                 v.filter(|v| self.letterable(v))?;
                 (
                     "The NixMount driver isn't running",
-                    "With it, an image gets a real drive that can be writable. NixMount doesn't install or start it: for now \
+                    "With it, images and disks get a real drive that can be writable. NixMount doesn't install or start it: for now \
                      it is a test build for lab PCs. You can still browse and export files here, or start NixMount as \
                      administrator for a read-only view in Explorer.",
                     "As administrator",
@@ -2289,8 +2294,9 @@ impl App {
         if let Some(m) = &opening {
             let whose = m.owner.as_ref().map_or_else(String::new, |o| format!(" for {o}"));
             let text = format!(
-                "NixMount is opening this{whose}, and keeps {} for it. If that takes long, another program may be holding on to the image.",
-                m.mount_point
+                "NixMount is opening this{whose}, and keeps {} for it. If that takes long, another program may be holding on to the {}.",
+                m.mount_point,
+                if is_image(&v) { "image" } else { "disk" }
             );
             y += self.canvas.paragraph(Rect::new(r.x, y, r.w, 0), &text, Font::Body, t.text) + self.canvas.px(16.0);
             let b = Rect::new(r.x, y, self.canvas.px(104.0), self.canvas.px(36.0));
@@ -2368,7 +2374,7 @@ impl App {
             notes.insert(0, format!("Mounted by {owner}."));
         }
         if self.projected && mounted.is_none() {
-            if projects {
+            if self.driver == DriverState::Missing {
                 // Why this one volume couldn't be written to matters only where others can.
                 reasons.clear();
             }
@@ -2380,9 +2386,11 @@ impl App {
                      files you open on this PC's disk. Browse files and export the ones you need.",
                 )
             } else if taken {
-                Some("The NixMount driver serves one drive at a time, and another image has it now. Unmount that one first.")
+                Some("The NixMount driver serves one drive at a time, and another volume has it now. Unmount that one first.")
             } else if usable && by_driver {
                 Some("While it is mounted, everybody signed in to this PC can read the drive. Only you and administrators can write to it, if you allow writing.")
+            } else if usable && self.driver == DriverState::InUse && matches!(v.target, Target::Partition { .. }) {
+                Some("The NixMount driver serves one drive at a time, and another volume has it now. Until that is unmounted, this can only be a read-only view.")
             } else if usable && is_image(&v) {
                 Some("The NixMount driver isn't running, so this can only be a read-only view. NixMount doesn't install the driver.")
             } else {
@@ -3238,11 +3246,11 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
         let target = Target::Image { path: r"C:\Users\maya\Images\debian.img".into(), partition: None };
         MountStatus { driver: true, owner: Some(r"WORKSHOP\maya".into()), ..MountStatus::pending(target, "Z:".into()) }
     });
-    let mounts = if verify || matches!(scene, "mounted" | "mounted-readonly" | "image-mounted") {
+    let mounts = if verify || matches!(scene, "mounted" | "mounted-readonly" | "image-mounted" | "disk-mounted") {
         vec![MountStatus {
             target: volumes[1].target.clone(),
             mount_point: "L:".into(),
-            read_only: scene == "mounted-readonly" || (!images && !crate::host::SUPPORTS_WRITES),
+            read_only: scene == "mounted-readonly" || (!images && scene != "disk-mounted" && !crate::host::SUPPORTS_WRITES),
             ro_reasons: vec![],
             notes: vec!["Journal recovered: 212 blocks replayed".into()],
             total_bytes: 238 * GB,
@@ -3252,7 +3260,7 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
             read_bytes: 1340 << 20,
             written_bytes: 72 << 20,
             subvolumes: vec![("@home".into(), false), ("snapshot-1731000000".into(), true)],
-            driver: images,
+            driver: images || scene == "disk-mounted",
             pending: false,
             owner: None,
         }]
@@ -3333,7 +3341,8 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     a.driver = match scene {
         "image" | "gone" | "no-images" => DriverState::Ready,
         "image-mounted" | "taken" => DriverState::InUse,
-        "opening" => DriverState::Ready,
+        "opening" | "disk" => DriverState::Ready,
+        "disk-mounted" => DriverState::InUse,
         _ => DriverState::Missing,
     };
     a.service = match scene {
@@ -3487,6 +3496,49 @@ mod tests {
         a.paint();
         assert!(offers(&a, Act::Unmount) && offers(&a, Act::OpenFolder));
         assert!(!offers(&a, Act::Snapshot) && !offers(&a, Act::DeleteSubvolume("@home".into())));
+    }
+
+    #[test]
+    fn a_disk_can_be_written_to_while_the_driver_is_free() {
+        let mut a = staged(true, "disk", 1000, 900, 1.0);
+        let log = connect(&mut a, |_| Response::Ok);
+        a.paint();
+        assert!(offers(&a, Act::Mount) && offers(&a, Act::ToggleWrite) && offers(&a, Act::ToggleAuto));
+        a.act(Act::ToggleWrite);
+        a.host.ask = |_, _, text| {
+            assert!(text.contains("hibernated") && text.contains("Shut Linux down"), "{text}");
+            false
+        };
+        a.act(Act::Mount);
+        assert!(a.busy.is_none() && log.lock().unwrap().is_empty(), "mounted without consent");
+        a.host.ask = |_, _, _| true;
+        a.act(Act::Mount);
+        assert_eq!(log_of(&mut a, &log)["Mount"]["mount"]["write"], true);
+
+        // A volume that something speaks against says so, and can't be switched.
+        let mut a = staged(true, "disk", 1000, 900, 1.0);
+        a.volumes[0].ro_reasons = vec!["Linux is hibernated".into()];
+        a.canvas.written = Some(vec![]);
+        a.paint_all();
+        assert!(offers(&a, Act::Mount) && !offers(&a, Act::ToggleWrite));
+        assert!(a.canvas.written.take().unwrap().iter().any(|t| format!("{t:?}").contains("Linux is hibernated")));
+        // So does one on several disks, which only gets a view.
+        let mut a = staged(true, "disk", 1000, 900, 1.0);
+        a.volumes[0].target = Target::Group { members: vec![(1, 1), (2, 1)] };
+        a.choices[0].write = true;
+        a.paint();
+        assert!(offers(&a, Act::Mount) && !offers(&a, Act::ToggleWrite));
+        assert!(!a.mount_request(&a.volumes[0], &a.choices[0]).write);
+
+        // Mounted, it can be unmounted, and the other disks can still be read.
+        let mut a = staged(true, "disk-mounted", 1000, 900, 1.0);
+        a.paint();
+        assert!(offers(&a, Act::Unmount) && !offers(&a, Act::Snapshot) && !a.projects(&a.volumes[1]));
+        a.selected = 0;
+        a.choices[0].write = true;
+        a.paint();
+        assert!(offers(&a, Act::Mount) && !offers(&a, Act::ToggleWrite));
+        assert!(!a.mount_request(&a.volumes[0], &a.choices[0]).write);
     }
 
     /// What the service was asked first, once the action is over.

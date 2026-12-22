@@ -117,6 +117,13 @@ fn write_blockers(sb: &[u8]) -> Vec<String> {
     reasons
 }
 
+/// Tells one mount that can write from every other: Linux and this engine both count them in the
+/// superblock, and note the time.
+fn mount_id(sb: &[u8]) -> String {
+    let time = sb.u32_at(0x2C) as u64 | (sb.u8_at(0x275) as u64) << 32;
+    format!("{}@{time}", sb.u16_at(0x34))
+}
+
 fn feature_names(compat: u32, incompat: u32, ro: u32) -> Vec<String> {
     let table: &[(u32, u32, &str)] = &[
         (0, COMPAT_HAS_JOURNAL, "has_journal"),
@@ -287,6 +294,7 @@ impl Ext4 {
             reasons.push("The superblock failed its checksum. Run e2fsck in Linux".into());
         }
         let state = sb.u16_at(0x3A);
+        let unclosed = (incompat & IN_RECOVER != 0 || state & 1 == 0).then(|| mount_id(&sb));
         if dev.len() < g.blocks * g.bs as u64 {
             reasons.push("The device is smaller than the filesystem, so it may be truncated".into());
         }
@@ -322,6 +330,7 @@ impl Ext4 {
             ro_reasons: vec![],
             notes: vec![],
             features: feature_names(compat, incompat, ro),
+            unclosed,
             undo: None,
             g,
             dev,
@@ -470,7 +479,9 @@ impl Fs {
             let v = self.sb.u32_at(0x60) | IN_RECOVER;
             self.sb.put_u32(0x60, v);
         }
-        self.write_sb_direct()
+        self.write_sb_direct()?;
+        self.unclosed = Some(mount_id(&self.sb));
+        Ok(())
     }
 
     /// Finishes deletions that a crash interrupted. The list of them can be long, so what is done
@@ -591,6 +602,7 @@ impl Fs {
             self.failure = Some(reason);
             return Err(e);
         }
+        self.unclosed = None;
         Ok(())
     }
 
@@ -609,6 +621,7 @@ impl Fs {
             ro_reasons: self.ro_reasons.clone(),
             notes: self.notes.clone(),
             features: self.features.clone(),
+            unclosed: self.unclosed.clone(),
         }
     }
 }

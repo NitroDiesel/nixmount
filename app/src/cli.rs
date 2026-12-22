@@ -422,8 +422,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             let meta = input.metadata().map_err(|e| e.to_string())?;
             if !meta.is_file() { return Err("choose a regular file".into()); }
             crate::import::validate(dest).map_err(|e| e.to_string())?;
-            let opts = MountOpts { write: true, cache_bytes: 0 };
-            let (fs, _) = volumes::open_with_devices(&target, opts, key.as_ref(), Some(uuid)).map_err(|e| explain(&target, e))?;
+            let fs = volumes::open_to_write(&target, key.as_ref(), uuid).map_err(|e| explain(&target, e))?;
             let result = crate::import::copy_new(&*fs, &mut input, meta.len(), dest);
             fs.unmount().map_err(|e| format!("Commit failed. Check the volume before retrying. {e}"))?;
             result.map_err(|e| e.to_string())?;
@@ -449,8 +448,8 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 uid,
                 gid,
             };
-            // The service knows whether the driver runs, which is what can write to an image.
-            if fg || !matches!(req.target, Target::Image { .. }) { req.check_host(false)?; }
+            // The service knows whether the driver runs, which is what can write.
+            if fg { req.check_host(false)?; }
             if volumes::luks_header(&req.target).is_some() { MountRequest { write: false, ..req.clone() }.check_host(true)?; }
             let key = if crate::host::SUPPORTS_ENCRYPTED { key_for(&req.target, &name)? } else { None };
             if fg {
@@ -552,7 +551,7 @@ mod tests {
     fn projected_mode_rejects_writes_before_opening_the_target() {
         if crate::host::SUPPORTS_WRITES { return; }
         for args in [
-            vec!["mount", "1:3", "X:", "--rw"],
+            vec!["mount", "1:3", "X:", "--rw", "--foreground"],
             vec!["mount", "absent.img", "X:", "--rw", "--foreground"],
             vec!["automount", "on", "absent.img", "X:", "--rw"],
         ] {

@@ -98,16 +98,36 @@ pub fn probe(dev: &dyn BlockDev) -> FsKind {
     if h[512..520] == *b"LABELONE" {
         return FsKind::Lvm;
     }
-    if &h[4086..4096] == b"SWAPSPACE2" || &h[4086..4096] == b"SWAP-SPACE" {
+    if &h[4086..4096] == b"SWAPSPACE2" || &h[4086..4096] == b"SWAP-SPACE" || hibernated(&mut |off, b| dev.read_at(off, b)) {
         return FsKind::Swap;
     }
-    if peek(dev, 4096, 4).is_some_and(|m| m.u32_at(0) == 0xA92B4EFC) || h.u32_at(0) == 0xA92B4EFC {
+    if peek(dev, 4096, 4).is_some_and(|m| m.u32_at(0) == MD_MAGIC) || h.u32_at(0) == MD_MAGIC {
         return FsKind::MdRaid;
     }
     if peek(dev, 65536 + 1372, 4).is_some_and(|m| m.u32_at(0) == 0x19540119) {
         return FsKind::Bsd;
     }
     FsKind::Unknown
+}
+
+const MD_MAGIC: u32 = 0xA92B4EFC;
+
+/// Whether `dev` is one of the disks of a Linux RAID that keeps its own header at the end. The
+/// filesystem then looks as if this disk had it to itself.
+pub fn raid_member(dev: &dyn BlockDev) -> bool {
+    // Version 1.0 is 8 KiB from the end and 0.90 in the last whole 64 KiB, both rounded down.
+    let sectors = dev.len() / 512;
+    let ends = [sectors.checked_sub(16).map(|s| s & !7), (sectors & !127).checked_sub(128)];
+    ends.into_iter().flatten().any(|s| peek(dev, s * 512, 4).is_some_and(|m| m.u32_at(0) == MD_MAGIC))
+}
+
+/// Whether swap space, a partition or a file, holds a Linux that is hibernated. `read` reads there.
+/// The mark is at the end of the first memory page, whose size depends on the processor.
+pub fn hibernated(read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>) -> bool {
+    [4u64, 8, 16, 64].into_iter().any(|kib| {
+        let mut mark = [0; 10];
+        read(kib * 1024 - 10, &mut mark).is_ok() && &mark == b"S1SUSPEND\0"
+    })
 }
 
 /// Parses GPT or MBR. A device with neither has no partitions, and the caller then

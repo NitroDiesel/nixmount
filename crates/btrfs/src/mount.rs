@@ -179,6 +179,9 @@ impl Btrfs {
             if s.u64_at(0x48) != sb.u64_at(0x48) {
                 reasons.push("Member devices are at different generations".into());
             }
+            if s.u64_at(0xD1) > d.len() {
+                reasons.push("The device is smaller than the filesystem, so it may be truncated".into());
+            }
             devs.insert(s.u64_at(0xC9), d);
         }
         if devs.len() as u64 != sb.u64_at(0x88) {
@@ -365,6 +368,7 @@ impl Fs {
             ro_reasons: self.ro_reasons.clone(),
             notes: self.notes.clone(),
             features,
+            unclosed: None,
         }
     }
 }

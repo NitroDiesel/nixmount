@@ -182,6 +182,10 @@ pub struct VolumeInfo {
     /// Non-fatal observations (unclean state, journal recovered in memory, ...).
     pub notes: Vec<String>,
     pub features: Vec<String>,
+    /// The mount that wrote here last and never said that it was done, if there is one: it crashed,
+    /// or it is still there. Mounting it again to write gives this another value. Btrfs doesn't
+    /// keep track of it.
+    pub unclosed: Option<String>,
 }
 
 /// Mount-time policy.

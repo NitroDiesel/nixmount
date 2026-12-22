@@ -1,16 +1,19 @@
 //! Physical disks: enumeration, and raw access with the alignment Windows requires.
+pub mod safe;
 #[cfg(test)]
 mod vhd;
+pub mod watch;
 
-use fscore::part::{probe, FsKind};
+use fscore::part::{partitions, probe, FsKind};
 use fscore::{BlockDev, FsError, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, GetLogicalDrives, ReadFile, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FlushFileBuffers, GetLogicalDrives, GetVolumeInformationByHandleW, ReadFile, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
@@ -62,6 +65,32 @@ fn ioctl<T>(h: &Raw, code: u32, input: &[u8]) -> Option<T> {
     (ok != 0).then_some(out)
 }
 
+/// How long writing to a partition waits for others to let go of it. Something always looks at a
+/// disk that was just connected.
+const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The program that Windows has for the filesystem on a volume, if it isn't Windows' stand-in for
+/// everything it doesn't know.
+fn windows_filesystem(h: &Raw) -> Option<String> {
+    let mut name = [0u16; 64];
+    // SAFETY: the buffer is sized by the length passed, and everything else may be null.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(h.0, null_mut(), 0, null_mut(), null_mut(), null_mut(), name.as_mut_ptr(), name.len() as u32)
+    };
+    let end = name.iter().position(|c| *c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&name[..end])).filter(|n| ok != 0 && !n.is_empty() && n != "RAW")
+}
+
+/// Whether Windows refuses writes to a disk, for example because of a switch on an SD card.
+fn protected(h: &Raw) -> bool {
+    ioctl::<[u8; 0]>(h, IOCTL_DISK_IS_WRITABLE, &[]).is_none()
+        || attributes(h).is_some_and(|a| a & DISK_ATTRIBUTE_READ_ONLY != 0)
+}
+
+fn attributes(h: &Raw) -> Option<u64> {
+    ioctl::<GET_DISK_ATTRIBUTES>(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[]).map(|a| a.Attributes)
+}
+
 /// A partition or disk as a [`BlockDev`]. Windows only accepts sector-aligned raw I/O, so
 /// unaligned requests go through a bounce buffer.
 pub struct RawDev {
@@ -82,17 +111,24 @@ impl RawDev {
             .ok_or_else(|| FsError::Unsupported("could not read the partition size".into()))?;
         let geo: Option<DISK_GEOMETRY_EX> = ioctl(&h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[]);
         let sector = geo.map_or(512, |g| g.Geometry.BytesPerSector as u64).max(512);
+        let len = len.Length as u64;
         if write {
-            let mut n = 0;
-            // SAFETY: FSCTL_LOCK_VOLUME takes no buffers.
-            let ok = unsafe { DeviceIoControl(h.0, FSCTL_LOCK_VOLUME, null(), 0, null_mut(), 0, &mut n, null_mut()) };
-            if ok == 0 {
-                return Err(FsError::Unsupported(
-                    "the partition is in use by another program, close it and try again".into(),
-                ));
+            if let Some(name) = windows_filesystem(&h) {
+                return Err(FsError::Unsupported(format!("Windows has the partition open itself, as {name}")));
             }
+            lock(&h, LOCK_PATIENCE)?;
+            check_place(&h, disk, part, len, sector)?;
         }
-        Ok(RawDev { h, len: len.Length as u64, sector, writable: write, rmw: Mutex::new(()) })
+        Ok(RawDev { h, len, sector, writable: write, rmw: Mutex::new(()) })
+    }
+
+    /// All of a disk, only for reading.
+    fn whole(disk: u32) -> Result<RawDev> {
+        let h = open_raw(&format!(r"\\.\PhysicalDrive{disk}"), false)?;
+        let geo: DISK_GEOMETRY_EX = ioctl(&h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[])
+            .ok_or_else(|| FsError::Unsupported("could not read the disk's size".into()))?;
+        let sector = (geo.Geometry.BytesPerSector as u64).max(512);
+        Ok(RawDev { h, len: geo.DiskSize as u64, sector, writable: false, rmw: Mutex::new(()) })
     }
 
     fn pread(&self, off: u64, buf: &mut [u8]) -> Result<()> {
@@ -139,6 +175,36 @@ impl RawDev {
         let hi = (off + n as u64).div_ceil(self.sector) * self.sector;
         (lo, (hi - lo) as usize)
     }
+}
+
+/// Keeps everything else in Windows out of a volume for as long as `h` is open.
+fn lock(h: &Raw, patience: Duration) -> Result<()> {
+    let deadline = Instant::now() + patience;
+    while ioctl::<[u8; 0]>(h, FSCTL_LOCK_VOLUME, &[]).is_none() {
+        if Instant::now() >= deadline {
+            return Err(FsError::Unsupported("the partition is in use by another program, close it and try again".into()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// Whether what was opened for writing is where the disk's own table puts it, and the disk is
+/// Windows' to write to. A virtual machine that gets a whole disk has Windows take it offline.
+fn check_place(h: &Raw, disk: u32, part: u32, len: u64, sector: u64) -> Result<()> {
+    let no = |why: &str| Err(FsError::Unsupported(why.into()));
+    let whole = RawDev::whole(disk)?;
+    if attributes(&whole.h).is_none_or(|a| a & DISK_ATTRIBUTE_OFFLINE != 0) {
+        return no("the disk is offline in Windows. A virtual machine or WSL may be using it");
+    }
+    let number: Option<STORAGE_DEVICE_NUMBER> = ioctl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[]);
+    let place: Option<PARTITION_INFORMATION_EX> = ioctl(h, IOCTL_DISK_GET_PARTITION_INFO_EX, &[]);
+    let (Some(number), Some(place)) = (number, place) else { return no("could not find out where the partition is") };
+    let here = (number.DeviceNumber, number.PartitionNumber) == (disk, part) && place.PartitionLength as u64 == len;
+    if !here || !safe::in_table(&partitions(&whole, sector)?, place.StartingOffset as u64, len) {
+        return no("the partition isn't where the disk's partition table says. Disconnect the disk or restart Windows, then try again");
+    }
+    Ok(())
 }
 
 impl BlockDev for RawDev {
@@ -201,6 +267,8 @@ pub struct FoundPartition {
     pub kind: FsKind,
     pub letter: Option<char>,
     pub removable: bool,
+    /// Windows refuses to write to the disk.
+    pub protected: bool,
 }
 
 fn disk_name(h: &Raw) -> (String, bool) {
@@ -271,6 +339,7 @@ pub fn scan() -> Vec<FoundPartition> {
     for disk in 0..32u32 {
         let Ok(h) = open_raw(&format!(r"\\.\PhysicalDrive{disk}"), false) else { continue };
         let (name, removable) = disk_name(&h);
+        let protected = protected(&h);
         let mut buf = vec![0u8; 64 * 1024];
         let mut n = 0;
         // SAFETY: the buffer is sized by the length passed.
@@ -309,6 +378,7 @@ pub fn scan() -> Vec<FoundPartition> {
                 kind,
                 letter,
                 removable,
+                protected,
             });
         }
     }

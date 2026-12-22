@@ -14,7 +14,10 @@ use std::time::Duration;
 
 pub const MISSING: &str = "the NixMount driver isn't running, so there are no writable drives";
 const ELSEWHERE: &str = "the NixMount driver is in use by another program";
+/// Why a drive ended by itself, for whoever had it.
+pub type Why = Arc<dyn Fn() -> String + Send + Sync>;
 pub const FAILED: &str = "Its image can't be reached any more. The disk it is on may have been unplugged";
+pub const DISK_FAILED: &str = "Its disk can't be reached any more. It may have been unplugged";
 
 /// The right to the driver's one drive. Held from before the volume in the image is opened, which
 /// can already change it, until after it is closed again.
@@ -58,13 +61,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Default)]
 struct Shared {
     /// Ends the workers. They set it themselves when one of them fails.
     stop: AtomicBool,
     mapping: Mutex<Option<Mapping>>,
     /// Why the drive ended without being asked to.
     lost: Mutex<Option<String>>,
+    why: Why,
+}
+
+impl Shared {
+    fn lose(&self) {
+        lock(&self.lost).get_or_insert_with(|| (self.why)());
+    }
 }
 
 pub struct Drive {
@@ -75,22 +84,23 @@ pub struct Drive {
 
 impl Drive {
     /// Gives `fs` the letter. On an error it is unmounted again. If the drive ends by itself,
-    /// `on_loss` runs once its letter is gone and [`Drive::lost`] says why.
+    /// `on_loss` runs once its letter is gone and [`Drive::lost`] says why, which `why` knows.
     pub fn start(
         claim: Claim,
         fs: Arc<dyn Filesystem>,
         letter: char,
         grant: Grant,
         stats: Arc<Stats>,
+        why: Why,
         on_loss: impl FnOnce() + Send + 'static,
     ) -> Result<Drive, String> {
         let bound = View::bind(fs.clone(), grant).and_then(|v| Ok((v.control()?, v.control()?, v)));
         let (control, own, view) = bound.map_err(|e| {
             let e = refused(&e);
-            fs.unmount().map_or_else(|c| format!("{e}. Closing the image also failed: {c}"), |()| e.clone())
+            fs.unmount().map_or_else(|c| format!("{e}. Closing the volume also failed: {c}"), |()| e.clone())
         })?;
         drop(fs);
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { stop: AtomicBool::new(false), mapping: Mutex::default(), lost: Mutex::default(), why });
         // Held until the letter is there or has been taken back. Should the drive end by itself
         // meanwhile, that waits for this, and so does the claim. Otherwise the letter could be
         // taken back only once the driver has its next drive, and it would be that one's.
@@ -122,9 +132,9 @@ impl Drive {
         lock(&self.shared.lost).clone()
     }
 
-    /// Gives the drive up because its image is gone.
+    /// Gives the drive up because its image or disk is gone.
     pub fn fail(&self) {
-        lock(&self.shared.lost).get_or_insert_with(|| FAILED.into());
+        self.shared.lose();
         self.shared.stop.store(true, Ordering::Release);
     }
 
@@ -168,7 +178,7 @@ fn serve(view: View, control: &Control, shared: &Shared, stats: &Stats, on_loss:
     // owner has to hear of it.
     let result = catch_unwind(AssertUnwindSafe(|| view.run(&shared.stop, &count)));
     if !matches!(result, Ok(Ok(_))) {
-        lock(&shared.lost).get_or_insert_with(|| FAILED.into());
+        shared.lose();
     }
     let lost = lock(&shared.lost).clone();
     if lost.is_some() {
