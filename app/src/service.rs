@@ -319,9 +319,9 @@ pub fn may_automount(m: &MountRequest, who: &Caller, mounts: &Mounts) -> Result<
     let encrypted = match &m.target {
         volumes::Target::Image { path, partition } => within(LOOK_LIMIT, |attempt| {
             who.check_automatic(path)?;
-            // One that is mounted can't be opened again, and has no secrets either.
-            if mounts.has(&m.target) {
-                return Ok(false);
+            // One that is mounted can't be opened again, but its mount knows whether it is encrypted.
+            if let Some(encrypted) = mounts.encrypted_if_mounted(&m.target) {
+                return Ok(encrypted);
             }
             let file = FileDev::from_file(who.look_at_image(path)?, false).map_err(|e| e.to_string())?;
             let devs = volumes::image_devices(attempt.guard(Arc::new(file)), *partition).map_err(|e| e.to_string())?;

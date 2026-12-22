@@ -813,9 +813,9 @@ impl Mounts {
         })).collect()
     }
 
-    /// Whether the service itself has `target` open.
-    pub fn has(&self, target: &Target) -> bool {
-        self.views().iter().any(|v| v.place.target == *target)
+    /// Whether the service itself has `target` open, and if so whether it is encrypted.
+    pub fn encrypted_if_mounted(&self, target: &Target) -> Option<bool> {
+        self.views().iter().find(|v| v.place.target == *target).map(|v| v.encrypted)
     }
 
     pub fn sync_all(&self) -> Result<(), String> {
