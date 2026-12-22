@@ -467,7 +467,7 @@ unsafe fn process(irp: *mut IRP, sp: *mut IO_STACK_LOCATION) -> Result<Done> {
             return Err(STATUS_INVALID_PARAMETER);
         }
         if major == IRP_MJ_CREATE {
-            return open::create(sp, fo);
+            return open::create(irp, sp, fo);
         }
         let Some((fcb, ccb)) = opened(fo) else {
             return if matches!(major, IRP_MJ_CLEANUP | IRP_MJ_CLOSE) {

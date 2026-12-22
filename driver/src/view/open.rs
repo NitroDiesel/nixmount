@@ -1,5 +1,6 @@
 //! Open or create one path. The service resolves the name and reserves the
-//! handle in one step. Access policy is decided here, before it is asked.
+//! handle in one step. Access policy is decided here, before it is asked, and
+//! written back to the request: Windows never asks again once a handle exists.
 use super::*;
 use crate::queue::{begin_open, console_writer};
 use nixmount_protocol::{
@@ -12,7 +13,10 @@ use nixmount_protocol::{
 use windows_sys::{
     Wdk::Foundation::{ACCESS_STATE, IO_SECURITY_CONTEXT},
     Win32::{
-        Security::SecurityImpersonation,
+        Security::{
+            SecurityImpersonation, TokenIntegrityLevel, TokenIsAppContainer, TOKEN_MANDATORY_LABEL,
+            TOKEN_QUERY,
+        },
         Storage::FileSystem::{
             FILE_ATTRIBUTE_READONLY, FILE_EXECUTE, FILE_SHARE_DELETE, FILE_SHARE_READ,
             FILE_SHARE_WRITE, WRITE_DAC, WRITE_OWNER,
@@ -38,6 +42,19 @@ const _: () = {
     assert!(offset_of!(CreateArgs, ea_len) == 24);
 };
 
+#[link(name = "ntoskrnl.exe", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    // Bound here because the generated binding names ntdll.dll.
+    fn ZwQueryInformationToken(
+        token: HANDLE,
+        class: i32,
+        out: *mut c_void,
+        size: u32,
+        needed: *mut u32,
+    ) -> NTSTATUS;
+    fn ZwClose(handle: HANDLE) -> NTSTATUS;
+}
+
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 /// Includes ACCESS_SYSTEM_SECURITY, which guards the audit list.
 const SECURITY_RIGHTS: u32 = WRITE_DAC | WRITE_OWNER | 0x0100_0000;
@@ -48,14 +65,62 @@ const HARMLESS_RIGHTS: u32 = 0x0012_00a9;
 const OVERWRITTEN: usize = 3;
 const SUPERSEDED: usize = 0;
 
-/// Administrators may change the volume. So may the one desktop logon that
-/// the binding names, but it can never change the security of the device.
-unsafe fn may_change(state: *const ACCESS_STATE, session: u64, device_security: bool) -> bool {
-    // SAFETY: the I/O manager keeps the captured subject alive for the create.
+/// S-1-16-8192, the integrity of ordinary desktop programs.
+const MEDIUM_INTEGRITY: u32 = 0x2000;
+
+/// Neither an app container nor below medium integrity. Both keep the user and
+/// the logon of the desktop they run in, so nothing else tells them apart.
+unsafe fn trusted(token: *const c_void) -> bool {
+    // SAFETY: at PASSIVE_LEVEL with a referenced token. The label's SID points
+    // into the same buffer, and an integrity SID has one subauthority.
     unsafe {
-        if state.is_null() {
+        let mut handle = ptr::null_mut();
+        if ObOpenObjectByPointer(
+            token,
+            OBJ_KERNEL_HANDLE,
+            ptr::null(),
+            TOKEN_QUERY,
+            0,
+            0,
+            &mut handle,
+        ) < 0
+        {
             return false;
         }
+        let mut n = 0;
+        let mut container = 1u32;
+        let mut label = [0u64; 12];
+        let known = ZwQueryInformationToken(
+            handle,
+            TokenIsAppContainer,
+            (&raw mut container).cast(),
+            size_of::<u32>() as u32,
+            &mut n,
+        ) >= 0
+            && ZwQueryInformationToken(
+                handle,
+                TokenIntegrityLevel,
+                label.as_mut_ptr().cast(),
+                size_of_val(&label) as u32,
+                &mut n,
+            ) >= 0;
+        let _ = ZwClose(handle);
+        if !known || container != 0 {
+            return false;
+        }
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())
+            .Label
+            .Sid
+            .cast::<u8>();
+        !sid.is_null() && *sid.add(1) == 1 && sid.add(8).cast::<u32>().read() >= MEDIUM_INTEGRITY
+    }
+}
+
+/// Administrators may change the volume. So may the one desktop logon that
+/// the binding names.
+unsafe fn may_change(state: *const ACCESS_STATE, session: u64) -> bool {
+    // SAFETY: the I/O manager keeps the captured subject alive for the create.
+    unsafe {
         let subject = &(*state).SubjectSecurityContext;
         let token = if subject.ClientToken.is_null() {
             subject.PrimaryToken
@@ -64,15 +129,14 @@ unsafe fn may_change(state: *const ACCESS_STATE, session: u64, device_security: 
         } else {
             subject.ClientToken
         };
-        if token.is_null() || SeTokenIsRestricted(token) {
+        if token.is_null() || SeTokenIsRestricted(token) || !trusted(token) {
             return false;
         }
         if SeTokenIsAdmin(token) {
             return true;
         }
         let mut id = LUID::default();
-        !device_security
-            && SeQueryAuthenticationIdToken(token, &mut id) == STATUS_SUCCESS
+        SeQueryAuthenticationIdToken(token, &mut id) == STATUS_SUCCESS
             && console_writer(
                 session,
                 ((id.HighPart as u64) << 32) | u64::from(id.LowPart),
@@ -81,30 +145,34 @@ unsafe fn may_change(state: *const ACCESS_STATE, session: u64, device_security: 
 }
 
 /// Opens of the bare volume device without data access skip the file system.
-/// The I/O manager itself applies security changes on such a handle.
+/// The I/O manager itself applies security changes on such a handle and never
+/// asks the driver, so nobody gets one that allows them.
 pub(crate) unsafe fn open_device(sp: *mut IO_STACK_LOCATION) -> NTSTATUS {
     // SAFETY: parameters of IRP_MJ_CREATE.
     unsafe {
         let args = &*(&raw const (*sp).Parameters).cast::<CreateArgs>();
-        if args.context.is_null() {
-            return STATUS_NOT_SUPPORTED;
+        if args.context.is_null()
+            || (*args.context).DesiredAccess & (SECURITY_RIGHTS | MAXIMUM_ALLOWED) != 0
+        {
+            return STATUS_ACCESS_DENIED;
         }
-        if (*args.context).DesiredAccess & SECURITY_RIGHTS == 0 {
-            STATUS_SUCCESS
-        } else if may_change((*args.context).AccessState, 0, true) {
-            STATUS_NOT_SUPPORTED
-        } else {
-            STATUS_ACCESS_DENIED
-        }
+        STATUS_SUCCESS
     }
 }
 
-pub(super) unsafe fn create(sp: *mut IO_STACK_LOCATION, fo: *mut FILE_OBJECT) -> Result<Done> {
+pub(super) unsafe fn create(
+    irp: *const IRP,
+    sp: *mut IO_STACK_LOCATION,
+    fo: *mut FILE_OBJECT,
+) -> Result<Done> {
     let Some((session, writable)) = begin_open() else {
         return Err(STATUS_DEVICE_NOT_CONNECTED);
     };
     // SAFETY: forwarded from the dispatch routine.
-    let result = unsafe { open(sp, fo, session, writable) };
+    let result = unsafe {
+        let checked = (*irp).RequestorMode != 0 || (*sp).Flags as u32 & SL_FORCE_ACCESS_CHECK != 0;
+        open(sp, fo, session, writable, checked)
+    };
     if result.is_err() {
         end_open(session);
     }
@@ -116,6 +184,7 @@ unsafe fn open(
     fo: *mut FILE_OBJECT,
     session: u64,
     writable: bool,
+    checked: bool,
 ) -> Result<usize> {
     // SAFETY: parameters of IRP_MJ_CREATE. Names are kernel copies.
     unsafe {
@@ -156,16 +225,32 @@ unsafe fn open(
         if disposition > OVERWRITE_IF as u32 || (target_parent && disposition != FILE_OPEN) {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let mut rights = (*args.context).DesiredAccess;
+        let asked = (*args.context).DesiredAccess;
         let state = (*args.context).AccessState;
-        // The check against the device's own ACL has already decided what
-        // "everything I may do" covers. Never grant more than this user
-        // could ask for explicitly.
-        if rights & MAXIMUM_ALLOWED != 0 && !state.is_null() {
-            rights = (*state).PreviouslyGrantedAccess & !SECURITY_RIGHTS;
-            if !writable || !may_change(state, session, false) {
-                rights &= HARMLESS_RIGHTS;
+        if state.is_null() {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        let maximum = asked & MAXIMUM_ALLOWED != 0;
+        let mut rights = asked & !MAXIMUM_ALLOWED;
+        // Windows has compared every right with the device's own access list.
+        // Never grant one that it left out.
+        if checked && (*state).RemainingDesiredAccess & !MAXIMUM_ALLOWED != 0 {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        // An empty name opens the device itself, on which the I/O manager
+        // applies a security change without asking the driver. Nobody gets
+        // such a handle, not even by opening another handle again.
+        if len == 0 && (rights & SECURITY_RIGHTS != 0 || (maximum && base == ROOT)) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        // What "everything I may do" covers. Never more than this user could
+        // ask for explicitly, and explicit rights are checked as such below.
+        if maximum {
+            let mut most = (*state).PreviouslyGrantedAccess & !SECURITY_RIGHTS;
+            if !writable || !may_change(state, session) {
+                most &= HARMLESS_RIGHTS;
             }
+            rights |= most;
         }
         let mut packed = OpenArgs {
             rights,
@@ -191,44 +276,50 @@ unsafe fn open(
                 packed.flags |= DELETE_ON_CLOSE;
             }
         }
-        // An empty name opens the device itself. The I/O manager applies a
-        // security change on that handle directly to the device object and
-        // never asks the driver. Only administrators may hold such a handle,
-        // whatever the desktop grant allows.
-        let security = rights & SECURITY_RIGHTS != 0;
-        let device_security = security && len == 0 && base == ROOT;
         // A create disposition can change the namespace even when the
         // resulting handle requests only read access (CreateDirectory).
         // Check the effective subject captured for this specific open.
-        if (packed.mutating() || security) && !may_change(state, session, device_security) {
+        if (packed.mutating() || rights & SECURITY_RIGHTS != 0) && !may_change(state, session) {
             return Err(STATUS_ACCESS_DENIED);
         }
         if packed.mutating() && !writable {
             return Err(STATUS_MEDIA_WRITE_PROTECTED);
         }
-        // On files these rights are granted but change nothing, as on FAT:
+        // Security rights on a file are granted but change nothing, as on FAT:
         // CopyFile, ReplaceFile and the Shell insist on having them.
-        let refused = if device_security && rights & FILE_WRITE_DATA == 0 {
-            GENERIC_RIGHTS | MAXIMUM_ALLOWED | WRITE_OWNER | WRITE_DAC
-        } else if device_security {
-            GENERIC_RIGHTS | MAXIMUM_ALLOWED | WRITE_OWNER
-        } else {
-            GENERIC_RIGHTS | MAXIMUM_ALLOWED
-        };
-        if rights & refused != 0 {
+        if rights & GENERIC_RIGHTS != 0 {
             return Err(STATUS_NOT_SUPPORTED);
         }
 
         let ccb = Bytes::new(size_of::<Ccb>())?;
         let mut reply = [0; OPEN_REPLY];
-        let (handle, _) = rpc(
+        const CONTENTS: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
+        let first = rpc(
             session,
             Op::Open,
             base,
             packed.pack(),
             path.get(),
             &mut reply,
-        )?;
+        );
+        let (handle, _) = match first {
+            // On a read-only file, everything does not include its contents.
+            Err(STATUS_ACCESS_DENIED)
+                if maximum && asked & CONTENTS == 0 && rights & CONTENTS != 0 =>
+            {
+                rights &= !CONTENTS;
+                packed.rights = rights;
+                rpc(
+                    session,
+                    Op::Open,
+                    base,
+                    packed.pack(),
+                    path.get(),
+                    &mut reply,
+                )?
+            }
+            other => other?,
+        };
         let abandon = |e: NTSTATUS| {
             let _ = rpc(session, Op::Close, handle, 0, &[], &mut []);
             e
@@ -270,6 +361,10 @@ unsafe fn open(
         if !(*fcb).dir {
             (*fo).SectionObjectPointer = (*fcb).sections().cast_mut();
         }
+        // The handle gets exactly these rights. Windows adds nothing to them
+        // and enforces them on mappings, which never reach this driver.
+        (*state).PreviouslyGrantedAccess = rights;
+        (*state).RemainingDesiredAccess = 0;
         let share = args.share as u32;
         (*fo).ReadAccess = rights & (FILE_READ_DATA | FILE_EXECUTE) != 0;
         (*fo).WriteAccess = rights & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;

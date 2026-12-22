@@ -244,9 +244,10 @@ pub unsafe extern "system" fn DriverEntry(
             let mut volume = ptr::null_mut();
             RtlInitUnicodeString(&mut name, volume::NAME);
             // Only the fixture view accepts desktop requests, including DELETE
-            // and CopyFile's WRITE_DAC, but not WRITE_OWNER. The create path
-            // enforces the binding's logon policy and never grants security
-            // rights on the device itself. Control stays SY/BA only.
+            // and CopyFile's WRITE_DAC, but not WRITE_OWNER. This list also
+            // covers every file on the volume. The create path enforces the
+            // binding's logon policy and never grants security rights on the
+            // device itself. Control stays SY/BA only.
             RtlInitUnicodeString(
                 &mut acl,
                 w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1701ff;;;IU)"),
@@ -268,8 +269,18 @@ pub unsafe extern "system" fn DriverEntry(
                 return status;
             }
             // Reached only through the volume, which has the access rules.
+            // Without the flag here, Windows skips them for a file opened
+            // relative to a directory handle.
             let mut files = ptr::null_mut();
-            let status = IoCreateDevice(driver, 0, ptr::null(), view::TYPE, 0, false, &mut files);
+            let status = IoCreateDevice(
+                driver,
+                0,
+                ptr::null(),
+                view::TYPE,
+                FILE_DEVICE_SECURE_OPEN,
+                false,
+                &mut files,
+            );
             if status < 0 {
                 IoDeleteDevice(volume);
                 IoDeleteDevice(device);
