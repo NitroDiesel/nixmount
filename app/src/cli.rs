@@ -19,7 +19,8 @@ Usage:
   nixmount driver status          Query the independent driver without mounting
   nixmount list                   List Linux volumes
   nixmount info <target>          Show a volume's details and write eligibility
-  nixmount mount <target> [X:]    Mount through the service
+  nixmount mount <target> [X:]    Mount through the service, read-only
+      --rw                        Let you write to an image file. Needs the NixMount driver
       --foreground                Mount in this process until Enter
       --show-dotfiles             Don't mark dotfiles hidden
   nixmount import <target> <local-file> </new/path> --rw --uuid <UUID>
@@ -33,12 +34,15 @@ Usage:
   nixmount subvolume list <X:>    List Btrfs subvolumes
   nixmount install                Install the program and service
   nixmount uninstall              Remove everything setup added
+  nixmount service start          Start the installed service
   nixmount service run|debug      Run the service (debug: in this console)
 
 A target is an image file (optionally file#partition) or disk:partition, e.g. 1:3.
 Encrypted (LUKS) volumes ask for their passphrase in a window, or take the first line of piped input.";
 
-const HOST_HELP: &str = "Current drive letters are read-only Windows projections. Encrypted volumes can be browsed and exported.";
+const HOST_HELP: &str = "\
+While the NixMount driver runs, image files get a real drive, which can be writable. It serves one at
+a time. Everything else gets a read-only view. Encrypted volumes can be browsed and exported.";
 
 fn parse_target(s: &str) -> Target {
     if let Some((d, p)) = s.split_once(':') {
@@ -64,7 +68,9 @@ fn call(r: &Request) -> Result<Response, String> {
     match ipc::call(r) {
         Ok(Response::Error(e)) => Err(e),
         Ok(r) => Ok(r),
-        Err(_) => Err("the NixMount service isn't running: run `nixmount install`".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err("this program may not use the NixMount service".into()),
+        Err(_) if crate::service::installed() => Err("the NixMount service isn't running: run `nixmount service start`".into()),
+        Err(_) => Err("NixMount isn't installed: run `nixmount install`".into()),
     }
 }
 
@@ -306,6 +312,11 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             crate::install::uninstall()?;
             println!("NixMount is removed.");
         }
+        "service" if args.as_slice() == ["start"] && !crate::install::elevated() => {
+            if !crate::install::relaunch_elevated("service start") {
+                return Err("administrator rights are needed".into());
+            }
+        }
         "driver" if args.as_slice() == ["status"] => crate::driver::status()?,
         "list" => {
             let vols = match ipc::call(&Request::Scan) {
@@ -360,14 +371,20 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 uid,
                 gid,
             };
-            req.check_host(false)?;
-            req.check_host(!crate::host::SUPPORTS_ENCRYPTED && volumes::luks_header(&req.target).is_some())?;
+            // The service knows whether the driver runs, which is what can write to an image.
+            if fg || !matches!(req.target, Target::Image { .. }) { req.check_host(false)?; }
+            if volumes::luks_header(&req.target).is_some() { MountRequest { write: false, ..req.clone() }.check_host(true)?; }
             let key = if crate::host::SUPPORTS_ENCRYPTED { key_for(&req.target, &name)? } else { None };
             if fg {
                 return foreground(req, key);
             }
+            let what = |m: &crate::mounts::MountStatus| match (m.driver, m.read_only) {
+                (true, true) => "a read-only drive",
+                (true, false) => "a drive you can write to",
+                (false, _) => "a read-only view",
+            };
             if let Response::Mounted(m) = call(&Request::Mount { mount: req, key: key.as_ref().map(Secret::new) })? {
-                println!("Mounted at {} ({})", m.mount_point, if m.read_only { "read-only" } else { "read-write" });
+                println!("Mounted at {} as {}", m.mount_point, what(&m));
                 for r in m.ro_reasons.iter().chain(&m.notes) {
                     println!("  {r}");
                 }
@@ -433,7 +450,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             }
             "list" => {
                 let point = arg(1)?;
-                if let Response::Status { mounts, .. } = call(&Request::Status)? {
+                if let Response::Status { mounts, .. } = call(&Request::Status { seen: 0 })? {
                     let m = mounts.iter().find(|m| m.mount_point.eq_ignore_ascii_case(&point));
                     for (name, read_only) in m.ok_or("nothing is mounted there")?.subvolumes.iter() {
                         println!("{name}{}", if *read_only { "  (read-only)" } else { "" });
@@ -444,6 +461,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
         },
         "service" => match arg(0)?.as_str() {
             "run" => crate::service::run()?,
+            "start" => crate::service::start_installed()?,
             "debug" => crate::service::run_foreground()?,
             _ => return Err(USAGE.into()),
         },
@@ -460,7 +478,7 @@ mod tests {
     fn projected_mode_rejects_writes_before_opening_the_target() {
         if crate::host::SUPPORTS_WRITES { return; }
         for args in [
-            vec!["mount", "absent.img", "X:", "--rw"],
+            vec!["mount", "1:3", "X:", "--rw"],
             vec!["mount", "absent.img", "X:", "--rw", "--foreground"],
             vec!["automount", "on", "absent.img", "X:", "--rw"],
         ] {

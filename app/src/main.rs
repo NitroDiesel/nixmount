@@ -2,6 +2,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod caller;
+#[cfg(windows)]
 mod canvas;
 #[cfg(windows)]
 mod cli;
@@ -10,11 +12,15 @@ mod config;
 #[cfg(windows)]
 mod disk;
 #[cfg(windows)]
+mod drive;
+#[cfg(windows)]
 mod driver;
 #[cfg(windows)]
 mod gui;
 #[cfg(windows)]
 mod install;
+#[cfg(windows)]
+mod images;
 #[cfg(any(windows, test))]
 mod import;
 #[cfg(windows)]
@@ -60,7 +66,7 @@ fn human(n: u64) -> String {
 #[cfg(windows)]
 fn main() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "render") {
         let dark = args.get(2).is_none_or(|t| t != "light");
         let scene = args.get(3).map_or("default", String::as_str);
@@ -74,7 +80,14 @@ fn main() {
     // A GUI-subsystem program has no console unless it borrows its parent's.
     // SAFETY: no pointers involved.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    let windowed = args.last().is_some_and(|a| a == install::WINDOWED);
+    if windowed {
+        args.pop();
+    }
     if let Err(e) = cli::run(args) {
+        if windowed {
+            gui::report(&e);
+        }
         eprintln!("error: {e}");
         std::process::exit(1);
     }

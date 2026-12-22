@@ -3,9 +3,9 @@
 use crate::canvas::{rgb, Canvas, Color, Font, Rect};
 use crate::cli;
 use crate::ipc::{self, Request, Response, ScrubState, Secret};
-use crate::mounts::{MountRequest, MountStatus};
+use crate::mounts::{DriverState, MountRequest, MountStatus, Notice};
 use crate::volumes::{self, Target, Volume};
-use crate::{human, wide};
+use crate::{human, images, install, service, wide};
 use fscore::{DirEntry, FileKind, Filesystem, Ino, MountOpts};
 use std::os::windows::ffi::OsStringExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -63,6 +63,7 @@ const I_CLOSE: &str = "\u{E711}";
 const I_INFO: &str = "\u{E946}";
 const I_CHEVRON: &str = "\u{E70D}";
 const I_LOCK: &str = "\u{E72E}";
+const I_SHIELD: &str = "\u{E83D}";
 
 struct Theme {
     bg: Color,
@@ -135,6 +136,9 @@ enum Act {
     BrowseRow(usize),
     Export,
     Install,
+    StartService,
+    /// Open this window again with administrator rights.
+    Elevate,
     WindowsFeatures,
     Dismiss,
     FocusPass,
@@ -152,6 +156,8 @@ struct Region {
 enum Service {
     Unknown,
     Missing,
+    /// Installed but not running, so nothing is mounted.
+    Stopped,
     Ready,
     /// It is there but didn't answer properly, so what is mounted isn't known for sure.
     Failing(String),
@@ -165,17 +171,39 @@ type Caller = dyn Fn(&Request) -> std::io::Result<Response> + Send + Sync;
 struct Host {
     call: Arc<Caller>,
     scan_disks: fn() -> Vec<Volume>,
+    /// The images this person added, and how to add one.
+    images: fn() -> Vec<PathBuf>,
+    remember: fn(&Path) -> Result<(), String>,
+    installed: fn() -> bool,
+    /// Without administrator rights there are no disks and no projections, only images.
+    elevated: bool,
     /// Asks the user to go ahead with something that can do harm.
     ask: fn(HWND, &str, &str) -> bool,
 }
 
 impl Host {
     fn real() -> Host {
-        Host { call: Arc::new(ipc::call), scan_disks: volumes::scan_disks, ask: message_box }
+        Host {
+            call: Arc::new(ipc::call),
+            scan_disks: volumes::scan_disks,
+            images: images::load,
+            remember: images::add,
+            installed: service::installed,
+            elevated: install::elevated(),
+            ask: message_box,
+        }
     }
 
     fn none() -> Host {
-        Host { call: Arc::new(|_| Err(std::io::ErrorKind::NotConnected.into())), scan_disks: Vec::new, ask: |_, _, _| false }
+        Host {
+            call: Arc::new(|_| Err(std::io::ErrorKind::NotConnected.into())),
+            scan_disks: Vec::new,
+            images: Vec::new,
+            remember: |_| Ok(()),
+            installed: || false,
+            elevated: true,
+            ask: |_, _, _| false,
+        }
     }
 }
 
@@ -184,6 +212,13 @@ fn message_box(owner: HWND, title: &str, text: &str) -> bool {
     // SAFETY: strings are NUL-terminated.
     let r = unsafe { MessageBoxW(owner, b.as_ptr(), t.as_ptr(), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) };
     r == IDOK
+}
+
+/// Says what went wrong with a command that has no console to say it on.
+pub fn report(text: &str) {
+    let (t, b) = (wide("NixMount"), wide(&sentence(text)));
+    // SAFETY: strings are NUL-terminated.
+    unsafe { MessageBoxW(null_mut(), b.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
 /// A read-only file browser that needs neither a drive letter nor the service.
@@ -285,14 +320,16 @@ impl Watch {
 }
 
 enum Msg {
-    Status { mounts: Vec<MountStatus>, autos: Vec<String>, host_available: bool },
-    NoService,
+    Status { mounts: Vec<MountStatus>, autos: Vec<String>, host_available: bool, driver: DriverState, notices: Vec<Notice> },
+    NoService { installed: bool },
     /// The service exists but its status couldn't be read.
     StatusFailed(String),
     Volumes(Vec<Volume>),
     /// An image, and what went wrong remembering it.
     Added { volume: Box<Volume>, warning: Option<String> },
     Done { note: Option<String> },
+    /// The user unmounted what was at `point`.
+    Unmounted { point: String, note: String },
     /// The automatic mount of `volume` was saved with these options.
     AutoSaved { volume: Box<Volume>, choice: Choice },
     Failed(String),
@@ -344,7 +381,11 @@ struct App {
     /// Drive letters are projections and not real drives: Windows shows what is on the volume
     /// and keeps a copy of every file opened on this PC's disk. Nothing done there reaches the
     /// volume, and encrypted volumes don't get a letter. A host that can write ends all of this.
+    /// Images that the driver serves are an exception, see [`App::projects`].
     projected: bool,
+    driver: DriverState,
+    /// The last notice about a lost drive that was shown.
+    seen: u64,
     service: Service,
     selected: usize,
     regions: Vec<Region>,
@@ -463,7 +504,8 @@ fn system_dir() -> PathBuf {
 
 /// What the dialog before a writable mount says. `auto` is for one that will happen
 /// unattended.
-fn write_warning(name: &str, auto: bool) -> (String, String) {
+fn write_warning(v: &Volume, auto: bool) -> (String, String) {
+    let name = v.name();
     let (title, what, every) = if auto {
         let what = "Windows will mount this volume with write access whenever it is present, without asking again.";
         (format!("Always allow writing to {name}?"), what, " every time")
@@ -471,8 +513,9 @@ fn write_warning(name: &str, auto: bool) -> (String, String) {
         (format!("Allow writing to {name}?"), "Changes go straight to the volume.", "")
     };
     let text = format!(
-        "{what}\n\nIf Linux is hibernated on this disk, or the volume is in use anywhere else, writing can destroy \
-         data. Shut Linux down fully first{every}, and keep a backup of anything you can't lose."
+        "{what}\n\nIf {}, or the volume is in use anywhere else, writing can destroy data. Shut Linux down fully \
+         first{every}, and keep a backup of anything you can't lose.",
+        if is_image(v) { "a virtual machine using this image is running or suspended" } else { "Linux is hibernated on this disk" }
     );
     (title, text)
 }
@@ -545,6 +588,8 @@ impl App {
             choices: vec![],
             host_available: true,
             projected: !crate::host::SUPPORTS_WRITES,
+            driver: DriverState::Missing,
+            seen: 0,
             service: Service::Unknown,
             selected: 0,
             regions: vec![],
@@ -690,10 +735,29 @@ impl App {
         v.mountable && !(self.projected && v.encrypted)
     }
 
+    /// Whether mounting `v` gives it a real drive, which the driver only does for images.
+    fn by_driver(&self, v: &Volume) -> bool {
+        is_image(v) && self.driver != DriverState::Missing
+    }
+
+    /// Whether the letter `v` has, or would get, is only a projection.
+    fn projects(&self, v: &Volume) -> bool {
+        self.projected && !self.mount_of(v).map_or_else(|| self.by_driver(v), |m| m.driver)
+    }
+
+    /// Whether `v` could be mounted right now, apart from the driver being taken.
+    fn ready(&self, v: &Volume) -> bool {
+        let host = self.by_driver(v) || (self.host_available && self.host.elevated);
+        self.letterable(v) && host && self.service == Service::Ready
+    }
+
     /// Takes back write access from volumes that can't have it, or that nothing identifies.
     fn settle_choices(&mut self) {
-        for (v, c) in self.volumes.iter().zip(&mut self.choices) {
-            c.write &= !self.projected && v.ro_reasons.is_empty() && !v.uuid.is_empty();
+        for (i, v) in self.volumes.iter().enumerate() {
+            let can = !self.projects(v) && v.ro_reasons.is_empty() && !v.uuid.is_empty();
+            if let Some(c) = self.choices.get_mut(i) {
+                c.write &= can;
+            }
         }
     }
 
@@ -835,15 +899,18 @@ impl App {
         if std::mem::replace(&mut self.asking_status, true) {
             return;
         }
-        let call = self.host.call.clone();
+        let Host { call, installed, .. } = self.host.clone();
+        let seen = self.seen;
         self.wnd().work(Msg::StatusFailed(CRASHED.into()), move |_| {
-            Some(match call(&Request::Status) {
-                Ok(Response::Status { mounts, automount_uuids, host_available }) => Msg::Status { mounts, autos: automount_uuids, host_available },
+            Some(match call(&Request::Status { seen }) {
+                Ok(Response::Status { mounts, automount_uuids, host_available, driver, notices }) => {
+                    Msg::Status { mounts, autos: automount_uuids, host_available, driver, notices }
+                }
                 Ok(Response::Error(e)) => Msg::StatusFailed(sentence(&e)),
                 Ok(_) => Msg::StatusFailed(sentence(WRONG_ANSWER)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Msg::NoService,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Msg::NoService { installed: installed() },
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    Msg::StatusFailed("NixMount needs administrator rights to reach its service".into())
+                    Msg::StatusFailed("This program may not use the NixMount service. Sign in to this PC and start it normally".into())
                 }
                 Err(e) => Msg::StatusFailed(format!("The service didn't answer: {e}")),
             })
@@ -862,15 +929,24 @@ impl App {
     }
 
     fn scan(&mut self) {
-        self.set_busy("Scanning disks…");
-        let Host { call, scan_disks, .. } = self.host.clone();
+        self.set_busy(if self.host.elevated { "Scanning disks…" } else { "Reading images…" });
+        let Host { call, scan_disks, images, elevated, .. } = self.host.clone();
         self.wnd().work(Msg::Failed(CRASHED.into()), move |_| {
-            Some(match call(&Request::Scan) {
-                Ok(Response::Volumes(v)) => Msg::Volumes(v),
-                Ok(Response::Error(e)) => Msg::Failed(sentence(&e)),
+            let mut found = match call(&Request::Scan) {
+                Ok(Response::Volumes(v)) => v,
+                Ok(Response::Error(e)) => return Some(Msg::Failed(sentence(&e))),
                 // Without the service the list still works, for browsing and exporting.
-                _ => Msg::Volumes(scan_disks()),
-            })
+                _ if elevated => scan_disks(),
+                _ => vec![],
+            };
+            for path in images() {
+                let target = Target::Image { path: path.clone(), partition: None };
+                // One that is on a disk that isn't connected now comes back with it.
+                if path.exists() && !found.iter().any(|v| v.target == target) {
+                    found.push(volumes::describe_image(&path));
+                }
+            }
+            Some(Msg::Volumes(found))
         });
     }
 
@@ -903,7 +979,7 @@ impl App {
             // While locked all that is known is the header's UUID, not the filesystem's.
             expected_uuid: (!v.locked && !v.uuid.is_empty()).then(|| v.uuid.clone()),
             mount_point: c.letter.map_or_else(String::new, |l| format!("{l}:")),
-            write: c.write && !self.projected,
+            write: c.write && !self.projects(v),
             hide_dotfiles: true,
             codepage: 0,
             uid: None,
@@ -944,10 +1020,12 @@ impl App {
             Act::Unmount => {
                 let Some(point) = self.mount_point() else { return };
                 let name = self.current_name();
-                let note = Some(format!("{name} is detached from {point} and safe to disconnect"));
-                let req = Request::Unmount { point };
-                let label = if self.projected { "Detaching…" } else { "Committing and detaching…" };
-                self.request(label, format!("Couldn't detach {name} cleanly"), req, Msg::Done { note });
+                let writable = self.mounted().is_some_and(|m| !m.read_only);
+                let after = if self.current().is_some_and(is_image) { "" } else { " and safe to disconnect" };
+                let note = format!("{name} is detached from {point}{after}");
+                let label = if writable { "Saving the last changes and detaching…" } else { "Detaching…" };
+                let what = format!("Couldn't detach {name}");
+                self.request(label, what, Request::Unmount { point: point.clone() }, Msg::Unmounted { point, note });
             }
             Act::OpenFolder => {
                 if let Some(point) = self.mount_point() {
@@ -959,14 +1037,15 @@ impl App {
             }
             Act::PickLetter => self.pick_letter(),
             Act::ToggleWrite => {
-                let Some(c) = self.choices.get(self.selected).cloned().filter(|_| !self.projected) else { return };
+                let on = self.current().is_some_and(|v| !self.projects(v) && v.ro_reasons.is_empty());
+                let Some(c) = self.choices.get(self.selected).cloned().filter(|_| on) else { return };
                 self.choose(Choice { write: !c.write, ..c });
             }
             Act::ToggleAuto => self.toggle_auto(),
             Act::Scrub => self.start_scrub(),
             Act::Snapshot => {
                 let name = self.current_name();
-                let Some(m) = self.mounted().filter(|m| !m.read_only) else { return };
+                let Some(m) = self.mounted().filter(|m| !m.read_only && !m.driver) else { return };
                 let (point, scope) = (m.mount_point.clone(), snapshot_scope(&name, m));
                 if self.confirm(scope) {
                     let snapshot = format!("snapshot-{}", fscore::Time::now().sec);
@@ -977,7 +1056,7 @@ impl App {
             }
             Act::DeleteSubvolume(name) => {
                 let volume = self.current_name();
-                let Some(m) = self.mounted().filter(|m| !m.read_only) else { return };
+                let Some(m) = self.mounted().filter(|m| !m.read_only && !m.driver) else { return };
                 let (point, label) = (m.mount_point.clone(), shown(name.as_bytes()));
                 let text = format!("Delete {label} and everything in it from {volume} at {point}? This can't be undone.");
                 if self.confirm(("Delete this subvolume?".into(), text)) {
@@ -996,6 +1075,16 @@ impl App {
             Act::BrowseRow(i) => self.browse_row(i),
             Act::Export => self.export(),
             Act::Install => self.install(),
+            Act::StartService => self.start_service(),
+            Act::Elevate => {
+                if install::relaunch_elevated("") {
+                    // Mounts belong to the service, so they stay.
+                    // SAFETY: the window is alive.
+                    unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+                } else {
+                    self.banner = Some((true, "That needs administrator rights, which weren't given".into()));
+                }
+            }
             Act::WindowsFeatures => {
                 // By its full path: this process has administrator rights.
                 let (verb, exe) = (wide("open"), wide(&system_dir().join("OptionalFeatures.exe").to_string_lossy()));
@@ -1008,9 +1097,9 @@ impl App {
     }
 
     fn do_mount(&mut self) {
-        let Some(v) = self.current().cloned().filter(|v| self.letterable(v)) else { return };
+        let Some(v) = self.current().cloned().filter(|v| self.ready(v)) else { return };
         let c = self.choices.get(self.selected).cloned().unwrap_or_default();
-        if c.write && !self.confirm(write_warning(v.name(), false)) {
+        if c.write && !self.confirm(write_warning(&v, false)) {
             return;
         }
         let key = self.key_of(&v.target);
@@ -1025,7 +1114,9 @@ impl App {
         if self.choices.get(self.selected).is_none_or(|old| *old == c) {
             return;
         }
-        if self.autos.contains(&v.uuid) {
+        // Only an administrator can save it, and it never writes through the driver.
+        let same = self.projected && self.choices[self.selected].letter == c.letter;
+        if self.autos.contains(&v.uuid) && self.host.elevated && !same {
             self.save_auto(v, c);
         } else {
             self.choices[self.selected] = c;
@@ -1033,7 +1124,7 @@ impl App {
     }
 
     fn toggle_auto(&mut self) {
-        let Some(v) = self.current().cloned().filter(|v| !v.uuid.is_empty() && !v.encrypted) else { return };
+        let Some(v) = self.current().cloned().filter(|v| self.host.elevated && !v.uuid.is_empty() && !v.encrypted) else { return };
         if self.autos.contains(&v.uuid) {
             let what = format!("Couldn't stop mounting {} automatically", v.name());
             let req = Request::SetAutomount { uuid: v.uuid, mount: None };
@@ -1047,10 +1138,13 @@ impl App {
     /// Remembers to mount `v` whenever it appears, with the options in `c`. Nobody is there to
     /// ask at that moment, so writing needs its consent now.
     fn save_auto(&mut self, v: Volume, c: Choice) {
-        if c.write && !self.confirm(write_warning(v.name(), true)) {
+        // Automatic mounts don't go through the driver, not even for an image.
+        let write = c.write && !self.projected;
+        if write && !self.confirm(write_warning(&v, true)) {
             return;
         }
-        let req = Request::SetAutomount { uuid: v.uuid.clone(), mount: Some(self.mount_request(&v, &c)) };
+        let mount = MountRequest { write, ..self.mount_request(&v, &c) };
+        let req = Request::SetAutomount { uuid: v.uuid.clone(), mount: Some(mount) };
         let what = format!("Couldn't save the automatic mount of {}, so it stays as it was", v.name());
         let choice = Choice { saved: true, ..c };
         self.request("Saving…", what, req, Msg::AutoSaved { volume: Box::new(v), choice });
@@ -1073,13 +1167,10 @@ impl App {
         }
         let path = from_buf(&buf);
         self.set_busy("Reading the image…");
-        let call = self.host.call.clone();
+        let remember = self.host.remember;
         self.wnd().work(Msg::Failed(format!("Couldn't read the image: {CRASHED}")), move |_| {
-            let (volume, warning) = match call(&Request::Inspect { path: path.clone() }) {
-                Ok(Response::Volume(v)) => (v, None),
-                Ok(Response::Error(e)) => (Box::new(volumes::describe_image(&path)), Some(e)),
-                _ => (Box::new(volumes::describe_image(&path)), None),
-            };
+            let volume = Box::new(volumes::describe_image(&path));
+            let warning = if volume.error.is_none() { remember(&path).err() } else { None };
             Some(Msg::Added { volume, warning })
         });
     }
@@ -1234,11 +1325,31 @@ impl App {
     }
 
     fn install(&mut self) {
-        self.set_busy("Installing…");
-        self.wnd().work(Msg::Failed(CRASHED.into()), |_| {
-            Some(match crate::install::install() {
-                Ok(()) => Msg::Done { note: Some("NixMount is installed and ready".into()) },
-                Err(e) => Msg::Failed(e),
+        self.as_administrator("Installing…", "install", "NixMount is installed and ready", install::install);
+    }
+
+    fn start_service(&mut self) {
+        self.as_administrator("Starting the service…", "service start", "The NixMount service is running", service::start_installed);
+    }
+
+    /// Runs `f` here if this program may, and otherwise as `command` in one that Windows asks
+    /// the user about. That one shows its own errors.
+    fn as_administrator(&mut self, label: &str, command: &'static str, done: &'static str, f: fn() -> Result<(), String>) {
+        self.set_busy(label);
+        let elevated = self.host.elevated;
+        self.wnd().work(Msg::Failed(CRASHED.into()), move |_| {
+            let result = if elevated {
+                f()
+            } else {
+                match install::run_elevated(command) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err("That didn't work".into()),
+                    None => Err("That needs administrator rights, which weren't given".into()),
+                }
+            };
+            Some(match result {
+                Ok(()) => Msg::Done { note: Some(done.into()) },
+                Err(e) => Msg::Failed(sentence(&e)),
             })
         });
     }
@@ -1287,18 +1398,22 @@ impl App {
     }
 
     fn receive(&mut self, m: Msg) {
-        if matches!(m, Msg::Status { .. } | Msg::NoService | Msg::StatusFailed(_)) && self.answer_is_old() {
+        if matches!(m, Msg::Status { .. } | Msg::NoService { .. } | Msg::StatusFailed(_)) && self.answer_is_old() {
             return;
         }
         match m {
-            Msg::Status { mounts, autos, host_available } => {
+            Msg::Status { mounts, autos, host_available, driver, notices } => {
+                self.tell_lost(&mounts, &notices);
                 let changed = mounts != self.mounts
+                    || !notices.is_empty()
+                    || driver != self.driver
                     || autos != self.autos
                     || host_available != self.host_available
                     || self.service != Service::Ready;
                 // Counters only move while something is mounted, so only then is it worth
                 // asking; an idle window with nothing mounted stays completely quiet.
-                self.timer(TIMER_POLL, (!mounts.is_empty()).then_some(2000));
+                // The same goes for a driver that somebody else will be done with.
+                self.timer(TIMER_POLL, (!mounts.is_empty() || driver == DriverState::InUse).then_some(2000));
                 // A result belongs to the mount it was made on. That can go, and the volume or
                 // another come back at the same letter: then the counters have started over.
                 let same_mount = |w: &Watch| {
@@ -1315,6 +1430,8 @@ impl App {
                     c.saved &= self.autos.contains(&v.uuid);
                 }
                 self.host_available = host_available;
+                self.driver = driver;
+                self.settle_choices();
                 self.service = Service::Ready;
                 if !self.scanned {
                     self.scanned = true;
@@ -1324,12 +1441,28 @@ impl App {
                     return;
                 }
             }
-            Msg::NoService => {
-                self.service = Service::Missing;
+            Msg::NoService { installed } => {
+                let now = if installed { Service::Stopped } else { Service::Missing };
+                // Windows starts it again after a crash, so that is worth waiting for.
+                self.timer(TIMER_POLL, installed.then_some(2000));
+                let news = self.service != now || !self.mounts.is_empty();
+                self.service = now;
+                self.driver = DriverState::Missing;
                 self.host_available = crate::host::available();
+                if !self.mounts.is_empty() {
+                    let points: Vec<_> = self.mounts.drain(..).map(|m| m.mount_point).collect();
+                    self.scrub = None;
+                    self.banner = Some((true, format!(
+                        "The NixMount service stopped, and {} went with it. If you didn't stop it, the last changes may be missing",
+                        points.join(" and ")
+                    )));
+                }
                 if !self.scanned {
                     self.scanned = true;
                     self.scan();
+                }
+                if !news {
+                    return;
                 }
             }
             Msg::StatusFailed(e) => {
@@ -1359,7 +1492,7 @@ impl App {
                 match result {
                     Ok((key, volume)) => {
                         if let Some(i) = self.volumes.iter().position(|x| x.target == volume.target) {
-                            let next = if self.projected { "Browse its files and export the ones you need" } else { "Mount it, or browse its files" };
+                            let next = if self.projects(&volume) || !self.letterable(&volume) { "Browse its files and export the ones you need" } else { "Mount it, or browse its files" };
                             let locked = std::mem::replace(&mut self.volumes[i], (*volume).clone());
                             self.unlocked.retain(|u| u.open.target != volume.target);
                             self.banner = Some((false, format!("Unlocked {}. {next}", volume.name())));
@@ -1392,6 +1525,12 @@ impl App {
             Msg::Done { note } => {
                 self.busy = None;
                 self.banner = note.map(|n| (false, n));
+                self.refresh_status();
+            }
+            Msg::Unmounted { point, note } => {
+                self.busy = None;
+                self.banner = Some((false, note));
+                self.mounts.retain(|m| m.mount_point != point);
                 self.refresh_status();
             }
             Msg::AutoSaved { volume, choice } => {
@@ -1462,17 +1601,33 @@ impl App {
         self.invalidate();
     }
 
+    /// Says which drives went away on their own, given what is mounted now and what the service
+    /// has to say about it. Without a word from it, it isn't the one that mounted them.
+    fn tell_lost(&mut self, now: &[MountStatus], notices: &[Notice]) {
+        let name = |t: &Target| self.volumes.iter().find(|v| v.target == *t).map_or("The image", Volume::name);
+        let mut news: Vec<String> = vec![];
+        for n in notices.iter().filter(|n| n.id > self.seen) {
+            news.push(format!("{} at {} is gone. {}. The last changes may be missing", name(&n.target), n.mount_point, n.reason));
+        }
+        // While something is under way that can be what was asked for.
+        if news.is_empty() && self.busy.is_none() && self.banner.as_ref().is_none_or(|b| !b.0) {
+            let there = |m: &&MountStatus| now.iter().any(|n| n.target == m.target && n.mount_point == m.mount_point);
+            for m in self.mounts.iter().filter(|m| m.driver && !there(m)) {
+                news.push(format!(
+                    "{} is no longer mounted at {}. It was unmounted elsewhere, or the NixMount service started again",
+                    name(&m.target), m.mount_point
+                ));
+            }
+        }
+        if !news.is_empty() {
+            self.banner = Some((true, news.join("\n")));
+        }
+        self.seen = notices.iter().map(|n| n.id).fold(self.seen, u64::max);
+    }
+
     /// Puts a fresh scan in the list. Options, keys and the selection follow the volumes they
     /// were made for, and go when those do.
-    fn take_volumes(&mut self, mut v: Vec<Volume>) {
-        // The service remembers added images. Without it only this list does, so a scan of the
-        // disks must not drop them.
-        if self.service != Service::Ready {
-            let is_image = |x: &&Volume| matches!(x.target, Target::Image { .. });
-            let kept: Vec<Volume> =
-                self.volumes.iter().filter(is_image).filter(|x| !v.iter().any(|n| n.target == x.target)).cloned().collect();
-            v.extend(kept);
-        }
+    fn take_volumes(&mut self, v: Vec<Volume>) {
         let was = |new: &Volume| self.volumes.iter().position(|old| self.same_volume(old, new));
         let choices: Vec<Choice> =
             v.iter().map(|x| was(x).and_then(|i| self.choices.get(i)).cloned().unwrap_or_default()).collect();
@@ -1638,7 +1793,9 @@ impl App {
         self.canvas.text(Rect::new(x, y, cw, p(&self.canvas, 24.0)), "Volumes", Font::Strong, t.text, false);
         y += p(&self.canvas, 32.0);
         let list_top = y;
-        let bottom = r.bottom() - p(&self.canvas, 94.0);
+        // Disks need another start of this window, so there is a third button for that.
+        let extra = if self.host.elevated { 0 } else { p(&self.canvas, 40.0) };
+        let bottom = r.bottom() - p(&self.canvas, 94.0) - extra;
         let list: Vec<(String, String, String, bool, bool)> = self
             .volumes
             .iter()
@@ -1697,17 +1854,23 @@ impl App {
         let bar_x = r.right() - p(&self.canvas, 6.0);
         let shown = list.len().min(fits) as i32;
         self.scrollbar(bar_x, list_top, shown * step, self.side_scroll as i32, shown, list.len() as i32);
-        let by = r.bottom() - p(&self.canvas, 86.0);
+        let by = r.bottom() - p(&self.canvas, 86.0) - extra;
         let bh = p(&self.canvas, 32.0);
         let half = (cw - p(&self.canvas, 8.0)) / 2;
         self.icon_button(Rect::new(x, by, half, bh), I_ADD, "Add image", Act::AddImage);
         self.icon_button(Rect::new(x + half + p(&self.canvas, 8.0), by, half, bh), I_REFRESH, "Refresh", Act::Refresh);
-        let sy = by + bh + p(&self.canvas, 12.0);
+        if extra > 0 {
+            self.icon_button(Rect::new(x, by + extra, cw, bh), I_SHIELD, "Show disks as administrator", Act::Elevate);
+        }
+        let sy = by + extra + bh + p(&self.canvas, 12.0);
         let (dot, label) = match (&self.service, self.host_available) {
+            (Service::Ready, _) if self.driver != DriverState::Missing => (t.ok, "Ready"),
+            (Service::Ready, _) if !self.host.elevated => (t.warn, "Driver not running"),
             (Service::Ready, true) => (t.ok, "Ready"),
             (Service::Ready, false) if self.projected => (t.warn, "Windows feature needed"),
             (Service::Ready, false) => (t.warn, "Driver missing"),
             (Service::Missing, _) => (t.warn, "Not installed yet"),
+            (Service::Stopped, _) => (t.bad, "Service stopped"),
             (Service::Failing(_), _) => (t.bad, "Service not answering"),
             (Service::Unknown, _) => (t.muted, "Connecting…"),
         };
@@ -1730,35 +1893,65 @@ impl App {
         self.region(r, act);
     }
 
-    fn paint_setup(&mut self, r: Rect, y: i32) -> i32 {
-        let t = self.theme();
-        let radius = self.canvas.px(8.0);
-        if self.service != Service::Missing && (self.service != Service::Ready || self.host_available) {
-            return y;
-        }
-        let (title, text, label, act) = match (self.projected, self.service == Service::Ready) {
-            (false, _) => (
+    /// What stands between the user and a drive letter for the selected volume: what it is, what
+    /// that means, and the button that deals with it.
+    fn next_step(&self) -> Option<(&'static str, &'static str, &'static str, Act)> {
+        let v = self.current();
+        Some(match self.service {
+            Service::Missing if self.projected => (
+                "Install NixMount",
+                "Sets up the background service that gives volumes a drive letter in Explorer. Setup doesn't include the \
+                 NixMount driver, and without that letters are read-only views: changes there never reach the volume, \
+                 opened files are cached on this PC, and Windows' optional Projected File System is needed.",
+                "Install",
+                Act::Install,
+            ),
+            Service::Missing => (
                 "Install NixMount",
                 "Sets up the driver and background service that give volumes a drive letter.",
                 "Install",
                 Act::Install,
             ),
-            (true, false) => (
-                "Install NixMount",
-                "Shows volumes in Explorer under a drive letter, as a read-only view and not a full drive. Changes there \
-                 never reach the volume, and opened files are cached on this PC. Needs the Windows Projected File \
-                 System, an optional Windows feature.",
-                "Install",
-                Act::Install,
+            Service::Stopped => (
+                "The NixMount service isn't running",
+                "Volumes can't have a drive letter until it runs again. Browsing and exporting work without it.",
+                "Start service",
+                Act::StartService,
             ),
-            (true, true) => (
+            Service::Ready if v.is_some_and(|v| self.by_driver(v) || self.mount_of(v).is_some()) => return None,
+            Service::Ready if !self.host.elevated => {
+                v.filter(|v| self.letterable(v))?;
+                (
+                    "The NixMount driver isn't running",
+                    "With it, an image gets a real drive that can be writable. NixMount doesn't install or start it: for now \
+                     it is a test build for lab PCs. You can still browse and export files here, or start NixMount as \
+                     administrator for a read-only view in Explorer.",
+                    "As administrator",
+                    Act::Elevate,
+                )
+            }
+            Service::Ready if self.host_available => return None,
+            Service::Ready if self.projected => (
                 "Turn on Projected File System",
-                "The read-only view in Explorer needs this optional Windows feature. Turn it on in Windows Features, restart if Windows \
-                 asks, then refresh. Browsing and exporting work without it.",
+                "The read-only view in Explorer needs this optional Windows feature. Turn it on in Windows Features, restart \
+                 if Windows asks, then refresh. Browsing and exporting work without it.",
                 "Turn on…",
                 Act::WindowsFeatures,
             ),
-        };
+            Service::Ready => (
+                "Install NixMount",
+                "Sets up the driver and background service that give volumes a drive letter.",
+                "Install",
+                Act::Install,
+            ),
+            _ => return None,
+        })
+    }
+
+    fn paint_setup(&mut self, r: Rect, y: i32) -> i32 {
+        let t = self.theme();
+        let radius = self.canvas.px(8.0);
+        let Some((title, text, label, act)) = self.next_step() else { return y };
         let inner = r.w - self.canvas.px(32.0);
         let tw = inner - self.canvas.px(170.0);
         let text_h = self.canvas.wrapped_height(text, Font::Small, tw);
@@ -1826,9 +2019,14 @@ impl App {
         let icon = Rect::new(r.x, top - line(self, 16.0), r.w, line(self, 48.0));
         self.canvas.text(icon, I_DISK, Font::IconHero, t.muted, true);
         let title = Rect::new(r.x, top + line(self, 36.0), r.w, line(self, 28.0));
-        self.canvas.text(title, "No Linux volumes found", Font::Heading, t.text, true);
+        let (heading, hint) = if self.host.elevated {
+            ("No Linux volumes found", "Connect a disk with an ext or Btrfs volume, or open a disk image.")
+        } else {
+            ("No images yet", "Add a disk image with an ext or Btrfs volume to open it.")
+        };
+        self.canvas.text(title, heading, Font::Heading, t.text, true);
         let text = Rect::new(r.x, title.bottom(), r.w, line(self, 24.0));
-        self.canvas.text(text, "Connect a disk with an ext or Btrfs volume, or open a disk image.", Font::Body, t.muted, true);
+        self.canvas.text(text, hint, Font::Body, t.muted, true);
         let (bw, bh) = (line(self, 128.0), line(self, 36.0));
         let b = Rect::new(r.x + (r.w - bw) / 2, text.bottom() + line(self, 12.0), bw, bh);
         self.button(b, "Add image", Act::AddImage, true);
@@ -1851,10 +2049,14 @@ impl App {
         let Some(v) = self.current().cloned() else { return self.empty_state(r, y) };
         let mounted = self.mount_of(&v).cloned();
         let name = v.name().to_string();
+        let (projects, by_driver) = (self.projects(&v), self.by_driver(&v));
 
         let (status, dot) = match &mounted {
             // Only worth a warning where writing could have been expected.
-            Some(m) if m.read_only => (format!("Read-only at {}", m.mount_point), if self.projected { t.ok } else { t.warn }),
+            Some(m) if m.read_only => {
+                let expected = m.ro_reasons.is_empty();
+                (format!("Read-only at {}", m.mount_point), if projects || expected { t.ok } else { t.warn })
+            }
             Some(m) => (format!("Mounted at {}", m.mount_point), t.ok),
             None if v.locked => ("Locked".to_string(), t.muted),
             None => ("Not mounted".to_string(), t.muted),
@@ -1900,9 +2102,12 @@ impl App {
         let gap = self.canvas.px(8.0);
         let mut bx = r.x;
         let letterable = self.letterable(&v);
-        let usable = letterable && self.host_available && self.service == Service::Ready;
+        let usable = self.ready(&v);
+        // The driver serves one drive, and it isn't this one.
+        let taken = by_driver && mounted.is_none() && self.driver == DriverState::InUse;
         let verifying = self.scrub.as_ref().is_some_and(Watch::running);
-        let writable = mounted.as_ref().is_some_and(|m| !m.read_only);
+        // Subvolumes can't be changed under a drive that the driver serves.
+        let writable = mounted.as_ref().is_some_and(|m| !m.read_only && !m.driver);
         let mut add = |me: &mut App, enabled: bool, label: &str, act: Act, primary: bool, width: f32| {
             let bw = me.canvas.px(width);
             me.button_if(enabled, Rect::new(bx, y, bw, bh), label, act, primary);
@@ -1912,12 +2117,12 @@ impl App {
             add(self, true, "Open", Act::OpenFolder, true, 96.0);
             add(self, true, "Unmount", Act::Unmount, false, 104.0);
             add(self, !verifying, "Verify checksums", Act::Scrub, false, 148.0);
-            if v.kind == "btrfs" && !self.projected {
+            if v.kind == "btrfs" && !projects && !mounted.as_ref().is_some_and(|m| m.driver) {
                 add(self, writable, "Snapshot", Act::Snapshot, false, 104.0);
             }
         } else {
             if usable {
-                add(self, true, "Mount", Act::Mount, true, 104.0);
+                add(self, !taken, "Mount", Act::Mount, true, 104.0);
             }
             if v.mountable {
                 add(self, true, "Browse files", Act::Browse, false, 120.0);
@@ -1932,12 +2137,28 @@ impl App {
         let mut reasons = mounted.as_ref().map_or_else(|| v.ro_reasons.clone(), |m| m.ro_reasons.clone());
         let mut notes = mounted.as_ref().map_or_else(|| v.notes.clone(), |m| m.notes.clone());
         if self.projected && mounted.is_none() {
-            // Why this one volume couldn't be written to matters only where others can.
-            reasons.clear();
-            if v.encrypted {
-                let why = "Encrypted volumes don't get a drive letter, because Windows would keep decrypted copies of the \
-                           files you open on this PC's disk. Browse files and export the ones you need.";
-                notes.insert(0, why.into());
+            if projects {
+                // Why this one volume couldn't be written to matters only where others can.
+                reasons.clear();
+            }
+            let note = if v.encrypted && by_driver {
+                Some("Encrypted volumes don't get a drive letter yet. Browse files and export the ones you need.")
+            } else if v.encrypted {
+                Some(
+                    "Encrypted volumes don't get a drive letter, because Windows would keep decrypted copies of the \
+                     files you open on this PC's disk. Browse files and export the ones you need.",
+                )
+            } else if taken {
+                Some("The NixMount driver serves one drive at a time, and another image has it now. Unmount that one first.")
+            } else if usable && by_driver {
+                Some("While it is mounted, everybody signed in to this PC can read the drive. Only you and administrators can write to it, if you allow writing.")
+            } else if usable && is_image(&v) {
+                Some("The NixMount driver isn't running, so this can only be a read-only view. NixMount doesn't install the driver.")
+            } else {
+                None
+            };
+            if let Some(n) = note {
+                notes.insert(0, n.into());
             }
         }
         let radius = self.canvas.px(8.0);
@@ -1963,7 +2184,7 @@ impl App {
         // Two cards side by side: how it is mounted, and what it is. They stack when narrow.
         let gap = self.canvas.px(16.0);
         // A volume that can't have a letter has no mount options, so its facts take the full width.
-        let options = letterable || mounted.is_some();
+        let options = mounted.is_some() || (letterable && (usable || self.host.elevated));
         let stacked = r.w < self.canvas.px(560.0) || !options;
         let col = if stacked { r.w } else { (r.w - gap) / 2 };
         let pad = self.canvas.px(16.0);
@@ -1972,8 +2193,11 @@ impl App {
         let on_auto = self.autos.contains(&v.uuid);
         // Nothing could unlock an encrypted volume unattended: passphrases are never stored.
         let can_auto = self.service == Service::Ready && !v.uuid.is_empty() && !v.encrypted;
+        // Saving it takes administrator rights.
+        let show_auto = self.host.elevated;
         let auto_hint = match &c {
             _ if v.encrypted => "Not available for encrypted volumes",
+            _ if by_driver => "As a read-only view, whenever present",
             _ if self.projected => "Read-only, whenever present",
             c if on_auto && !c.saved => "With the options it was saved with",
             c if c.write => "With write access, whenever present",
@@ -1991,8 +2215,9 @@ impl App {
         let about_h = head + (fact_rows - 1) * row + features_h.max(row) + pad;
         // A drive letter that isn't a real drive says so where it is asked for.
         let view = "Changes made there never reach the volume. Opened files are cached on this PC's disk.";
-        let view_h = if self.projected { self.canvas.wrapped_height(view, Font::Small, inner) - self.canvas.px(12.0) } else { 0 };
-        let left_h = if mounted.is_some() { head + 3 * row + option + pad / 2 } else { head + 3 * option + view_h + pad / 2 };
+        let view_h = if projects { self.canvas.wrapped_height(view, Font::Small, inner) - self.canvas.px(12.0) } else { 0 };
+        let left_h = if mounted.is_some() { head + 3 * row } else { head + 2 * option + view_h };
+        let left_h = left_h + if show_auto { option } else { 0 } + pad / 2;
         let left_h = if options { left_h } else { 0 };
         let h = if stacked { left_h } else { left_h.max(about_h) };
 
@@ -2005,7 +2230,7 @@ impl App {
             let mut oy = y + head;
             if let Some(m) = &mounted {
                 let mode = match m.read_only {
-                    true if self.projected => "Read-only view",
+                    true if projects => "Read-only view",
                     true => "Read-only",
                     false => "Read and write",
                 };
@@ -2013,7 +2238,7 @@ impl App {
                 oy += row;
                 self.fact(left.x + pad, oy, inner, "Read", &human(m.read_bytes));
                 oy += row;
-                if self.projected {
+                if projects {
                     self.fact(left.x + pad, oy, inner, "Cache", "Opened files, on this PC's disk");
                 } else {
                     self.fact(left.x + pad, oy, inner, "Written", &human(m.written_bytes));
@@ -2034,11 +2259,11 @@ impl App {
                 let hint = if !v.ro_reasons.is_empty() {
                     "Not available for this volume"
                 } else if c.write {
-                    "Changes go to the volume"
+                    if is_image(&v) { "Changes go to the image file" } else { "Changes go to the volume" }
                 } else {
                     "Read-only protects the volume"
                 };
-                if self.projected {
+                if projects {
                     let top = Rect::new(sr.x, sr.y, sr.w, self.canvas.px(22.0));
                     self.canvas.text(top, "Read-only view in Explorer", Font::Body, t.text, false);
                     let under = Rect::new(sr.x, top.bottom(), sr.w, 0);
@@ -2049,8 +2274,10 @@ impl App {
                 }
                 oy += option;
             }
-            let sr = Rect::new(left.x + pad, oy, inner, self.canvas.px(42.0));
-            self.switch(sr, "Mount automatically", auto_hint, on_auto, can_auto, Act::ToggleAuto);
+            if show_auto {
+                let sr = Rect::new(left.x + pad, oy, inner, self.canvas.px(42.0));
+                self.switch(sr, "Mount automatically", auto_hint, on_auto, can_auto, Act::ToggleAuto);
+            }
         }
 
         let about = if stacked {
@@ -2387,6 +2614,10 @@ fn try_unlock(v: &Volume, passphrase: &[u8], job: u64, wanted: &AtomicU64) -> Op
     }))
 }
 
+fn is_image(v: &Volume) -> bool {
+    matches!(v.target, Target::Image { .. })
+}
+
 /// Whether two list entries are one volume: the same place holding the same thing.
 fn same_id(a: &Volume, b: &Volume) -> bool {
     a.target == b.target && a.uuid == b.uuid
@@ -2637,10 +2868,6 @@ unsafe extern "system" fn pass_keys(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
 }
 
 pub fn run() {
-    // Raw disks and the service pipe are admin-only by design.
-    if !crate::install::elevated() && crate::install::relaunch_elevated("") {
-        return;
-    }
     let class = wide("NixMountWindow");
     // SAFETY: standard window setup; strings outlive the calls that read them.
     unsafe {
@@ -2734,8 +2961,17 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
             volumes.push(sample(&format!("volume-{i}"), "ext4", (i + 1) * 40 * GB, 8 * GB, false, &ext4));
         }
     }
-    if scene == "empty" {
+    if matches!(scene, "empty" | "no-images") {
         volumes.clear();
+    }
+    // What somebody without administrator rights sees: images, and what the driver does with them.
+    let images = matches!(scene, "image" | "image-mounted" | "taken" | "no-driver" | "stopped" | "gone");
+    if images {
+        volumes.truncate(2);
+        for (v, file) in volumes.iter_mut().zip(["debian.img", "backup.img"]) {
+            v.target = Target::Image { path: Path::new(r"C:\Users\maya\Images").join(file), partition: None };
+            (v.title, v.location, v.removable) = (file.into(), r"C:\Users\maya\Images".into(), false);
+        }
     }
     if matches!(scene, "locked" | "unlocking" | "unlocked") {
         let mut v = sample("", "LUKS2", 464 * GB, 0, false, &["LUKS2", "aes-xts-plain64", "512-bit key", "Argon2id"]);
@@ -2752,11 +2988,11 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     }
     // Every scene about a mount shows the same one, in different states.
     let verify = matches!(scene, "verifying" | "verified" | "problems" | "lost");
-    let mounts = if verify || matches!(scene, "mounted" | "mounted-readonly") {
+    let mounts = if verify || matches!(scene, "mounted" | "mounted-readonly" | "image-mounted") {
         vec![MountStatus {
             target: volumes[1].target.clone(),
             mount_point: "L:".into(),
-            read_only: scene == "mounted-readonly" || !crate::host::SUPPORTS_WRITES,
+            read_only: scene == "mounted-readonly" || (!images && !crate::host::SUPPORTS_WRITES),
             ro_reasons: vec![],
             notes: vec!["Journal recovered: 212 blocks replayed".into()],
             total_bytes: 238 * GB,
@@ -2766,6 +3002,7 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
             read_bytes: 1340 << 20,
             written_bytes: 72 << 20,
             subvolumes: vec![("@home".into(), false), ("snapshot-1731000000".into(), true)],
+            driver: images,
         }]
     } else {
         vec![]
@@ -2835,7 +3072,21 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     a.mounts = mounts;
     a.choices = vec![Choice::default(); n];
     a.host_available = !matches!(scene, "setup" | "feature");
-    a.service = if scene == "setup" { Service::Missing } else { Service::Ready };
+    a.host.elevated = !images && scene != "no-images";
+    a.driver = match scene {
+        "image" | "gone" | "no-images" => DriverState::Ready,
+        "image-mounted" | "taken" => DriverState::InUse,
+        _ => DriverState::Missing,
+    };
+    a.service = match scene {
+        "setup" => Service::Missing,
+        "stopped" => Service::Stopped,
+        _ => Service::Ready,
+    };
+    if scene == "gone" {
+        let reason = crate::drive::FAILED.into();
+        a.tell_lost(&[], &[Notice { id: 1, target: a.volumes[0].target.clone(), mount_point: "L:".into(), reason }]);
+    }
     a.busy = match scene {
         "busy" => Some("Mounting…".to_string()),
         "unlocking" => Some("Unlocking… this takes a few seconds".to_string()),
@@ -2892,23 +3143,161 @@ mod tests {
         assert!(a.volumes[0].locked && a.unlocked.is_empty() && a.banner.is_none());
     }
 
-    /// Before setup nothing but the window remembers an added image.
+    /// The service only knows about images that are mounted. The rest come from the user's list.
     #[test]
-    fn a_scan_keeps_added_images_only_when_no_service_remembers_them() {
-        let image = || {
-            let target = Target::Image { path: r"C:\images\root.img".into(), partition: None };
-            Volume::new(target, "root.img".into(), r"C:\images".into(), 1 << 30, "ext4".into())
-        };
-        let mut a = staged(true, "setup", 1000, 640, 1.0);
-        a.volumes.push(image());
-        a.choices.push(Choice::default());
-        a.receive(Msg::Volumes(vec![]));
-        assert!(a.volumes.len() == 1 && a.volumes[0].title == "root.img" && a.choices.len() == 1);
+    fn a_scan_lists_the_users_own_images_after_what_the_service_knows() {
+        fn mine() -> Vec<PathBuf> {
+            let real = std::env::current_exe().unwrap();
+            vec![PathBuf::from(r"C:\mounted.img"), real, PathBuf::from(r"C:\no such folder\gone.img")]
+        }
+        let mut a = staged(true, "image", 1000, 640, 1.0);
+        let target = Target::Image { path: r"C:\mounted.img".into(), partition: None };
+        let mounted = Volume::new(target, "mounted.img".into(), r"C:\".into(), 1 << 30, "ext4".into());
+        let answer = mounted.clone();
+        connect(&mut a, move |_| Response::Volumes(vec![answer.clone()]));
+        a.host.images = mine;
+        a.scan();
+        pump(&mut a);
+        // The mounted one is there once, a file that isn't a volume says so, and one that isn't
+        // there now is left out.
+        assert_eq!(a.volumes.len(), 2);
+        assert!(a.volumes[0].target == mounted.target && a.volumes[0].error.is_none());
+        assert!(a.volumes[1].error.is_some() && !a.volumes[1].mountable);
 
-        let mut a = staged(true, "default", 1000, 640, 1.0);
-        a.volumes.push(image());
-        a.receive(Msg::Volumes(vec![]));
-        assert!(a.volumes.is_empty());
+        // Without the service and without rights, no disk is even looked for.
+        let mut a = staged(true, "image", 1000, 640, 1.0);
+        a.host.scan_disks = || panic!("looked at disks without administrator rights");
+        a.scan();
+        pump(&mut a);
+        assert!(a.volumes.is_empty() && a.busy.is_none());
+    }
+
+    #[test]
+    fn an_image_the_driver_serves_can_be_written_to_once_the_user_agrees() {
+        let mut a = staged(true, "image", 1000, 900, 1.0);
+        let log = connect(&mut a, |_| Response::Ok);
+        a.paint();
+        assert!(offers(&a, Act::Mount) && offers(&a, Act::ToggleWrite) && offers(&a, Act::Elevate));
+        assert!(!offers(&a, Act::ToggleAuto) && !offers(&a, Act::Install));
+        assert!(!a.choices[0].write, "writing is off until it is asked for");
+        a.act(Act::ToggleWrite);
+        a.host.ask = |_, _, text| {
+            assert!(text.contains("virtual machine"), "{text}");
+            false
+        };
+        a.act(Act::Mount);
+        assert!(a.busy.is_none() && log.lock().unwrap().is_empty(), "mounted without consent");
+        a.host.ask = |_, _, _| true;
+        a.act(Act::Mount);
+        assert_eq!(log_of(&mut a, &log)["Mount"]["mount"]["write"], true);
+
+        // Mounted, it offers what works on a real drive, and nothing that doesn't.
+        let mut a = staged(true, "image-mounted", 1000, 900, 1.0);
+        a.paint();
+        assert!(offers(&a, Act::Unmount) && offers(&a, Act::OpenFolder));
+        assert!(!offers(&a, Act::Snapshot) && !offers(&a, Act::DeleteSubvolume("@home".into())));
+    }
+
+    /// What the service was asked first, once the action is over.
+    fn log_of(a: &mut App, log: &Log) -> serde_json::Value {
+        finish(a);
+        log.lock().unwrap()[0].clone()
+    }
+
+    #[test]
+    fn without_the_driver_an_image_is_browsed_and_the_window_says_why() {
+        let mut a = staged(true, "no-driver", 1000, 900, 1.0);
+        let log = connect(&mut a, |_| Response::Ok);
+        a.choices[0].write = true;
+        a.paint();
+        assert!(offers(&a, Act::Browse) && offers(&a, Act::Elevate));
+        assert!(!offers(&a, Act::Mount) && !offers(&a, Act::ToggleWrite) && !offers(&a, Act::Install));
+        let (title, text, ..) = a.next_step().unwrap();
+        assert!(title.contains("driver isn't running") && text.contains("doesn't install"));
+        a.act(Act::Mount);
+        assert!(a.busy.is_none() && log.lock().unwrap().is_empty());
+        assert!(!a.mount_request(&a.volumes[0], &a.choices[0]).write);
+        // An administrator still gets the read-only view.
+        a.host.elevated = true;
+        a.paint();
+        assert!(offers(&a, Act::Mount) && !offers(&a, Act::ToggleWrite) && !offers(&a, Act::Elevate));
+    }
+
+    #[test]
+    fn a_driver_that_is_taken_says_so() {
+        let mut a = staged(true, "taken", 1000, 900, 1.0);
+        a.paint();
+        assert!(!offers(&a, Act::Mount) && offers(&a, Act::Browse) && offers(&a, Act::ToggleWrite));
+    }
+
+    #[test]
+    fn automatic_mounts_of_images_never_write() {
+        let mut a = staged(true, "image", 1000, 900, 1.0);
+        a.host.elevated = true;
+        let log = connect(&mut a, |_| Response::Ok);
+        a.host.elevated = true;
+        a.host.ask = |_, _, _| panic!("asked about writing, which it won't do");
+        a.choices[0].write = true;
+        a.act(Act::ToggleAuto);
+        assert_eq!(log_of(&mut a, &log)["SetAutomount"]["mount"]["write"], false);
+        // The choice for mounting by hand stays.
+        assert!(a.choices[0].write);
+    }
+
+    #[test]
+    fn a_lost_drive_is_told_once() {
+        let notice = |id, a: &App| Notice {
+            id,
+            target: a.volumes[1].target.clone(),
+            mount_point: "L:".into(),
+            reason: crate::drive::FAILED.into(),
+        };
+        let gone = |notices| Msg::Status { mounts: vec![], autos: vec![], host_available: false, driver: DriverState::Ready, notices };
+        let mut a = staged(true, "image-mounted", 1000, 640, 1.0);
+        let n = notice(5, &a);
+        a.receive(gone(vec![n]));
+        let text = a.banner.clone().unwrap();
+        assert!(text.0 && text.1.contains("fedora-root at L: is gone") && text.1.contains("unplugged"), "{text:?}");
+        assert!(a.mounts.is_empty() && a.seen == 5);
+        a.act(Act::Dismiss);
+        let n = notice(5, &a);
+        a.receive(gone(vec![n]));
+        assert!(a.banner.is_none());
+
+        // Nobody asked for this and the service doesn't know about it: it started again.
+        let mut a = staged(true, "image-mounted", 1000, 640, 1.0);
+        a.receive(gone(vec![]));
+        assert!(a.banner.as_ref().unwrap().1.contains("no longer mounted at L:"));
+
+        // Unmounting is no news.
+        let mut a = staged(true, "image-mounted", 1000, 640, 1.0);
+        connect(&mut a, |r| match r {
+            Request::Unmount { .. } => Response::Ok,
+            _ => answer(vec![]),
+        });
+        a.act(Act::Unmount);
+        a.receive(gone(vec![]));
+        finish(&mut a);
+        while a.asking_status {
+            pump(&mut a);
+        }
+        assert_eq!(a.banner, Some((false, "fedora-root is detached from L:".into())));
+    }
+
+    #[test]
+    fn a_service_that_stopped_is_told_apart_from_one_that_was_never_there() {
+        let mut a = staged(true, "image-mounted", 1000, 640, 1.0);
+        a.receive(Msg::NoService { installed: true });
+        a.paint();
+        assert!(offers(&a, Act::StartService) && !offers(&a, Act::Install) && !offers(&a, Act::Unmount) && offers(&a, Act::Browse));
+        assert!(a.mounts.is_empty() && a.banner.as_ref().unwrap().1.contains("L: went with it"));
+        // Dismissed, the next look doesn't bring it back.
+        a.act(Act::Dismiss);
+        a.receive(Msg::NoService { installed: true });
+        assert!(a.banner.is_none());
+        a.receive(Msg::NoService { installed: false });
+        a.paint();
+        assert!(offers(&a, Act::Install) && !offers(&a, Act::StartService));
     }
 
     #[test]
@@ -3036,7 +3425,7 @@ mod tests {
             notes.lock().unwrap().push(serde_json::to_value(r).unwrap());
             Ok(reply(r))
         };
-        a.host = Host { call: Arc::new(call), scan_disks: Vec::new, ask: |_, _, _| true };
+        a.host = Host { call: Arc::new(call), elevated: a.host.elevated, ask: |_, _, _| true, ..Host::none() };
         log
     }
 
@@ -3060,7 +3449,16 @@ mod tests {
     }
 
     fn status(a: &App) -> Msg {
-        Msg::Status { mounts: a.mounts.clone(), autos: a.autos.clone(), host_available: true }
+        now_mounted(a.mounts.clone())
+    }
+
+    fn now_mounted(mounts: Vec<MountStatus>) -> Msg {
+        Msg::Status { mounts, autos: vec![], host_available: true, driver: DriverState::Missing, notices: vec![] }
+    }
+
+    /// The service's answer when that is all there is to say.
+    fn answer(mounts: Vec<MountStatus>) -> Response {
+        Response::Status { mounts, host_available: true, automount_uuids: vec![], driver: DriverState::Missing, notices: vec![] }
     }
 
     /// What the window says about verification for the volume on screen.
@@ -3133,7 +3531,7 @@ mod tests {
         assert!(a.scrub.is_some());
         let mut mounts = a.mounts.clone();
         mounts[0].reads = 3;
-        a.receive(Msg::Status { mounts, autos: vec![], host_available: true });
+        a.receive(now_mounted(mounts));
         assert!(a.scrub.is_none());
     }
 
@@ -3166,7 +3564,7 @@ mod tests {
         let log = connect(&mut a, move |r| {
             let _ = gate.lock().unwrap().recv();
             match r {
-                Request::Status => Response::Status { mounts: vec![], host_available: true, automount_uuids: vec![] },
+                Request::Status { .. } => answer(vec![]),
                 _ => Response::Scrub(ScrubState { job: 1, running: true, point: "L:".into(), ..ScrubState::default() }),
             }
         });
@@ -3186,7 +3584,7 @@ mod tests {
     fn a_status_from_before_the_last_change_is_asked_for_again() {
         let mut a = staged(true, "mounted", 1000, 640, 1.0);
         let old = status(&a);
-        connect(&mut a, |_| Response::Status { mounts: vec![], host_available: true, automount_uuids: vec![] });
+        connect(&mut a, |_| answer(vec![]));
         // A poll is on its way when the unmount finishes.
         a.asking_status = true;
         a.receive(Msg::Done { note: None });

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows_sys::Win32::System::Com::{
@@ -17,7 +17,8 @@ use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_CommonPrograms, FOLDERID_ProgramFilesX64, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+    FOLDERID_CommonPrograms, FOLDERID_ProgramFilesX64, SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -39,18 +40,51 @@ pub fn elevated() -> bool {
     }
 }
 
-/// Starts this program again through UAC. Returns false if the user declined.
-pub fn relaunch_elevated(args: &str) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let (verb, path, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
-    // SAFETY: strings are NUL-terminated.
-    let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), params.as_ptr(), null(), SW_SHOWNORMAL) };
-    r as isize > 32
+/// The last argument of a command that has no console to say what went wrong on.
+pub const WINDOWED: &str = "--windowed";
+
+/// Starts this program again through UAC, to open its window or, given a command, to run that.
+/// Returns false if the user declined.
+pub fn relaunch_elevated(command: &str) -> bool {
+    // SAFETY: an open process handle, closed once.
+    start_elevated(command).is_some_and(|p| unsafe { CloseHandle(p) } != 0)
+}
+
+/// Runs a command of this program through UAC and waits for it. None if the user declined,
+/// and otherwise whether it worked. If not, it has said why in a window of its own.
+pub fn run_elevated(command: &str) -> Option<bool> {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    let process = start_elevated(command)?;
+    let mut code = 1;
+    // SAFETY: an open process handle, closed once.
+    unsafe {
+        WaitForSingleObject(process, INFINITE);
+        GetExitCodeProcess(process, &mut code);
+        CloseHandle(process);
+    }
+    Some(code == 0)
+}
+
+fn start_elevated(command: &str) -> Option<HANDLE> {
+    let exe = std::env::current_exe().ok()?;
+    let args = if command.is_empty() { String::new() } else { format!("{command} {WINDOWED}") };
+    let (verb, path, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: path.as_ptr(),
+        lpParameters: params.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: strings are NUL-terminated and outlive the call.
+    (unsafe { ShellExecuteExW(&mut info) } != 0 && !info.hProcess.is_null()).then_some(info.hProcess)
 }
 
 /// One of Windows' own folders, asked of Windows: anyone can set environment variables for
 /// their account, and an elevated program started from it inherits them.
-fn known_folder(id: &GUID, otherwise: &str) -> PathBuf {
+pub fn known_folder(id: &GUID, otherwise: &str) -> PathBuf {
     let mut text = null_mut();
     // SAFETY: `text` receives a NUL-terminated string to be freed whether or not this worked.
     unsafe {

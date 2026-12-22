@@ -1,4 +1,5 @@
-//! Query the control device without starting a service or opening any volume.
+//! Query the control devices without starting a service or opening any volume.
+use nixmount_drive::host::Device;
 use nixmount_protocol::{capabilities, Capabilities, GET_CAPABILITIES, HELLO_SIZE, VERSION};
 use std::{fs::OpenOptions, io, os::windows::io::AsRawHandle, ptr};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -38,6 +39,19 @@ fn probe() -> io::Result<Option<Capabilities>> {
 }
 
 pub fn status() -> Result<(), String> {
+    match Device::open() {
+        Ok(_) => {
+            println!(
+                "The NixMount lab driver is running. It serves one image file at a time as a drive, which can be writable."
+            );
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            println!("The NixMount lab driver is running. Only its service and administrators can use it directly.");
+            return Ok(());
+        }
+        Err(_) => {}
+    }
     match probe() {
         Ok(None) => {
             println!("NixMount driver is not loaded. Writable drive letters are unavailable.")

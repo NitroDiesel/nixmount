@@ -1,28 +1,48 @@
 //! The local protocol between the interface and the service: length-prefixed JSON over
-//! a named pipe that only administrators and SYSTEM can open.
-use crate::mounts::{MountRequest, MountStatus};
-use crate::volumes::Volume;
+//! a named pipe that only people signed in to this PC can open. The service looks at who sent
+//! each request before it does anything, see `service::handle`.
+use crate::caller::Caller;
+use crate::mounts::{DriverState, MountRequest, MountStatus, Notice};
+use crate::volumes::{Target, Volume};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zeroize::Zeroize;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FlushFileBuffers,
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const PIPE: &str = r"\\.\pipe\nixmount-projected";
-/// Requests are small; refusing anything large caps what a client can make us allocate.
-const MAX_MESSAGE: usize = 4 << 20;
+/// Requests are small; refusing anything large caps what a client can make the service allocate.
+const MAX_REQUEST: usize = 64 << 10;
+const MAX_RESPONSE: usize = 4 << 20;
+/// How long the service waits for a client that sends half a request or doesn't take its answer.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How many connections one sign-in session can have open. The interface needs three.
+const MAX_CONNECTIONS: usize = 16;
+
+/// Everything a client needs to talk over a pipe, spelled out. The generic write right would
+/// include FILE_CREATE_PIPE_INSTANCE, and with it any user could answer in the service's place.
+const CLIENT_ACCESS: u32 = 0x12_019B;
+/// SYSTEM and administrators, and people signed in to this PC, which network logons are not.
+/// The label keeps out programs below medium integrity. App containers have
+/// no entry, so they can't open it either.
+const PERMISSIONS: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019B;;;IU)S:(ML;;NWNR;;;ME)";
 
 /// Key material in a message. It is wiped when dropped and never printed.
 #[derive(Serialize)]
@@ -82,9 +102,9 @@ impl std::fmt::Debug for Secret {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
-    Status,
+    /// `seen` is the last notice the client has shown, which can then be forgotten.
+    Status { seen: u64 },
     Scan,
-    Inspect { path: PathBuf },
     /// `key` unlocks an encrypted volume. The passphrase itself never reaches the service.
     Mount { mount: MountRequest, key: Option<Secret> },
     Unmount { point: String },
@@ -116,37 +136,95 @@ pub struct ScrubState {
 pub enum Response {
     Ok,
     Error(String),
-    Status { mounts: Vec<MountStatus>, host_available: bool, automount_uuids: Vec<String> },
+    Status {
+        mounts: Vec<MountStatus>,
+        host_available: bool,
+        driver: DriverState,
+        automount_uuids: Vec<String>,
+        /// Drives of the caller that went away on their own, oldest first.
+        notices: Vec<Notice>,
+    },
     Volumes(Vec<Volume>),
-    Volume(Box<Volume>),
     Mounted(MountStatus),
     Scrub(ScrubState),
 }
 
 /// An open pipe end.
-pub struct Pipe(HANDLE);
+pub struct Pipe {
+    h: HANDLE,
+    /// Signalled when the transfer under way is over. There is only ever one.
+    event: HANDLE,
+    /// How long one transfer may take.
+    patience: Option<Duration>,
+}
 
 // SAFETY: a pipe handle is usable from any thread and each `Pipe` is used by one.
 unsafe impl Send for Pipe {}
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        // SAFETY: owned handle, closed once.
-        unsafe { CloseHandle(self.0) };
+        // SAFETY: owned handles, closed once.
+        unsafe {
+            CloseHandle(self.h);
+            CloseHandle(self.event);
+        }
     }
 }
 
 impl Pipe {
+    /// Takes ownership of `h`, which was opened for overlapped I/O.
+    fn new(h: HANDLE, patience: Option<Duration>) -> std::io::Result<Pipe> {
+        // SAFETY: no pointers. The event belongs to the new pipe.
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let pipe = Pipe { h, event, patience };
+        if event.is_null() {
+            let e = std::io::Error::last_os_error();
+            std::mem::forget(pipe);
+            // SAFETY: owned handle, closed once.
+            unsafe { CloseHandle(h) };
+            return Err(e);
+        }
+        Ok(pipe)
+    }
+
+    /// Starts a transfer and waits for its end, at most as long as this pipe allows. Returns the
+    /// number of bytes moved. `start` gives what the Windows function returned.
+    fn transfer(&self, patience: Option<Duration>, start: impl FnOnce(*mut OVERLAPPED) -> i32) -> std::io::Result<usize> {
+        let mut o = OVERLAPPED { hEvent: self.event, ..Default::default() };
+        let mut n = 0;
+        if start(&mut o) == 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(e);
+            }
+        }
+        let limit = patience.map_or(INFINITE, |d| d.as_millis() as u32);
+        // SAFETY: `o` and the buffer inside `start` outlive the transfer, because this returns
+        // only after Windows has reported it finished or cancelled.
+        unsafe {
+            let late = WaitForSingleObject(self.event, limit) != WAIT_OBJECT_0;
+            if late {
+                CancelIoEx(self.h, &o);
+            }
+            if GetOverlappedResult(self.h, &o, &mut n, 1) == 0 {
+                return Err(if late { std::io::ErrorKind::TimedOut.into() } else { std::io::Error::last_os_error() });
+            }
+        }
+        Ok(n as usize)
+    }
+
     fn read_exact(&self, buf: &mut [u8]) -> std::io::Result<()> {
         let mut done = 0;
         while done < buf.len() {
-            let mut n = 0;
-            // SAFETY: the slice is writable for the length passed.
-            let ok = unsafe { ReadFile(self.0, buf[done..].as_mut_ptr(), (buf.len() - done) as u32, &mut n, null_mut()) };
-            if ok == 0 || n == 0 {
-                return Err(std::io::Error::last_os_error());
+            let rest = &mut buf[done..];
+            // SAFETY: the slice is writable for the length passed, and outlives the transfer.
+            let n = self.transfer(self.patience, |o| unsafe {
+                ReadFile(self.h, rest.as_mut_ptr(), rest.len() as u32, null_mut(), o)
+            })?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
-            done += n as usize;
+            done += n;
         }
         Ok(())
     }
@@ -154,13 +232,11 @@ impl Pipe {
     fn write_all(&self, buf: &[u8]) -> std::io::Result<()> {
         let mut done = 0;
         while done < buf.len() {
-            let mut n = 0;
-            // SAFETY: the slice is readable for the length passed.
-            let ok = unsafe { WriteFile(self.0, buf[done..].as_ptr(), (buf.len() - done) as u32, &mut n, null_mut()) };
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            done += n as usize;
+            let rest = &buf[done..];
+            // SAFETY: the slice is readable for the length passed, and outlives the transfer.
+            done += self.transfer(self.patience, |o| unsafe {
+                WriteFile(self.h, rest.as_ptr(), rest.len() as u32, null_mut(), o)
+            })?;
         }
         Ok(())
     }
@@ -173,11 +249,11 @@ impl Pipe {
         self.write_all(&(body.len() as u32).to_le_bytes()).and_then(|()| self.write_all(&body))
     }
 
-    pub fn receive<T: for<'a> Deserialize<'a>>(&self) -> std::io::Result<T> {
+    fn receive<T: for<'a> Deserialize<'a>>(&self, limit: usize) -> std::io::Result<T> {
         let mut len = [0u8; 4];
         self.read_exact(&mut len)?;
         let n = u32::from_le_bytes(len) as usize;
-        if n > MAX_MESSAGE {
+        if n > limit {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
         let mut body = vec![0u8; n];
@@ -198,7 +274,7 @@ fn owned_by_admins(p: &Pipe) -> bool {
     let which = OWNER_SECURITY_INFORMATION;
     // SAFETY: on success `owner` points into `sd`, which is LocalAlloc'd and freed after use.
     unsafe {
-        if GetSecurityInfo(p.0, SE_KERNEL_OBJECT, which, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) != 0 {
+        if GetSecurityInfo(p.h, SE_KERNEL_OBJECT, which, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) != 0 {
             return false;
         }
         let ours = !owner.is_null()
@@ -222,7 +298,7 @@ fn check_server(p: &Pipe, carries_key: bool) -> Result<(), String> {
     }
     let mut server = 0;
     // SAFETY: a valid pipe handle and out-pointer.
-    let service = if unsafe { GetNamedPipeServerProcessId(p.0, &mut server) } == 0 {
+    let service = if unsafe { GetNamedPipeServerProcessId(p.h, &mut server) } == 0 {
         Err(std::io::Error::last_os_error().to_string())
     } else {
         crate::service::process_id()
@@ -237,19 +313,24 @@ fn check_server(p: &Pipe, carries_key: bool) -> Result<(), String> {
 }
 
 /// Opens the client end of a pipe. Between connections the server briefly has no free
-/// instance, which shows up as busy or not-found, so those are retried.
-fn connect(name: &str) -> std::io::Result<Pipe> {
-    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+/// instance, which shows up as busy or not-found, so those are retried. `lend` allows the
+/// server to open files as this user, which it needs to for an image.
+fn connect(name: &str, lend: bool) -> std::io::Result<Pipe> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        SECURITY_CONTEXT_TRACKING, SECURITY_IDENTIFICATION, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
+    };
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
-    // By default a pipe's server may act as whoever connects, here an administrator.
-    let flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    // By default a pipe's server may act as whoever connects, from the moment they do. With
+    // tracking it may only once something was sent, and by then `call` knows who it is.
+    let level = if lend { SECURITY_IMPERSONATION | SECURITY_CONTEXT_TRACKING } else { SECURITY_IDENTIFICATION };
+    let flags = SECURITY_SQOS_PRESENT | FILE_FLAG_OVERLAPPED | level;
     let wide = crate::wide(name);
     for attempt in 0.. {
         // SAFETY: `wide` is NUL-terminated.
-        let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut()) };
+        let h = unsafe { CreateFileW(wide.as_ptr(), CLIENT_ACCESS, 0, null(), OPEN_EXISTING, flags, null_mut()) };
         if h != INVALID_HANDLE_VALUE {
-            return Ok(Pipe(h));
+            return Pipe::new(h, None);
         }
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
@@ -267,18 +348,19 @@ fn connect(name: &str) -> std::io::Result<Pipe> {
 /// Sends one request to the service, once sure of who is answering. A refusal comes back as
 /// an error response, so what people see is the reason and not a missing service.
 pub fn call(req: &Request) -> std::io::Result<Response> {
-    let p = connect(PIPE)?;
+    let lend = matches!(req, Request::Mount { mount: MountRequest { target: Target::Image { .. }, .. }, .. });
+    let p = connect(PIPE, lend)?;
     if let Err(e) = check_server(&p, matches!(req, Request::Mount { key: Some(_), .. })) {
         return Ok(Response::Error(e));
     }
     p.send(req)?;
-    p.receive()
+    p.receive(MAX_RESPONSE)
 }
 
-/// Creates one server end. The original design let Guests and Anonymous onto its pipe;
-/// here the DACL admits only SYSTEM and Administrators, and remote clients are rejected.
+/// Creates one server end. The original design let Guests and Anonymous onto its pipe. Here
+/// they, remote clients and sandboxed programs are all rejected.
 fn server_instance(first: bool) -> std::io::Result<Pipe> {
-    let sddl = crate::wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    let sddl = crate::wide(PERMISSIONS);
     let mut sd: *mut c_void = null_mut();
     // SAFETY: on success `sd` is a LocalAlloc'd descriptor, freed below.
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, null_mut()) } == 0 {
@@ -291,7 +373,7 @@ fn server_instance(first: bool) -> std::io::Result<Pipe> {
     };
     let wide = crate::wide(PIPE);
     // First-instance ownership stops another process squatting on the pipe name.
-    let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+    let open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     // SAFETY: all pointers are valid for the call.
     let h = unsafe {
         CreateNamedPipeW(
@@ -310,32 +392,85 @@ fn server_instance(first: bool) -> std::io::Result<Pipe> {
     if h == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(Pipe(h))
+    Pipe::new(h, Some(PATIENCE))
+}
+
+/// The connections open now, by the sign-in session they come from. Without a limit one user
+/// could take up all the threads and memory the service can get.
+#[derive(Default)]
+struct Connections(Mutex<HashMap<u32, usize>>);
+
+struct Connection {
+    all: Arc<Connections>,
+    session: u32,
+}
+
+impl Connections {
+    fn admit(self: &Arc<Self>, session: u32) -> Option<Connection> {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = open.entry(session).or_default();
+        if *n >= MAX_CONNECTIONS {
+            return None;
+        }
+        *n += 1;
+        Some(Connection { all: self.clone(), session })
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut open = self.all.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.session) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.session);
+            }
+        }
+    }
+}
+
+/// Reads one request, finds out who sent it, and answers.
+fn converse(p: &Pipe, handler: &impl Fn(&Caller, Request) -> Response) {
+    // Windows tells who a client is only once something was read from it.
+    let Ok(req) = p.receive::<Request>(MAX_REQUEST) else { return };
+    let answer = match Caller::of_pipe(p.h) {
+        // A crafted image must not be able to end the service, or leave its owner waiting.
+        Ok(caller) => catch_unwind(AssertUnwindSafe(|| handler(&caller, req)))
+            .unwrap_or_else(|_| Response::Error("NixMount hit an internal error".into())),
+        Err(e) => Response::Error(e.to_string()),
+    };
+    if p.send(&answer).is_ok() {
+        // Disconnecting discards what the client hasn't read yet, so wait until it hangs up.
+        let _ = p.read_exact(&mut [0]);
+    }
 }
 
 /// Serves requests until the process exits, one thread per connection.
-pub fn serve(handler: impl Fn(Request) -> Response + Send + Sync + 'static) -> std::io::Result<()> {
-    let handler = std::sync::Arc::new(handler);
+pub fn serve(handler: impl Fn(&Caller, Request) -> Response + Send + Sync + 'static) -> std::io::Result<()> {
+    let handler = Arc::new(handler);
+    let connections = Arc::new(Connections::default());
     let mut first = true;
     loop {
         let p = server_instance(first)?;
         first = false;
-        // SAFETY: a valid pipe handle, synchronous mode.
-        let connected = unsafe { ConnectNamedPipe(p.0, null_mut()) } != 0 || crate::disk::last_error() == 535;
-        if !connected {
+        // SAFETY: a valid pipe handle, and `transfer` keeps the structure alive.
+        let connected = p.transfer(None, |o| unsafe { ConnectNamedPipe(p.h, o) });
+        if connected.is_err_and(|e| e.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)) {
             continue;
         }
+        let mut session = 0;
+        // SAFETY: a valid pipe handle and out-pointer.
+        if unsafe { GetNamedPipeClientSessionId(p.h, &mut session) } == 0 {
+            continue;
+        }
+        let Some(connection) = connections.admit(session) else { continue };
         let h = handler.clone();
-        std::thread::spawn(move || {
-            if let Ok(req) = p.receive::<Request>() {
-                let _ = p.send(&h(req));
-            }
-            // Flushing first: disconnecting discards anything the client hasn't read yet.
+        // Without a thread the client is hung up on, and the next one may have more luck.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _connection = connection;
+            converse(&p, &*h);
             // SAFETY: a valid pipe handle.
-            unsafe {
-                FlushFileBuffers(p.0);
-                DisconnectNamedPipe(p.0);
-            }
+            unsafe { DisconnectNamedPipe(p.h) };
         });
     }
 }
@@ -357,33 +492,17 @@ mod server_tests {
                 lpSecurityDescriptor: sd,
                 bInheritHandle: 0,
             };
-            CreateNamedPipeW(path.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, &sa)
+            CreateNamedPipeW(path.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, &sa)
         };
         assert_ne!(h, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
         // SAFETY: `sd` came from LocalAlloc and isn't used after this.
         unsafe { LocalFree(sd) };
-        (Pipe(h), connect(&name).unwrap())
+        (Pipe::new(h, Some(Duration::from_millis(300))).unwrap(), connect(&name, true).unwrap())
     }
 
     /// The account running the tests, as SDDL writes it.
     fn me() -> String {
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-        let mut buf = [0u64; 32];
-        let (mut token, mut n, mut text) = (null_mut(), 0, null_mut());
-        // SAFETY: the buffer is aligned and sized as passed, and the string is NUL-terminated.
-        unsafe {
-            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token), 0);
-            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32, &mut n);
-            CloseHandle(token);
-            assert_ne!(ok, 0);
-            assert_ne!(ConvertSidToStringSidW((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text), 0);
-            let len = (0..).take_while(|i| *text.add(*i) != 0).count();
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-            LocalFree(text.cast());
-            sid
-        }
+        crate::caller::tests::me().user
     }
 
     /// What a squatter would do: make the pipe first, and let everybody connect.
@@ -410,9 +529,68 @@ mod server_tests {
     fn a_request_and_its_answer_cross_the_pipe() {
         let (server, client) = pair("crossing", &format!("D:P(A;;GA;;;{})", me()));
         client.send(&Request::Unmount { point: "X:".into() }).unwrap();
-        assert!(matches!(server.receive().unwrap(), Request::Unmount { point } if point == "X:"));
+        assert!(matches!(server.receive(MAX_REQUEST).unwrap(), Request::Unmount { point } if point == "X:"));
         server.send(&Response::Ok).unwrap();
-        assert!(matches!(client.receive().unwrap(), Response::Ok));
+        assert!(matches!(client.receive(MAX_RESPONSE).unwrap(), Response::Ok));
+    }
+
+    /// The rights the service asks Windows about are those of whoever sent the request, and it
+    /// can't have them before that.
+    #[test]
+    fn the_service_learns_who_asked_only_from_a_request() {
+        let (server, client) = pair("identity", &format!("D:P(A;;GA;;;{})", me()));
+        assert!(Caller::of_pipe(server.h).is_err(), "acted as a client that sent nothing");
+        client.send(&Request::Sync).unwrap();
+        let asked = std::thread::scope(|s| {
+            let asked = s.spawn(move || {
+                let mut asked = None;
+                let user = std::cell::RefCell::new(&mut asked);
+                converse(&server, &|caller, _| {
+                    **user.borrow_mut() = Some((caller.user.clone(), caller.logon));
+                    Response::Ok
+                });
+                asked
+            });
+            assert!(matches!(client.receive(MAX_RESPONSE).unwrap(), Response::Ok));
+            drop(client);
+            asked.join().unwrap()
+        });
+        let me = crate::caller::tests::me();
+        assert_eq!(asked, Some((me.user, me.logon)));
+    }
+
+    #[test]
+    fn a_client_that_stalls_or_sends_too_much_is_dropped() {
+        let (server, client) = pair("stall", &format!("D:P(A;;GA;;;{})", me()));
+        client.write_all(&[100, 0]).unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(server.receive::<Request>(MAX_REQUEST).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let (server, client) = pair("flood", &format!("D:P(A;;GA;;;{})", me()));
+        client.write_all(&(MAX_REQUEST as u32 + 1).to_le_bytes()).unwrap();
+        assert_eq!(server.receive::<Request>(MAX_REQUEST).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn one_session_cannot_use_up_the_connections() {
+        let all = Arc::new(Connections::default());
+        let mut open: Vec<_> = (0..MAX_CONNECTIONS).map(|_| all.admit(1).unwrap()).collect();
+        assert!(all.admit(1).is_none() && all.admit(2).is_some());
+        open.pop();
+        assert!(all.admit(1).is_some());
+        drop(open);
+        assert!(all.0.lock().unwrap().is_empty());
+    }
+
+    /// A client that may talk to the pipe must not be able to serve it.
+    #[test]
+    fn clients_cannot_answer_in_place_of_the_service() {
+        const FILE_CREATE_PIPE_INSTANCE: u32 = 4;
+        assert_eq!(CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
+        assert!(PERMISSIONS.contains(&format!("(A;;0x{CLIENT_ACCESS:X};;;IU)")));
+        let (server, client) = pair("instance", &format!("D:P(A;;0x{CLIENT_ACCESS:X};;;{})", me()));
+        client.send(&Request::Sync).unwrap();
+        assert!(matches!(server.receive(MAX_REQUEST).unwrap(), Request::Sync));
     }
 }
 

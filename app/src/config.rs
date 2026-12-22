@@ -26,6 +26,8 @@ pub struct Automount {
 pub struct Config {
     #[serde(default)]
     pub automounts: Vec<Automount>,
+    /// Images added with versions up to 0.3, for everybody. Now each person has a list of
+    /// their own, see `images`.
     #[serde(default)]
     pub images: Vec<PathBuf>,
 }

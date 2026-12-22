@@ -83,7 +83,7 @@ impl Volume {
     }
 }
 
-type Devices = Vec<Arc<dyn BlockDev>>;
+pub type Devices = Vec<Arc<dyn BlockDev>>;
 
 /// Opens every device of `target`.
 fn devices(target: &Target, write: bool) -> Result<Devices> {
@@ -128,7 +128,22 @@ pub fn open_with_devices(
     key: Option<&luks::Key>,
     expected_uuid: Option<&str>,
 ) -> Result<(Arc<dyn Filesystem>, Devices)> {
-    let mut devs = devices(target, opts.write)?;
+    open_devices(devices(target, opts.write)?, opts, key, expected_uuid)
+}
+
+/// The device inside an image file that is open already.
+pub fn image_devices(file: std::fs::File, partition: Option<u32>, write: bool) -> Result<Devices> {
+    let file: Arc<dyn BlockDev> = Arc::new(FileDev::from_file(file, write)?);
+    Ok(vec![nixmount_image::image_slice(file, partition)?])
+}
+
+/// As [`open_with_devices`], for devices that are open already.
+pub fn open_devices(
+    mut devs: Devices,
+    opts: MountOpts,
+    key: Option<&luks::Key>,
+    expected_uuid: Option<&str>,
+) -> Result<(Arc<dyn Filesystem>, Devices)> {
     for d in &mut devs {
         if part::probe(d.as_ref()) == FsKind::Luks {
             let key = key.ok_or_else(|| FsError::Unsupported(LOCKED.into()))?;
@@ -172,6 +187,9 @@ fn enrich(v: &mut Volume) {
     }
     match open(&v.target, PEEK, None) {
         Ok(fs) => fill_from(v, &fs.info()),
+        Err(FsError::Io(e)) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) => {
+            v.error = Some("In use by another program, or mounted by somebody else".into());
+        }
         Err(e) => v.error = Some(e.to_string()),
     }
 }

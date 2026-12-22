@@ -457,6 +457,7 @@ dependencies = [
  "flate2",
  "fscore",
  "luks",
+ "nixmount-drive",
  "nixmount-image",
  "nixmount-protocol",
  "serde",

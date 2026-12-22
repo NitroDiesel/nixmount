@@ -63,6 +63,12 @@ impl FileDev {
         Self::open_impl(path, writable, true)
     }
 
+    /// An image somebody else opened, for example with the rights of another user. The path is
+    /// never looked up again. The caller decides what it shares.
+    pub fn from_file(file: File, writable: bool) -> Result<Self> {
+        Ok(FileDev { len: file.metadata()?.len(), file, writable })
+    }
+
     fn open_impl(path: &Path, writable: bool, stable: bool) -> Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true).write(writable);

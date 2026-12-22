@@ -1,5 +1,6 @@
 //! The Windows service: owns all mounts, so they outlive the interface, reach every
 //! logon session, and shut down cleanly with the machine.
+use crate::caller::Caller;
 use crate::config::{Automount, Config};
 use crate::ipc::{self, Request, Response, ScrubState, Secret};
 use crate::mounts::Mounts;
@@ -26,6 +27,8 @@ const DEVICE_NOTIFY_SERVICE_HANDLE: u32 = 1;
 struct State {
     mounts: Arc<Mounts>,
     scrub: Arc<Mutex<ScrubState>>,
+    /// The account that started the last verification.
+    scrub_owner: Mutex<String>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -110,11 +113,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let (stop, shutdown) = std::sync::mpsc::channel();
     let _ = STOP.set(stop.clone());
     let mounts = Arc::new(Mounts::default());
-    let _ = STATE.set(State { mounts: mounts.clone(), scrub: Arc::default() });
+    let _ = STATE.set(State { mounts: mounts.clone(), scrub: Arc::default(), scrub_owner: Mutex::default() });
     watch_devices(h);
     set_state(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN, NO_ERROR);
     // Scanning disks can take a while, and the service manager shouldn't wait for it.
     std::thread::spawn(move || {
+        // A service that was killed can have left the letter of a drive that no longer works.
+        let _ = crate::drive::ready();
         automount(&mounts);
     });
     std::thread::spawn(move || {
@@ -139,7 +144,10 @@ fn dismissed() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
 
 /// Mounts remembered volumes that are present. Returns false if one isn't there yet or
 /// wouldn't mount, which is worth another look once the disk has settled.
-fn automount(mounts: &Mounts) -> bool {
+///
+/// They come back as read-only views and never through the driver: the right to write there
+/// belongs to one sign-in, and nobody has signed in yet.
+fn automount(mounts: &Arc<Mounts>) -> bool {
     // Overlapping device events must not mount one volume twice.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,7 +156,7 @@ fn automount(mounts: &Mounts) -> bool {
         return true;
     }
     let present = volumes::scan_disks();
-    let mounted = mounts.volumes();
+    let mounted = mounts.projected_uuids();
     let is_image = |a: &Automount| matches!(a.mount.target, volumes::Target::Image { .. });
     // An image file never gets unplugged, so its dismissal lasts until the service restarts.
     dismissed().retain(|u| {
@@ -157,7 +165,7 @@ fn automount(mounts: &Mounts) -> bool {
     let mut settled = true;
     for a in &cfg.automounts {
         // A saved writable rule from an older installation must stay dormant.
-        if a.mount.check_host(false).is_err() || dismissed().contains(&a.uuid) || mounted.iter().any(|v| v.uuid == a.uuid) {
+        if a.mount.check_host(false).is_err() || dismissed().contains(&a.uuid) || mounted.contains(&a.uuid) {
             continue;
         }
         let mut req = a.mount.clone();
@@ -168,25 +176,57 @@ fn automount(mounts: &Mounts) -> bool {
             if choices.next().is_some() { settled = false; continue; }
             req.target = v.target.clone();
         }
-        settled &= mounts.mount(req, None).is_ok();
+        settled &= mounts.mount(req, None, None).is_ok();
     }
     settled
 }
 
-fn handle(r: Request) -> Response {
+/// What somebody signed in may ask without administrator rights. It is all about image files
+/// they can open themselves and drives they mounted. `Mounts` checks whose those are.
+fn for_everyone(r: &Request) -> bool {
+    match r {
+        Request::Status { .. } | Request::Scan | Request::Unmount { .. } | Request::Scrub { .. } | Request::ScrubProgress => true,
+        Request::Mount { mount, key } => key.is_none() && matches!(mount.target, volumes::Target::Image { .. }),
+        Request::Sync
+        | Request::Snapshot { .. }
+        | Request::CreateSubvolume { .. }
+        | Request::DeleteSubvolume { .. }
+        | Request::SetAutomount { .. } => false,
+    }
+}
+
+fn handle(who: &Caller, r: Request) -> Response {
     let Some(s) = STATE.get() else { return Response::Error("service is starting".into()) };
     let done = |r: Result<(), String>| r.map_or_else(Response::Error, |()| Response::Ok);
+    if !who.admin && !for_everyone(&r) {
+        return Response::Error("administrator rights are needed for that".into());
+    }
+    if let Request::Unmount { point } | Request::Scrub { point } = &r {
+        // The same answer as for a letter that isn't mounted: other people's drives are not
+        // this caller's business.
+        if !s.mounts.is_for(point, who) {
+            return Response::Error("nothing is mounted there".into());
+        }
+    }
     match r {
-        Request::Status => match Config::load() {
-            Ok(c) => Response::Status {
-                mounts: s.mounts.status(),
+        Request::Status { seen } => {
+            let autos = match Config::load() {
+                Ok(c) if who.admin => c.automounts,
+                Err(e) if who.admin => return Response::Error(e),
+                _ => vec![],
+            };
+            Response::Status {
+                mounts: s.mounts.status(who),
                 host_available: crate::host::available(),
-                automount_uuids: c.automounts.into_iter()
+                driver: s.mounts.driver(),
+                automount_uuids: autos.into_iter()
                     .filter(|a| a.mount.check_host(false).is_ok())
                     .map(|a| a.uuid).collect(),
-            },
-            Err(e) => Response::Error(e),
-        },
+                notices: s.mounts.notices(who, seen),
+            }
+        }
+        // Their images they can read themselves.
+        Request::Scan if !who.admin => Response::Volumes(s.mounts.volumes(who)),
         Request::Scan => {
             let mut all = volumes::scan_disks();
             let cfg = match Config::load() {
@@ -196,7 +236,7 @@ fn handle(r: Request) -> Response {
             all.extend(cfg.images.iter().map(|p| volumes::describe_image(p)));
             // A partition mounted read-write is locked, so a rescan can't see it. An encrypted
             // one shows only its header to a scan, while the mount knows what it holds.
-            for v in s.mounts.volumes() {
+            for v in s.mounts.volumes(who) {
                 match all.iter_mut().find(|x| x.target == v.target) {
                     Some(x) if x.encrypted || x.error.is_some() => *x = v,
                     Some(_) => {}
@@ -205,19 +245,8 @@ fn handle(r: Request) -> Response {
             }
             Response::Volumes(all)
         }
-        Request::Inspect { path } => {
-            let v = volumes::describe_image(&path);
-            if v.error.is_none() {
-                if let Err(e) = Config::update(|c| {
-                    if !c.images.contains(&path) { c.images.push(path); }
-                }) {
-                    return Response::Error(e);
-                }
-            }
-            Response::Volume(Box::new(v))
-        }
         Request::Mount { mount, key } => {
-            s.mounts.mount(mount, key.map(Secret::into_key)).map_or_else(Response::Error, Response::Mounted)
+            s.mounts.mount(mount, key.map(Secret::into_key), Some(who)).map_or_else(Response::Error, Response::Mounted)
         }
         Request::Unmount { point } => {
             // Dismissed before it is detached, or an automount running now would see a
@@ -233,8 +262,13 @@ fn handle(r: Request) -> Response {
             done(result)
         }
         Request::Sync => done(s.mounts.sync_all()),
-        Request::Scrub { point } => start_scrub(s, point),
-        Request::ScrubProgress => Response::Scrub(s.scrub.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+        Request::Scrub { point } => start_scrub(s, point, who),
+        Request::ScrubProgress => {
+            if !who.admin && *s.scrub_owner.lock().unwrap_or_else(|e| e.into_inner()) != who.user {
+                return Response::Error("another verification took its place".into());
+            }
+            Response::Scrub(s.scrub.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
         Request::Snapshot { point, name, read_only } => done(s.mounts.snapshot(&point, &name, read_only)),
         Request::CreateSubvolume { point, name } => done(s.mounts.create_subvolume(&point, &name)),
         Request::DeleteSubvolume { point, name } => done(s.mounts.delete_subvolume(&point, &name)),
@@ -258,7 +292,7 @@ fn handle(r: Request) -> Response {
     }
 }
 
-fn start_scrub(s: &State, point: String) -> Response {
+fn start_scrub(s: &State, point: String, who: &Caller) -> Response {
     static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let fs = match s.mounts.find(&point) {
         Ok(fs) => fs,
@@ -273,6 +307,7 @@ fn start_scrub(s: &State, point: String) -> Response {
     {
         let mut st = s.scrub.lock().unwrap_or_else(|e| e.into_inner());
         if st.running { return Response::Error("a scrub is already running".into()); }
+        *s.scrub_owner.lock().unwrap_or_else(|e| e.into_inner()) = who.user.clone();
         *st = started.clone();
     }
     let state = s.scrub.clone();
@@ -323,7 +358,8 @@ pub fn run() -> Result<(), String> {
 /// Runs the service logic in the foreground, for debugging.
 pub fn run_foreground() -> Result<(), String> {
     let mounts = Arc::new(Mounts::default());
-    let _ = STATE.set(State { mounts: mounts.clone(), scrub: Arc::default() });
+    let _ = crate::drive::ready();
+    let _ = STATE.set(State { mounts: mounts.clone(), scrub: Arc::default(), scrub_owner: Mutex::default() });
     automount(&mounts);
     let result = ipc::serve(handle).map_err(|e| e.to_string());
     mounts.unmount_all()?;
@@ -386,6 +422,15 @@ fn query(svc: &ScHandle) -> Result<SERVICE_STATUS_PROCESS, String> {
 /// The process the service manager runs NixMount in, or None while it isn't running. Asking
 /// takes no special rights, and only the service manager can decide the answer.
 pub fn process_id() -> Result<Option<u32>, String> {
+    Ok(ask()?.map(|st| st.dwProcessId).filter(|id| *id != 0))
+}
+
+/// Whether NixMount is installed, running or not.
+pub fn installed() -> bool {
+    matches!(ask(), Ok(Some(_)))
+}
+
+fn ask() -> Result<Option<SERVICE_STATUS_PROCESS>, String> {
     // SAFETY: null arguments select the local manager.
     let h = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     if h.is_null() {
@@ -393,7 +438,7 @@ pub fn process_id() -> Result<Option<u32>, String> {
     }
     let sc = ScHandle(h);
     let Some(svc) = open_service(&sc, SERVICE_QUERY_STATUS)? else { return Ok(None) };
-    Ok(Some(query(&svc)?.dwProcessId).filter(|id| *id != 0))
+    query(&svc).map(Some)
 }
 
 fn start(svc: &ScHandle) -> Result<(), String> {
@@ -505,6 +550,7 @@ pub fn register(exe: &std::path::Path) -> Result<(), String> {
         let ok = unsafe { ChangeServiceConfigW(svc.0, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
             null(), null(), null_mut(), deps.as_ptr(), null(), null(), null()) };
         if ok == 0 { return Err(std::io::Error::last_os_error().to_string()); }
+        restart_after_a_crash(&svc);
         return start(&svc);
     }
     // Quoted, or a path with spaces becomes a privilege-escalation hole.
@@ -540,7 +586,28 @@ pub fn register(exe: &std::path::Path) -> Result<(), String> {
         ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, (&raw const d).cast());
         ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_PRESHUTDOWN_INFO, (&raw mut pre).cast());
     }
+    restart_after_a_crash(&svc);
     start(&svc)
+}
+
+/// A service that dies leaves the letter of a drive that no longer works. The next start
+/// removes it, so Windows is asked to make one right away.
+fn restart_after_a_crash(svc: &ScHandle) {
+    let mut actions = [1000, 1000, 30_000].map(|ms| SC_ACTION { Type: SC_ACTION_RESTART, Delay: ms });
+    let f = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 24 * 60 * 60,
+        lpRebootMsg: null_mut(),
+        lpCommand: null_mut(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    // SAFETY: the structure matches the level, and what it points to outlives the call.
+    unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const f).cast()) };
+}
+
+/// Starts the installed service. This needs administrator rights.
+pub fn start_installed() -> Result<(), String> {
+    start(&open_service(&manager()?, SERVICE_ALL_ACCESS)?.ok_or("NixMount isn't installed")?)
 }
 
 /// Stops and deletes the service, if there is one.
@@ -557,6 +624,47 @@ pub fn unregister() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::mounts::MountRequest;
+
+    fn mount(target: volumes::Target, key: bool) -> Request {
+        let mount = MountRequest {
+            target,
+            expected_uuid: None,
+            mount_point: String::new(),
+            write: true,
+            hide_dotfiles: true,
+            codepage: 0,
+            uid: None,
+            gid: None,
+        };
+        Request::Mount { mount, key: key.then(|| Secret::new(&luks::Key::from_bytes(vec![7; 64]))) }
+    }
+
+    #[test]
+    fn only_requests_about_a_persons_own_images_are_for_everyone() {
+        let image = || volumes::Target::Image { path: r"C:\a.img".into(), partition: None };
+        let point = || String::from("X:");
+        assert!(for_everyone(&mount(image(), false)));
+        assert!(for_everyone(&Request::Status { seen: 0 }) && for_everyone(&Request::Scan));
+        assert!(for_everyone(&Request::Unmount { point: point() }));
+        for r in [
+            mount(image(), true),
+            mount(volumes::Target::Partition { disk: 0, part: 1 }, false),
+            mount(volumes::Target::Group { members: vec![(0, 1)] }, false),
+            Request::Sync,
+            Request::Snapshot { point: point(), name: "s".into(), read_only: true },
+            Request::CreateSubvolume { point: point(), name: "s".into() },
+            Request::DeleteSubvolume { point: point(), name: "s".into() },
+            Request::SetAutomount { uuid: "u".into(), mount: None },
+        ] {
+            assert!(!for_everyone(&r), "{r:?}");
+        }
+    }
 }
 
 #[cfg(test)]
