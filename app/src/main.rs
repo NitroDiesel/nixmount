@@ -2,6 +2,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod access;
+#[cfg(windows)]
 mod caller;
 #[cfg(windows)]
 mod canvas;

@@ -69,6 +69,8 @@ pub struct Canvas {
     bmp: HBITMAP,
     bits: *mut u32,
     fonts: [HFONT; 9],
+    /// The text drawn since this was last emptied, if somebody wants to read it.
+    pub written: Option<Vec<(Rect, String)>>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -79,7 +81,7 @@ impl Canvas {
     pub fn new(w: i32, h: i32, scale: f32) -> Canvas {
         // SAFETY: a memory DC compatible with the screen.
         let dc = unsafe { CreateCompatibleDC(null_mut()) };
-        let mut c = Canvas { w: 0, h: 0, scale, dc, bmp: null_mut(), bits: null_mut(), fonts: [null_mut(); 9] };
+        let mut c = Canvas { w: 0, h: 0, scale, dc, bmp: null_mut(), bits: null_mut(), fonts: [null_mut(); 9], written: None };
         c.make_fonts();
         c.resize(w, h);
         c
@@ -273,6 +275,13 @@ impl Canvas {
         }
     }
 
+    fn note(&mut self, r: Rect, s: &str, f: Font) {
+        let icon = matches!(f, Font::Icon | Font::IconLarge | Font::IconSmall | Font::IconHero);
+        if let Some(w) = self.written.as_mut().filter(|_| !icon) {
+            w.push((r, s.to_string()));
+        }
+    }
+
     pub fn measure(&self, s: &str, f: Font) -> (i32, i32) {
         self.select(f, 0);
         let t = wide(s);
@@ -289,6 +298,7 @@ impl Canvas {
         if s.is_empty() {
             return;
         }
+        self.note(r, s, f);
         self.select(f, c);
         let mut t = wide(s);
         let mut rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
@@ -303,6 +313,7 @@ impl Canvas {
         if s.is_empty() {
             return;
         }
+        self.note(r, s, f);
         self.select(f, c);
         let mut t = wide(s);
         let mut rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
@@ -332,12 +343,14 @@ impl Canvas {
         let mut t = wide(s);
         let mut rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
         // SAFETY: as in `text`; the first call only measures.
-        unsafe {
+        let h = unsafe {
             let h = DrawTextW(self.dc, t.as_mut_ptr(), t.len() as i32, &mut rc, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
             rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.y + h };
             DrawTextW(self.dc, t.as_mut_ptr(), t.len() as i32, &mut rc, DT_WORDBREAK | DT_NOPREFIX);
             h
-        }
+        };
+        self.note(Rect::new(r.x, r.y, r.w, h), s, f);
+        h
     }
 
     pub fn present(&self, target: HDC) {

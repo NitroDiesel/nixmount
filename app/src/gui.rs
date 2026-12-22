@@ -1,5 +1,6 @@
 //! The interface: a sidebar of volumes and a detail pane. Everything is painted from
 //! state on demand; nothing animates, so an idle window uses no CPU at all.
+use crate::access::{Access, Element, Role};
 use crate::canvas::{rgb, Canvas, Color, Font, Rect};
 use crate::cli;
 use crate::ipc::{self, Request, Response, ScrubState, Secret};
@@ -117,7 +118,7 @@ const LIGHT: Theme = Theme {
 };
 
 #[derive(Clone, Debug, PartialEq)]
-enum Act {
+pub enum Act {
     Select(usize),
     AddImage,
     Refresh,
@@ -342,6 +343,8 @@ enum Msg {
     Listed { job: u64, rows: Vec<Row>, problem: Option<String> },
     Sizes { job: u64, from: usize, sizes: Vec<Size> },
     ListLost { job: u64 },
+    /// Somebody pressed this through a screen reader, or another program that works the window.
+    Press(Act),
     /// The outcome of unlock attempt `job`.
     Unlocked { job: u64, result: Unlock },
 }
@@ -389,6 +392,10 @@ struct App {
     service: Service,
     selected: usize,
     regions: Vec<Region>,
+    /// What is shown but can't be used now.
+    out_of_reach: Vec<Region>,
+    /// The window for screen readers, once one asked.
+    access: Option<Access>,
     hover: Option<Act>,
     /// What the keyboard is on. An action and not a position, because positions shift when
     /// something arrives in the background.
@@ -593,6 +600,8 @@ impl App {
             service: Service::Unknown,
             selected: 0,
             regions: vec![],
+            out_of_reach: vec![],
+            access: None,
             hover: None,
             focus: None,
             busy: Some("Starting…".into()),
@@ -1187,8 +1196,10 @@ impl App {
                 let label = wide(&format!("{letter}:"));
                 AppendMenuW(menu, MF_STRING, 2 + (letter as u8 - b'A') as usize, label.as_ptr());
             }
-            let mut p = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut p);
+            // Below what was pressed, which needn't have been with the mouse.
+            let r = self.regions.iter().find(|r| r.act == Act::PickLetter).map_or(Rect::default(), |r| r.rect);
+            let mut p = POINT { x: r.x, y: r.bottom() };
+            ClientToScreen(self.hwnd, &mut p);
             let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, self.hwnd, null());
             DestroyMenu(menu);
             match id {
@@ -1402,6 +1413,13 @@ impl App {
             return;
         }
         match m {
+            Msg::Press(a) => {
+                // Only what is still on screen can be pressed.
+                if self.regions.iter().any(|r| r.act == a) {
+                    self.act(a);
+                }
+                return;
+            }
             Msg::Status { mounts, autos, host_available, driver, notices } => {
                 self.tell_lost(&mounts, &notices);
                 let changed = mounts != self.mounts
@@ -1673,6 +1691,7 @@ impl App {
         if !enabled || (self.busy.is_some() && act != Act::CancelUnlock) {
             self.canvas.card(r, radius, t.card, t.line);
             self.canvas.text(r, label, Font::Body, t.muted, true);
+            self.out_of_reach.push(Region { rect: r, act });
             return;
         }
         if primary {
@@ -1694,6 +1713,8 @@ impl App {
         self.canvas.text(r, glyph, Font::Icon, if enabled { t.text } else { t.line }, true);
         if enabled {
             self.region(r, act);
+        } else {
+            self.out_of_reach.push(Region { rect: r, act });
         }
     }
 
@@ -1734,6 +1755,8 @@ impl App {
         }
         if enabled {
             self.region(r, act);
+        } else {
+            self.out_of_reach.push(Region { rect: r, act });
         }
     }
 
@@ -1764,8 +1787,93 @@ impl App {
     }
 
     fn paint(&mut self) {
+        self.canvas.written = self.access.is_some().then(Vec::new);
+        self.paint_all();
+        if let Some(texts) = self.canvas.written.take() {
+            let now = self.elements(texts);
+            if let Some(a) = &self.access {
+                a.update(now);
+            }
+        }
+    }
+
+    /// Describes what was just painted: each region with the text inside it as its name, and
+    /// the text that belongs to none.
+    fn elements(&self, texts: Vec<(Rect, String)>) -> Vec<Element> {
+        let regions: Vec<(&Region, bool)> =
+            self.regions.iter().map(|r| (r, true)).chain(self.out_of_reach.iter().map(|r| (r, false))).collect();
+        let owner = |r: &Rect| regions.iter().position(|(x, _)| x.rect.contains(r.x + r.w / 2, r.y + r.h / 2));
+        let mut said: Vec<Vec<String>> = vec![vec![]; regions.len()];
+        // In the order they were painted, which is how one would read them.
+        let mut order: Vec<Result<usize, Element>> = vec![];
+        for (rect, text) in texts {
+            match owner(&rect) {
+                Some(i) => {
+                    if said[i].is_empty() {
+                        order.push(Ok(i));
+                    }
+                    said[i].push(text);
+                }
+                None => {
+                    let news = self.busy.as_ref() == Some(&text) || self.banner.as_ref().is_some_and(|b| b.1 == text);
+                    let role = if news { Role::Alert } else { Role::Text };
+                    order.push(Err(Element {
+                        role, name: text, description: String::new(), rect, act: None, enabled: true, on: false, focused: false,
+                    }));
+                }
+            }
+        }
+        order.extend((0..regions.len()).filter(|i| said[*i].is_empty()).map(Ok));
+        // The passphrase field is a real one, which describes itself.
+        let ours = |e: &Result<usize, Element>| !matches!(e, Ok(i) if regions[*i].0.act == Act::FocusPass);
+        order.into_iter().filter(ours).map(|e| match e {
+            Ok(i) => self.element(regions[i].0, regions[i].1, std::mem::take(&mut said[i])),
+            Err(text) => text,
+        }).collect()
+    }
+
+    fn element(&self, r: &Region, enabled: bool, mut said: Vec<String>) -> Element {
+        let v = self.current();
+        let (role, on) = match &r.act {
+            Act::Select(i) => (Role::Item, *i == self.selected),
+            Act::BrowseRow(i) => (Role::Item, self.browser.as_ref().is_some_and(|b| b.selected == Some(*i))),
+            Act::ToggleWrite => (Role::Switch, self.choices.get(self.selected).is_some_and(|c| c.write)),
+            Act::ToggleAuto => (Role::Switch, v.is_some_and(|v| self.autos.contains(&v.uuid))),
+            _ => (Role::Button, false),
+        };
+        let mut description = String::new();
+        match &r.act {
+            Act::Dismiss => said = vec!["Dismiss".into()],
+            Act::BrowseUp => said = vec!["Up one folder".into()],
+            Act::DeleteSubvolume(name) => said = vec![format!("Delete {}", shown(name.as_bytes()))],
+            _ if role == Role::Switch && said.len() > 1 => description = said.split_off(1).join(". "),
+            Act::Select(i) => {
+                // A dot is all that is painted for it.
+                if let Some(m) = self.volumes.get(*i).and_then(|v| self.mount_of(v)) {
+                    said.push(format!("mounted at {}", m.mount_point));
+                }
+            }
+            _ => {}
+        }
+        let focused = self.focus.as_ref() == Some(&r.act);
+        Element { role, name: said.join(", "), description, rect: r.rect, act: Some(r.act.clone()), enabled, on, focused }
+    }
+
+    /// Answers a screen reader's first question, for what there is to see.
+    fn accessible(&mut self, wp: WPARAM) -> LRESULT {
+        if self.access.is_none() {
+            let wnd = self.wnd();
+            // By what it does and not by its place, which can have changed when it arrives.
+            self.access = Some(Access::new(self.hwnd, move |act| wnd.post(Msg::Press(act))));
+            self.paint();
+        }
+        self.access.as_ref().map_or(0, |a| a.answer(wp))
+    }
+
+    fn paint_all(&mut self) {
         let t = self.theme();
         self.regions.clear();
+        self.out_of_reach.clear();
         self.pass_rect = None;
         let (w, h) = (self.canvas.w, self.canvas.h);
         let side = self.canvas.px(280.0).min(w / 2);
@@ -2725,6 +2833,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { SetFocus(hwnd) };
             0
         }
+        WM_GETOBJECT if lp as i32 == OBJID_CLIENT => a.accessible(wp),
         WM_ERASEBKGND => 1,
         WM_SIZE => {
             a.canvas.resize(lo, hi);
@@ -2871,6 +2980,8 @@ pub fn run() {
     let class = wide("NixMountWindow");
     // SAFETY: standard window setup; strings outlive the calls that read them.
     unsafe {
+        // Screen readers and the file dialogs both need this.
+        windows_sys::Win32::System::Com::CoInitializeEx(null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
         let inst = GetModuleHandleW(null());
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -3413,6 +3524,53 @@ mod tests {
         let mut a = projected("setup");
         a.paint();
         assert!(offers(&a, Act::Install));
+    }
+
+    /// The whole window in words, as somebody who can't see it gets it.
+    #[test]
+    fn everything_painted_can_be_read_and_pressed_by_name() {
+        let told = |scene: &str| {
+            let mut a = staged(true, scene, 1000, 900, 1.0);
+            a.paint();
+            assert!(a.canvas.written.is_none(), "taken down for nobody");
+            a.canvas.written = Some(vec![]);
+            a.paint_all();
+            let texts = a.canvas.written.take().unwrap();
+            let e = a.elements(texts);
+            (a, e)
+        };
+        let find = |all: &[Element], name: &str| all.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("no {name}: {all:#?}")).clone();
+
+        let (a, all) = told("image");
+        assert!(all.iter().all(|e| !e.name.is_empty()) && a.regions.iter().all(|r| all.iter().any(|e| e.act.as_ref() == Some(&r.act))));
+        let e = find(&all, "Allow writing");
+        assert!(e.role == Role::Switch && !e.on && e.enabled && e.description == "Read-only protects the volume");
+        assert_eq!(find(&all, "Mount").role, Role::Button);
+        assert_eq!(find(&all, "Drive letter: Next free letter").act, Some(Act::PickLetter));
+        assert!(find(&all, "home, ext4 · 476.0 GB").on);
+        assert_eq!(find(&all, "Volumes").role, Role::Text);
+
+        let (_, all) = told("taken");
+        assert!(!find(&all, "Mount").enabled);
+        let (_, all) = told("image-mounted");
+        assert!(find(&all, "fedora-root, btrfs · 238.0 GB, mounted at L:").on);
+        let (a, all) = told("gone");
+        assert_eq!(find(&all, &a.banner.unwrap().1).role, Role::Alert);
+        find(&all, "Dismiss");
+        let (_, all) = told("browser");
+        find(&all, "Up one folder");
+        assert_eq!(find(&all, "Documents").role, Role::Item);
+    }
+
+    #[test]
+    fn a_press_that_comes_too_late_does_nothing() {
+        let mut a = staged(true, "taken", 1000, 900, 1.0);
+        let log = connect(&mut a, |_| Response::Ok);
+        a.paint();
+        a.receive(Msg::Press(Act::Mount));
+        assert!(a.busy.is_none() && log.lock().unwrap().is_empty());
+        a.receive(Msg::Press(Act::ToggleWrite));
+        assert!(a.choices[0].write);
     }
 
     type Log = Arc<Mutex<Vec<serde_json::Value>>>;
