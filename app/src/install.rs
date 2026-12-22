@@ -231,7 +231,7 @@ pub fn install() -> Result<(), String> {
     // won't stop, nothing of it is touched.
     service::stop()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let placed = config::prepare().and_then(|()| if same_file(&this, &dest) { Ok(()) } else { replace_program(&this, &dest) });
+    let placed = config::prepare().and_then(|()| if same_file(&this, &dest) { Ok(()) } else { replace_program(&this, &dest, &service::stop) });
     if let Err(e) = placed {
         // Whatever is installed is better running than not.
         let _ = service::register(&dest);
@@ -246,13 +246,24 @@ pub fn install() -> Result<(), String> {
 /// Copies the program into place. It is written beside the old one first, so a copy that fails
 /// partway leaves the old one whole. A virus scanner can hold a new or a just-closed program
 /// for a moment, so putting it in place is tried for a while.
-fn replace_program(from: &Path, to: &Path) -> Result<(), String> {
+///
+/// Windows restarts a service that crashed up to 30 seconds later, and that can come in the
+/// middle of this. So `stop`, which makes sure that the old one isn't running, comes before each
+/// try. Such a restart only comes once.
+fn replace_program(from: &Path, to: &Path, stop: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
     let fresh = to.with_extension("new");
-    let placed = std::fs::copy(from, &fresh).and_then(|_| patiently(|| std::fs::rename(&fresh, to)));
-    placed.map_err(|e| {
+    let mut stopped = Ok(());
+    let placed = std::fs::copy(from, &fresh).and_then(|_| patiently(|| {
+        stopped = stop();
+        // There is no use in going on without that, and stopping has been patient itself.
+        if stopped.is_err() { Ok(()) } else { std::fs::rename(&fresh, to) }
+    }));
+    let placed = placed.map_err(|e| format!("could not copy to {}: {e}. If a NixMount window is open, close it and try again", to.display()));
+    let done = stopped.and(placed);
+    if done.is_err() {
         let _ = std::fs::remove_file(&fresh);
-        format!("could not copy to {}: {e}. If a NixMount window is open, close it and try again", to.display())
-    })
+    }
+    done
 }
 
 /// Repeats something a file still in use makes fail, for up to 10 seconds.
@@ -349,12 +360,44 @@ mod tests {
         let d = scratch("replace");
         let (new, to) = (d.join("download.exe"), d.join("nixmount.exe"));
         std::fs::write(&to, "old").unwrap();
-        assert!(replace_program(&new, &to).is_err());
+        let stop = || Ok(());
+        assert!(replace_program(&new, &to, &stop).is_err());
         assert_eq!(std::fs::read(&to).unwrap(), b"old");
         std::fs::write(&new, "new").unwrap();
-        replace_program(&new, &to).unwrap();
+        // One that won't stop keeps its program.
+        assert_eq!(replace_program(&new, &to, &|| Err("busy".into())), Err("busy".into()));
+        assert!(std::fs::read(&to).unwrap() == b"old" && !d.join("nixmount.new").exists());
+        replace_program(&new, &to, &stop).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"new");
         assert!(!d.join("nixmount.new").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Windows starts a service that crashed again some time later, also while its program is being
+    /// replaced.
+    #[test]
+    fn a_service_that_comes_back_during_an_upgrade_is_stopped_again() {
+        let d = scratch("comeback");
+        let (new, to) = (d.join("download.exe"), d.join("nixmount.exe"));
+        std::fs::copy(system_dir().join("PING.EXE"), &to).unwrap();
+        std::fs::write(&new, "new").unwrap();
+        // It was down when the upgrade looked, and is running when the program is replaced.
+        let service = std::cell::RefCell::new(None);
+        let looks = std::cell::Cell::new(0);
+        let stop = || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                let quiet = std::process::Stdio::null();
+                *service.borrow_mut() = Some(Command::new(&to).args(["-n", "60", "127.0.0.1"]).stdout(quiet).spawn().unwrap());
+            } else if let Some(mut running) = service.borrow_mut().take() {
+                running.kill().unwrap();
+                running.wait().unwrap();
+            }
+            Ok(())
+        };
+        replace_program(&new, &to, &stop).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(looks.get() > 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
