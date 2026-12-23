@@ -4,19 +4,23 @@ Read Linux files on Windows, browse LUKS volumes and copy files in or out. NixMo
 implements ext2/3/4, Btrfs and LUKS in Rust. [Ext4Fsd] and [WinBtrfs] are references.
 Neither driver is required.
 
-## Current status
+## Getting started
 
-**Writable Windows drive letters work in the lab and are not released.** While the
-[independent Rust driver](driver/README.md) runs, the desktop app mounts an ext4 or
-Btrfs volume as a real drive: a partition of a disk as administrator, or an image file
-without those rights. Writing is off until you allow it for that mount. This was tested
-in an isolated Windows 11 VM with virtual disks and one real USB stick, using File Explorer,
-Command Prompt and other programs, and Linux verified the disks and images afterwards.
-The driver hasn't run outside a VM yet.
+**[NixMount 0.2.4] is the version to use.** Download `NixMount-Setup.exe` from its release page
+and run it. Linux volumes get drive letters that work in Explorer and any other file manager,
+and turn writable with **Allow writing**. The drive letters come from [WinFsp], which the
+installer includes. See the
+[0.2.4 user guide](https://github.com/NitroDiesel/nixmount/blob/v0.2.4/docs/guide.md).
 
-**NixMount never installs or starts that driver.** It is only test-signed, so an
-ordinary PC cannot load it, and the app says so and offers what works without it.
-Encrypted volumes and volumes on several disks have no writable drive letters.
+## Next version
+
+**The next version needs neither WinFsp nor a driver of its own.** The NixMount service serves
+a Linux volume to the network drive support that Windows already has, on this PC only, and the
+volume gets a drive letter that every program can use. Windows can do that from Windows 11
+24H2 on. On older versions, 0.2.4 stays the one to use.
+
+This works in a lab VM and is not released. Installer releases are paused until then. The 0.3.0
+installer was withdrawn; its source tag remains available.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|
@@ -27,12 +31,6 @@ Encrypted volumes and volumes on several disks have no writable drive letters.
 uses [Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system).
 Windows caches files on the system drive. Encrypted volumes stay in the browser to avoid
 caching decrypted files. See the [guide](docs/guide.md) for restrictions.
-
-## Getting started
-
-**Installer releases are paused** until the independent driver supports reliable
-read/write drive letters and file transfers. The 0.3.0 installer was withdrawn.
-The source tag remains available. Older releases through 0.2.4 use WinFsp.
 
 ### Development build for Windows x64
 Use a recent stable Rust toolchain and the Windows SDK to build the desktop program.
@@ -56,6 +54,8 @@ disk first.
 
 ## Documentation
 
+These describe the next version.
+
 - [Review since 0.2.4](docs/review.md) covers fixes, regression tests and remaining risks.
 - [User guide](docs/guide.md): mounting, offline import, the command line, troubleshooting
 - [Compatibility](docs/compatibility.md): which filesystem features work, and what changed from the originals
@@ -72,3 +72,5 @@ GPL-2.0-only. See [NOTICE](NOTICE) for how this relates to the original projects
 
 [Ext4Fsd]: https://github.com/bobranten/Ext4Fsd
 [WinBtrfs]: https://github.com/maharmstone/btrfs
+[NixMount 0.2.4]: https://github.com/NitroDiesel/nixmount/releases/tag/v0.2.4
+[WinFsp]: https://github.com/winfsp/winfsp
