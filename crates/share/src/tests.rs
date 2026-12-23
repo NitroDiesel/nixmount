@@ -519,7 +519,12 @@ fn a_share_ends_with_open_files_and_waiting_requests() {
     let watch = [&[32, 0, 1, 0][..], &4096u32.to_le_bytes(), &root, &[0xff, 1, 0, 0], &[0; 4]].concat();
     assert_eq!(c.ask(15, &watch).status, PENDING);
     assert_eq!(share.handles(), 2);
+    // Only the file keeps anybody from unmounting, and not where it is only looked at.
+    let look = c.ask(5, &opening("open", 0x10_0080, 7, 1, 0)).file();
+    assert_eq!((share.handles(), share.in_use()), (3, 1));
+    assert_eq!(c.close(look), SUCCESS);
     let v = s.remove(&share).unwrap();
+    assert_eq!(share.handles(), 0);
     assert_eq!(c.answer().unwrap().status, NOTIFY_CLEANUP);
     assert_eq!(c.read(f, 0, 4).status, NETWORK_NAME_DELETED);
     assert_eq!(c.connect("linux"), BAD_NETWORK_NAME);

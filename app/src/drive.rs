@@ -220,7 +220,7 @@ impl Control {
             }
         }
         // Programs can also have come by the share's own name.
-        while self.share.handles() > 0 {
+        while self.share.in_use() > 0 {
             if Instant::now() > end {
                 self.restore(0);
                 return Ok(false);

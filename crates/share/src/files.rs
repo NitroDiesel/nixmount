@@ -79,6 +79,11 @@ impl Handle {
         self.id
     }
 
+    /// Whether it is a file that can be read, written or deleted.
+    fn busy(&self) -> bool {
+        !self.dir && self.rights & (READ_DATA | WRITE_DATA | APPEND_DATA | EXECUTE | DELETE) != 0
+    }
+
     fn may(&self, any: u32) -> Result<(), u32> {
         if self.rights & any == 0 {
             return Err(ACCESS_DENIED);
@@ -152,6 +157,9 @@ impl Handle {
             closed: AtomicBool::new(false),
             news: Mutex::default(),
         });
+        if h.busy() {
+            share.busy.fetch_add(1, SeqCst);
+        }
         if opened.result == CREATED {
             share.watches.report(notify::ADDED, &path, h.kind());
         } else if opened.result == nixmount_drive::direct::OVERWRITTEN {
@@ -227,6 +235,9 @@ impl Handle {
     pub fn close(&self) -> Result<(), u32> {
         if self.closed.swap(true, SeqCst) {
             return Ok(());
+        }
+        if self.busy() {
+            self.share.busy.fetch_sub(1, SeqCst);
         }
         self.share.locks.release(self.node, self.id);
         if let Some(w) = self.watch.get() {

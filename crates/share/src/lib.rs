@@ -22,7 +22,7 @@ use conn::Conn;
 use nixmount_drive::Session;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -74,6 +74,7 @@ pub struct Share {
     ended: AtomicBool,
     /// A request crashed the engine, so nothing that it remembers can be relied on.
     crashed: AtomicBool,
+    busy: AtomicUsize,
     locks: locks::Locks,
     watches: notify::Watches,
     pub counts: Arc<Counts>,
@@ -110,6 +111,12 @@ impl Share {
     /// Open files and folders. Zero once the share has ended.
     pub fn handles(&self) -> usize {
         self.with(|v| Ok(v.session.direct().handles())).unwrap_or(0)
+    }
+
+    /// Open files that somebody could still read or write. Folders don't count: Explorer keeps
+    /// some of every drive open, to hear of changes.
+    pub fn in_use(&self) -> usize {
+        self.busy.load(SeqCst)
     }
 
     /// Commits changes that nobody has flushed. Call once a second. False once the volume can't
@@ -226,6 +233,7 @@ impl Server {
             volume: RwLock::new(Some(volume)),
             ended: AtomicBool::new(false),
             crashed: AtomicBool::new(false),
+            busy: AtomicUsize::new(0),
             locks: locks::Locks::default(),
             watches: notify::Watches::default(),
             counts: Arc::default(),
