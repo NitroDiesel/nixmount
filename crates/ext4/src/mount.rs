@@ -466,18 +466,21 @@ impl Fs {
         Ok(())
     }
 
-    /// Flags the volume as in use, so a crash is noticed by the next mount or fsck.
+    /// Flags the volume as in use, so a crash is noticed by the next mount or fsck. With a journal
+    /// that is only the recovery flag, as in Linux: Linux puts the state back as it found it, so a
+    /// volume without the valid state would stay that way after Linux recovered it.
     fn mark_mounted(&mut self) -> Result<()> {
         let now = Time::now();
         self.sb.put_u32(0x2C, now.sec as u32);
         self.sb.put_u8(0x275, (now.sec >> 32) as u8);
         let mounts = self.sb.u16_at(0x34).wrapping_add(1);
         self.sb.put_u16(0x34, mounts);
-        let state = self.sb.u16_at(0x3A) & !1;
-        self.sb.put_u16(0x3A, state);
         if self.journal.is_some() {
             let v = self.sb.u32_at(0x60) | IN_RECOVER;
             self.sb.put_u32(0x60, v);
+        } else {
+            let state = self.sb.u16_at(0x3A) & !1;
+            self.sb.put_u16(0x3A, state);
         }
         self.write_sb_direct()?;
         self.unclosed = Some(mount_id(&self.sb));

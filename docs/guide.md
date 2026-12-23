@@ -217,7 +217,9 @@ after a crash.
 formatting erases them.
 
 **"Linux didn't close this volume" or "Linux is hibernated on this PC."** Start Linux and shut it
-down, not with its hibernate or suspend. See [Before you write to a disk](#before-you-write-to-a-disk).
+down, not with its hibernate or suspend. If an ext4 volume still says so, for example after an earlier
+version of NixMount was cut off, run `e2fsck -f` on it in Linux while it isn't mounted. See
+[Before you write to a disk](#before-you-write-to-a-disk).
 
 **"Something else wrote to the disk while it was mounted here."** NixMount let go of the disk to
 protect it. Mount it again to see what is on it now. Files you copied just before may be missing.

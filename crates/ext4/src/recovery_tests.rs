@@ -274,6 +274,36 @@ fn replay_cannot_change_the_layout_or_journal_identity() -> Result<()> {
     Ok(())
 }
 
+/// Linux recovers the journal and then puts the state back as it found it. Without the valid state
+/// it would ask for a check at every mount, and nothing here would write to the volume again.
+#[test]
+fn a_cut_off_volume_keeps_the_state_that_linux_leaves_alone() -> Result<()> {
+    let flags = |dev: &MemDev| {
+        let sb = &dev.snapshot()[1024..2048];
+        (sb.u16_at(0x3A) & 1, sb.u32_at(0x60) & 4)
+    };
+    let dev = fixture()?;
+    let fs = mount(&dev)?;
+    create(&fs)?;
+    fs.sync()?;
+    assert_eq!(flags(&dev), (1, 4));
+    // Cut off here, and picked up again.
+    let cut = Arc::new(MemDev::new(dev.snapshot()));
+    let again = mount(&cut)?;
+    assert!(!again.info().read_only && again.lookup(again.root(), b"recover").is_ok());
+    again.unmount()?;
+    assert_eq!(flags(&cut), (1, 0));
+    // Without a journal the state is all there is.
+    let mut image = Vec::new();
+    flate2::read::GzDecoder::new(include_bytes!("../../../tests/fixtures/ext2-2k.img.gz").as_slice()).read_to_end(&mut image)?;
+    let dev = Arc::new(MemDev::new(image));
+    let fs = mount(&dev)?;
+    assert_eq!(flags(&dev), (0, 0));
+    fs.unmount()?;
+    assert_eq!(flags(&dev), (1, 0));
+    Ok(())
+}
+
 #[test]
 fn damaged_bitmaps_are_never_allocated_from() -> Result<()> {
     for inode_map in [false, true] {
