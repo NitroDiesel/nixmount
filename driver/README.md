@@ -175,6 +175,17 @@ work on its drives too. Unmount before stopping the driver.
 - The guest hibernated with a drive mounted and went on writing afterwards. When Linux had written to the
   disk meanwhile, the drive went away and Linux found its own files and filesystem unharmed. The same
   happened after a shutdown with Fast Startup.
+- The same day it wrote to a real 16 GB USB stick with ext4 and Btrfs partitions made by Linux. Windows
+  gives a VM no removable disks, so a program on the host passed every read, write and flush
+  of the guest on to the stick, which the guest saw as an iSCSI disk. The driver itself ran only in the VM,
+  and Windows' own USB storage driver served the host's side. Explorer, Command Prompt and a forced unmount
+  worked as on virtual disks, and nothing outside the two partitions changed.
+- The stick was pulled out by hand twice while files were written. The letter was gone within 1.3
+  seconds, and all 446 files that had been flushed were intact once it was back. Linux found
+  no errors.
+- That stick showed that a cut-off ext4 volume stayed read-only here after Linux had recovered it, because
+  a mount cleared a mark that Linux leaves alone. It was fixed, and the same sequence then ended
+  writable on the stick.
 - Writing 32 MiB to Btrfs in 4 MiB calls, flushing each one, took a median of 351 ms
   (91 MiB/s) over six runs. This measures the guest, filesystem and virtual disk
   together.
@@ -201,7 +212,8 @@ work on its drives too. Unmount before stopping the driver.
 
 1. Serve several volumes at once, each with its own lifetime.
 2. Support change notifications and test long sessions with more applications.
-3. Test on a dedicated physical disk, also with sleep and unplugging, then compare it on Linux.
+3. Test on a physical disk that Windows' own storage drivers serve to the PC running the driver, also with
+   sleep. So far a real USB stick was only reached from a VM.
 4. Package and submit the tested driver through the applicable
    [Microsoft driver signing process](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs).
    Validate installation and rollback with Secure Boot enabled before distribution.

@@ -10,9 +10,9 @@ Neither driver is required.
 [independent Rust driver](driver/README.md) runs, the desktop app mounts an ext4 or
 Btrfs volume as a real drive: a partition of a disk as administrator, or an image file
 without those rights. Writing is off until you allow it for that mount. This was tested
-in an isolated Windows 11 VM with virtual disks, using File Explorer, Command Prompt and
-other programs, and Linux verified the disks and images afterwards. No physical disk has
-been written to yet.
+in an isolated Windows 11 VM with virtual disks and one real USB stick, using File Explorer,
+Command Prompt and other programs, and Linux verified the disks and images afterwards.
+The driver hasn't run outside a VM yet.
 
 **NixMount never installs or starts that driver.** It is only test-signed, so an
 ordinary PC cannot load it, and the app says so and offers what works without it.
