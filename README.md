@@ -4,11 +4,21 @@ Read Linux files on Windows, browse LUKS volumes and copy files in or out. NixMo
 implements ext2/3/4, Btrfs and LUKS in Rust. [Ext4Fsd] and [WinBtrfs] are references.
 Neither driver is required.
 
-## Current status
+## Getting started
 
-**Writable Windows drive letters are in development.** The [independent Rust driver](driver/README.md)
-has a read-only request queue and a test harness using embedded images. Windows file
-requests cannot reach the engines through it yet. The desktop installer excludes it.
+**[NixMount 0.2.4] is the version to use.** Download `NixMount-Setup.exe` from its release page
+and run it. Linux volumes get drive letters that work in Explorer and any other file manager,
+and turn writable with **Allow writing**. The drive letters come from [WinFsp], which the
+installer includes. See the
+[0.2.4 user guide](https://github.com/NitroDiesel/nixmount/blob/v0.2.4/docs/guide.md).
+
+## Next version
+
+**Future releases will be fully independent: NixMount's own driver replaces WinFsp.** The
+[independent Rust driver](driver/README.md) has a read-only request queue and a test harness
+using embedded images. Windows file requests cannot reach the engines through it yet.
+Installer releases are paused until it supports reliable read/write drive letters and file
+transfers. The 0.3.0 installer was withdrawn; its source tag remains available.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|
@@ -19,12 +29,6 @@ requests cannot reach the engines through it yet. The desktop installer excludes
 uses [Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system).
 Windows caches files on the system drive. Encrypted volumes stay in the browser to avoid
 caching decrypted files. See the [guide](docs/guide.md) for restrictions.
-
-## Getting started
-
-**Installer releases are paused** until the independent driver supports reliable
-read/write drive letters and file transfers. The 0.3.0 installer was withdrawn.
-The source tag remains available. Older releases through 0.2.4 use WinFsp.
 
 ### Development build for Windows x64
 Use a recent stable Rust toolchain and the Windows SDK to build the desktop program.
@@ -48,6 +52,8 @@ disk first.
 
 ## Documentation
 
+These describe the next version.
+
 - [Review since 0.2.4](docs/review.md) covers fixes, regression tests and remaining risks.
 - [User guide](docs/guide.md): mounting, offline import, the command line, troubleshooting
 - [Compatibility](docs/compatibility.md): which filesystem features work, and what changed from the originals
@@ -64,3 +70,5 @@ GPL-2.0-only. See [NOTICE](NOTICE) for how this relates to the original projects
 
 [Ext4Fsd]: https://github.com/bobranten/Ext4Fsd
 [WinBtrfs]: https://github.com/maharmstone/btrfs
+[NixMount 0.2.4]: https://github.com/NitroDiesel/nixmount/releases/tag/v0.2.4
+[WinFsp]: https://github.com/winfsp/winfsp
