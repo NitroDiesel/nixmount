@@ -3,14 +3,13 @@ use crate::attempt::{within, Attempt, CANCELLED, LOOK_LIMIT, OPEN_LIMIT};
 use crate::caller::{self, Caller};
 use crate::config::Config;
 use crate::disk::{safe, watch::{self, Watched}};
-use crate::drive::{self, Claim, Drive, Why};
+use crate::drive::{self, Drive, Drives, Why};
 use crate::host::Mount;
 use crate::volumes::{self, Devices, Target, Volume};
 use fscore::{BlockDev, FileDev, Filesystem, MountOpts, VolumeInfo};
-use nixmount_drive::host::{Grant, TARGET};
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -39,13 +38,7 @@ impl Default for HostOptions {
 }
 
 /// Live I/O counters, shown as statistics in the interface.
-#[derive(Default)]
-pub struct Stats {
-    pub reads: AtomicU64,
-    pub writes: AtomicU64,
-    pub read_bytes: AtomicU64,
-    pub written_bytes: AtomicU64,
-}
+pub use nixmount_share::Counts as Stats;
 
 /// How long unmounting waits for programs that are just closing their files.
 const BUSY_PATIENCE: Duration = Duration::from_secs(3);
@@ -67,8 +60,13 @@ const PROBE_LIMIT: Duration = Duration::from_secs(5);
 const NOTHING_THERE: &str = "nothing is mounted there";
 pub const NEEDS_ADMIN: &str = "administrator rights are needed for that";
 const STOPPING: &str = "the service is stopping";
-const ONE_DRIVE: &str = "the driver serves one drive at a time. Unmount the other one first";
+/// How many drives somebody without administrator rights can have.
+const MAX_DRIVES: usize = 8;
 const NO_ENCRYPTED: &str = "Use Browse or export for encrypted volumes. NixMount doesn't give them a drive letter.";
+
+/// Said about a drive that was mounted with somebody else's administrator rights.
+const ELSEWHERE: &str = "Only programs that run as the administrator who mounted this have the letter. Whoever is signed in to the desktop doesn't see it";
+const OTHER_SIGN_IN: &str = "You mounted this in another sign-in, and only programs there have the letter";
 
 /// How often pending changes are committed, matching ext4's and Btrfs's own default.
 const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
@@ -94,7 +92,7 @@ impl MountRequest {
             return Err(NO_ENCRYPTED.into());
         }
         if !crate::host::SUPPORTS_WRITES {
-            if self.write { return Err("Writing needs the NixMount driver and a volume on a single disk or in an image file. Everything else is a read-only view.".into()); }
+            if self.write { return Err("A read-only view can't be written to. That takes a drive letter you mount yourself, on Windows 11 24H2 or later".into()); }
             if self.codepage != 0 || self.uid.is_some() || self.gid.is_some() {
                 return Err("Native mounts do not support legacy codepages or owner overrides".into());
             }
@@ -162,9 +160,9 @@ pub struct MountStatus {
     pub written_bytes: u64,
     /// Name and read-only flag of each subvolume at the top of the volume.
     pub subvolumes: Vec<(String, bool)>,
-    /// A real drive that the NixMount driver serves, and not a projection.
+    /// A real drive that programs can use as any other, and not a projection.
     #[serde(default)]
-    pub driver: bool,
+    pub drive: bool,
     /// Still being opened. Unmounting it cancels that.
     #[serde(default)]
     pub pending: bool,
@@ -190,20 +188,10 @@ impl MountStatus {
             read_bytes: 0,
             written_bytes: 0,
             subvolumes: vec![],
-            driver: false,
+            drive: false,
             owner: None,
         }
     }
-}
-
-/// What the NixMount driver can do now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DriverState {
-    #[default]
-    Missing,
-    Ready,
-    /// It serves its one drive, which can be somebody else's.
-    InUse,
 }
 
 /// A drive that went away without being unmounted.
@@ -225,7 +213,7 @@ struct Entry {
 /// What gives a mount its letter.
 enum Host {
     Projected(Mount),
-    Driver(Drive),
+    Drive(Drive),
     /// Tests can't have one.
     #[cfg(test)]
     Nothing,
@@ -236,13 +224,15 @@ enum Host {
 struct Place {
     point: String,
     target: Target,
-    driver: bool,
+    drive: bool,
     /// The UUID that a volume an administrator set up has to have, if one was given.
     uuid: Option<String>,
     /// The SID of the account that asked for it, or that had it mount automatically.
     owner: Option<String>,
     /// What that account is called, if it was there to ask.
     owner_name: Option<String>,
+    /// The Windows session it was asked for in.
+    session: Option<u32>,
 }
 
 impl Place {
@@ -258,7 +248,7 @@ impl Place {
     /// Whether an administrator chose the volume. A drive with an image doesn't count: that is
     /// somebody's own file, which can claim any UUID.
     fn trusted(&self) -> bool {
-        !self.driver || !matches!(self.target, Target::Image { .. })
+        !self.drive || !matches!(self.target, Target::Image { .. })
     }
 
     /// Whose it is, for `who`.
@@ -276,8 +266,10 @@ struct View {
     file: Option<Arc<dyn BlockDev>>,
     stats: Arc<Stats>,
     encrypted: bool,
-    /// The logon that may write besides administrators.
-    writer: Option<u64>,
+    /// The sign-ins that have the letter, if it is a drive.
+    logons: Vec<u64>,
+    /// More to say about it than the engine does.
+    note: Option<&'static str>,
     /// Why it is read-only although writing was asked for, apart from what the engine says.
     refused: Vec<String>,
 }
@@ -287,6 +279,7 @@ impl View {
         let mut info = self.fs.info();
         let more = self.refused.iter().filter(|r| !info.ro_reasons.contains(r)).cloned().collect::<Vec<_>>();
         info.ro_reasons.splice(0..0, more);
+        info.notes.extend(self.note.map(String::from));
         info
     }
 }
@@ -307,8 +300,7 @@ pub struct Mounts {
     pending: Mutex<Pending>,
     /// One projection is taken down at a time, and the service waits for that before it ends.
     detaching: Mutex<()>,
-    /// The driver's one drive is taken.
-    claimed: Arc<AtomicBool>,
+    pub drives: Drives,
     notices: Mutex<Notices>,
 }
 
@@ -396,7 +388,7 @@ impl Starting<'_> {
 
     /// The mount that this becomes.
     fn view(&self, fs: Arc<dyn Filesystem>, stats: Arc<Stats>) -> View {
-        View { place: self.place.clone(), fs, file: self.file.get().cloned(), stats, encrypted: false, writer: None, refused: vec![] }
+        View { place: self.place.clone(), fs, file: self.file.get().cloned(), stats, encrypted: false, logons: vec![], note: None, refused: vec![] }
     }
 
     /// Whether the letter is still to be had. If not, the volume is closed again.
@@ -499,7 +491,6 @@ fn remembered_letters() -> Vec<char> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
     use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE};
-    let own: Vec<u8> = TARGET.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut found = vec![];
     let path = crate::wide(r"SYSTEM\MountedDevices");
     let mut key = null_mut();
@@ -510,19 +501,16 @@ fn remembered_letters() -> Vec<char> {
             return found;
         }
         for i in 0.. {
-            let (mut name, mut data) = ([0u16; 256], [0u8; 1024]);
-            let (mut n, mut size) = (name.len() as u32, data.len() as u32);
-            let e = RegEnumValueW(key, i, name.as_mut_ptr(), &mut n, null_mut(), null_mut(), data.as_mut_ptr(), &mut size);
+            let mut name = [0u16; 256];
+            let mut n = name.len() as u32;
+            let e = RegEnumValueW(key, i, name.as_mut_ptr(), &mut n, null_mut(), null_mut(), null_mut(), null_mut());
             if e != 0 && e != ERROR_MORE_DATA {
                 break;
             }
             let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
             let name = String::from_utf16_lossy(&name[..end]);
             let letter = name.strip_prefix(r"\DosDevices\").and_then(|l| l.strip_suffix(':')).and_then(|l| l.parse::<char>().ok());
-            // One that a killed service left behind is NixMount's own.
-            if e != 0 || data[..size as usize] != own[..] {
-                found.extend(letter);
-            }
+            found.extend(letter);
         }
         RegCloseKey(key);
     }
@@ -544,32 +532,42 @@ impl Mounts {
 
     /// Enters a mount among the pending ones and settles its letter. Nothing is opened before
     /// that, so the mount can be seen and ended however long opening takes.
-    fn begin(&self, r: &MountRequest, by: By, driver: bool) -> Result<Starting<'_>, String> {
+    fn begin(&self, r: &MountRequest, by: By, drive: bool) -> Result<Starting<'_>, String> {
         let who = by.caller();
         // Outside the lock: Windows may have to ask another computer about an account.
         let owner_name = who.map(Caller::name);
         let mut pending = self.pending();
         if pending.closed { return Err(STOPPING.into()); }
         // Another person's drive isn't mentioned. Opening their image says that it is in use.
-        let same = |p: &Place| p.target == r.target && who.is_none_or(|w| !driver || p.is_for(w));
+        let same = |p: &Place| p.target == r.target && who.is_none_or(|w| !drive || p.is_for(w));
         if pending.list.iter().any(|(p, _)| same(p)) {
             return Err("this volume is already being mounted".into());
         }
         if self.lock().iter().any(|e| same(&e.view.place)) {
             return Err("this volume is already mounted".into());
         }
-        // There is one drive to give, so nobody needs to queue up for it more than once.
-        if driver && pending.list.iter().any(|(p, _)| p.driver && who.is_some_and(|w| p.owner.as_ref() == Some(&w.user))) {
-            return Err("another drive of yours is still being opened. Cancel that first".into());
+        // Nobody can keep the service busy with images that never open, or with too many.
+        if let Some(w) = who.filter(|w| !w.admin) {
+            let theirs = |p: &&Place| p.owner.as_ref() == Some(&w.user);
+            if pending.list.iter().any(|(p, _)| theirs(&p)) {
+                return Err("another drive of yours is still being opened. Cancel that first".into());
+            }
+            if self.lock().iter().filter(|e| theirs(&&e.view.place)).count() >= MAX_DRIVES {
+                return Err("you have as many drives as you can. Unmount one first".into());
+            }
         }
-        let reserved: Vec<_> = pending.list.iter().map(|(p, _)| p.point.clone()).collect();
+        // Somebody else's drives have letters that this process can't see. Each letter is given out
+        // only once, so that it says which mount is meant.
+        let mut reserved: Vec<_> = pending.list.iter().map(|(p, _)| p.point.clone()).collect();
+        reserved.extend(self.lock().iter().map(|e| e.view.place.point.clone()));
         let place = Place {
             point: r.resolve_point(who, &reserved)?,
             target: r.target.clone(),
-            driver,
+            drive,
             uuid: r.expected_uuid.clone(),
             owner: match by { By::Caller(w) => Some(w.user.clone()), By::Rule(owner) => owner.map(String::from) },
             owner_name,
+            session: who.map(|w| w.session),
         };
         let place = Place { uuid: place.uuid.clone().filter(|_| place.trusted()), ..place };
         let attempt = Arc::<Attempt>::default();
@@ -580,25 +578,17 @@ impl Mounts {
     /// Mounts `r` for `who`. An encrypted volume needs `key`, which lives in the mount until
     /// unmount.
     ///
-    /// Anybody signed in can have the driver serve an image of theirs. Projections are for
-    /// administrators, as are disks: the letter stays when the driver isn't there.
+    /// Anybody signed in can have an image of theirs as a drive. Disks are for administrators, and
+    /// so are projections, which everybody sees.
     pub fn mount(self: &Arc<Self>, r: MountRequest, key: Option<luks::Key>, who: &Caller) -> Result<MountStatus, String> {
-        let image = matches!(r.target, Target::Image { .. });
-        if !who.admin && !image {
+        if !who.admin && !matches!(r.target, Target::Image { .. }) {
             return Err(NEEDS_ADMIN.into());
         }
-        // A volume on several disks is only ever a view, and says why.
-        let single = !matches!(r.target, Target::Group { .. });
-        if single && drive::running() {
-            // Somebody who only wants to read a disk needn't wait for the one drive.
-            if image || r.write || !self.claimed.load(Ordering::Acquire) {
-                return self.mount_drive(&r, key.is_some(), who);
-            }
-        } else if single && r.write {
-            return Err(drive::MISSING.into());
+        if self.drives.supported && who.is_person() {
+            return self.mount_drive(r, key.is_some(), who);
         }
-        if !who.admin {
-            return Err(format!("{}. A read-only view needs administrator rights", drive::MISSING));
+        if r.write || !who.admin {
+            return Err(if self.drives.supported { "only somebody who is signed in to this PC can have a drive".into() } else { drive::TOO_OLD.into() });
         }
         self.project(r, key, By::Caller(who))
     }
@@ -608,43 +598,39 @@ impl Mounts {
         self.project(r, None, By::Rule(owner))
     }
 
-    fn mount_drive(self: &Arc<Self>, r: &MountRequest, encrypted: bool, who: &Caller) -> Result<MountStatus, String> {
+    fn mount_drive(self: &Arc<Self>, mut r: MountRequest, encrypted: bool, who: &Caller) -> Result<MountStatus, String> {
         if encrypted { return Err(NO_ENCRYPTED.into()); }
         if r.codepage != 0 || r.uid.is_some() || r.gid.is_some() {
             return Err("Native mounts do not support legacy codepages or owner overrides".into());
         }
-        let start = self.begin(r, By::Caller(who), true)?;
-        if self.claimed.load(Ordering::Acquire) { return Err(ONE_DRIVE.into()); }
+        self.drives.clear();
+        let mut refused = spread(&mut r);
+        let start = self.begin(&r, By::Caller(who), true)?;
         let letter = start.place.point.chars().next().ok_or("no drive letter")?;
-        // The driver is claimed only once the image is open, which its owner can make take
-        // forever, and before anything in the image changes.
-        let (devs, refused) = start.open(By::Caller(who), r.write)?;
+        let (devs, more) = start.open(By::Caller(who), r.write)?;
+        refused.extend(more);
         if start.attempt.run(None, || Ok(volumes::luks_on(&devs).is_some()))? {
             return Err(NO_ENCRYPTED.into());
         }
-        let claim = Claim::take(&self.claimed).ok_or(ONE_DRIVE)?;
-        drive::ready()?;
         let opts = MountOpts { write: r.write && refused.is_empty(), cache_bytes: 0 };
         let (fs, devs) = start.read(devs, opts, None, r.expected_uuid.as_deref())?;
         let info = fs.info();
-        if let Some(mount) = info.unclosed.filter(|_| !info.read_only && start.watched.get().is_some()) {
+        if let Some(mount) = info.unclosed.as_ref().filter(|_| !info.read_only && start.watched.get().is_some()) {
             // Without this note it takes Linux to go on after the disk was unplugged, and no more.
-            let _ = Config::update(|c| c.note_mount(&info.uuid, &mount));
+            let _ = Config::update(|c| c.note_mount(&info.uuid, mount));
         }
-        let grant = if info.read_only { Grant::ReadOnly } else { who.grant() };
-        let stats = Arc::<Stats>::default();
+        start.recheck(&r, By::Caller(who), &fs)?;
         let mounts = Arc::downgrade(self);
-        let on_loss = move || {
-            if let Some(m) = mounts.upgrade() { m.drop_lost(); }
+        let on_end = move || {
+            if let Some(m) = mounts.upgrade() { m.drop_ended(); }
         };
-        start.recheck(r, By::Caller(who), &fs)?;
-        let drive = Drive::start(claim, fs.clone(), letter, grant, stats.clone(), start.why(), on_loss)?;
-        let writer = match grant { Grant::Logon(id) => Some(id), _ => None };
-        let view = View { writer, refused, ..start.view(fs, stats) };
+        let drive = Drive::start(&self.drives, who, fs.clone(), &info, letter, start.why(), on_end)?;
+        let note = who.on_foreign_desktop().then_some(ELSEWHERE);
+        let view = View { logons: drive.logons(), note, refused, ..start.view(fs, drive.counts()) };
         let status = status_of(&view);
-        start.finish(Entry { view: view.clone(), devs, host: Host::Driver(drive) })?;
+        start.finish(Entry { view: view.clone(), devs, host: Host::Drive(drive) })?;
         // Lost before it was in the list, where nobody could find it.
-        self.drop_lost();
+        self.drop_ended();
         if !self.lock().iter().any(|e| Arc::ptr_eq(&e.view.fs, &view.fs)) {
             return Err("the volume went away while it was being mounted".into());
         }
@@ -653,11 +639,7 @@ impl Mounts {
 
     /// Mounts `r` as a read-only view through Windows' Projected File System.
     fn project(&self, mut r: MountRequest, key: Option<luks::Key>, by: By) -> Result<MountStatus, String> {
-        let mut refused = vec![];
-        if r.write && !crate::host::SUPPORTS_WRITES && matches!(r.target, Target::Group { .. }) {
-            r.write = false;
-            refused.push(safe::SPREAD.to_string());
-        }
+        let mut refused = spread(&mut r);
         r.check_host(key.is_some())?;
         let start = self.begin(&r, by, false)?;
         let (devs, more) = start.open(by, r.write)?;
@@ -689,15 +671,16 @@ impl Mounts {
         Some(l.remove(i))
     }
 
-    /// Takes out drives that ended by themselves and remembers what to tell their owners.
-    fn drop_lost(&self) {
-        let lost: Vec<_> = {
+    /// Takes out drives that ended by themselves. If one was lost, its owner is told why.
+    fn drop_ended(&self) {
+        let ended: Vec<_> = {
             let mut l = self.lock();
-            let gone = |e: &mut Entry| matches!(&e.host, Host::Driver(d) if d.lost().is_some());
+            let gone = |e: &mut Entry| matches!(&e.host, Host::Drive(d) if d.ended());
             l.extract_if(.., gone).collect()
         };
-        for e in lost {
-            let Host::Driver(d) = &e.host else { continue };
+        for e in ended {
+            let Host::Drive(d) = &e.host else { continue };
+            let Some(reason) = d.lost() else { continue };
             let mut n = self.notices.lock().unwrap_or_else(|e| e.into_inner());
             // Beyond what an earlier run of the service gave out, which a client may have seen.
             n.last = (n.last + 1).max(fscore::Time::now().sec.max(0) as u64);
@@ -705,7 +688,7 @@ impl Mounts {
                 id: n.last,
                 target: e.view.place.target.clone(),
                 mount_point: e.view.place.point.clone(),
-                reason: d.lost().unwrap_or_default(),
+                reason,
             };
             if n.list.len() == NOTICES { n.list.remove(0); }
             n.list.push((e.view.place.owner.clone(), notice));
@@ -718,14 +701,6 @@ impl Mounts {
         let theirs = |owner: &Option<String>| owner.as_ref() == Some(&who.user);
         n.list.retain(|(owner, notice)| !(theirs(owner) && notice.id <= seen));
         n.list.iter().filter(|(owner, _)| theirs(owner)).map(|(_, notice)| notice.clone()).collect()
-    }
-
-    pub fn driver(&self) -> DriverState {
-        match (drive::running(), self.claimed.load(Ordering::Acquire)) {
-            (false, _) => DriverState::Missing,
-            (true, true) => DriverState::InUse,
-            (true, false) => DriverState::Ready,
-        }
     }
 
     /// What is at `point`, if `who` may see and end it. Somebody else's gets the same answer as
@@ -759,12 +734,13 @@ impl Mounts {
         // The mount that was found, not whatever has its letter by now.
         let it = |e: &Entry| Arc::ptr_eq(&e.view.fs, &view.fs);
         let control = self.lock().iter().find(|e| it(e)).map(|e| match &e.host {
-            Host::Driver(d) => Some(d.control()),
+            Host::Drive(d) => Some(d.control()),
             _ => None,
         });
         let mut _guard = None;
         if let Some(control) = control.ok_or(NOTHING_THERE)? {
-            let released = drive::release(&control, BUSY_PATIENCE);
+            // With `force` this only gives programs a last chance.
+            let released = control.release(BUSY_PATIENCE);
             if !force && !released? {
                 return Ok(false);
             }
@@ -787,17 +763,17 @@ impl Mounts {
         let _guard = self.detaching();
         let mut all = std::mem::take(&mut *self.lock());
         // Drives last: whoever owns the image could hold up everything after it.
-        all.sort_by_key(|e| e.view.place.driver);
+        all.sort_by_key(|e| e.view.place.drive);
         let failures: Vec<_> = all.into_iter().filter_map(|e| {
-            if let Host::Driver(d) = &e.host {
+            if let Host::Drive(d) = &e.host {
                 // Better cut off than kept waiting for: the PC may be shutting down.
-                let _ = drive::release(&d.control(), STOP_PATIENCE);
+                let _ = d.control().release(STOP_PATIENCE.min(deadline.saturating_duration_since(Instant::now())));
             }
             close(e, STOP_LIMIT).err()
         }).collect();
         // A mount that was cancelled, or a drive that somebody had just unmounted, may still be
         // writing its last changes.
-        while (!self.pending().list.is_empty() || self.claimed.load(Ordering::Acquire)) && Instant::now() < deadline {
+        while (!self.pending().list.is_empty() || self.drives.busy()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         if failures.is_empty() { Ok(()) } else { Err(failures.join(", ")) }
@@ -807,9 +783,9 @@ impl Mounts {
     /// handle, because a disk pulled and put straight back has its path again while this
     /// handle stays dead, and only mounting afresh gets a working one.
     pub fn prune_missing(&self) {
-        let mut open: Vec<_> = self.lock().iter().map(|e| (e.view.place.driver, e.view.fs.clone(), e.devs.clone())).collect();
+        let mut open: Vec<_> = self.lock().iter().map(|e| (e.view.place.drive, e.view.fs.clone(), e.devs.clone())).collect();
         open.sort_by_key(|e| e.0);
-        for (driver, fs, devs) in open {
+        for (drive, fs, devs) in open {
             let mut there = false;
             let _ = within(PROBE_LIMIT, |_| {
                 there = devs.iter().all(|d| d.read_at(0, &mut [0; 512]).is_ok());
@@ -818,9 +794,9 @@ impl Mounts {
             if there {
                 continue;
             }
-            if driver {
+            if drive {
                 // It takes itself out of the list once its letter is gone.
-                if let Some(Entry { host: Host::Driver(d), .. }) = self.lock().iter().find(|e| Arc::ptr_eq(&e.view.fs, &fs)) {
+                if let Some(Entry { host: Host::Drive(d), .. }) = self.lock().iter().find(|e| Arc::ptr_eq(&e.view.fs, &fs)) {
                     d.fail();
                 }
                 continue;
@@ -830,6 +806,19 @@ impl Mounts {
             if let Some(e) = self.take(|e| Arc::ptr_eq(&e.view.fs, &fs)) {
                 let _ = close(e, CLOSE_LIMIT);
             }
+        }
+    }
+
+    /// Ends the drives of a Windows session that somebody has signed out of. Their letters went
+    /// with it.
+    pub fn signed_out(&self, session: u32) {
+        let theirs = |e: &Entry| matches!(&e.host, Host::Drive(d) if d.session == session);
+        {
+            let pending = self.pending();
+            pending.list.iter().filter(|(p, _)| p.drive && p.session == Some(session)).for_each(|(_, attempt)| attempt.cancel());
+        }
+        while let Some(e) = self.take(theirs) {
+            let _ = close(e, CLOSE_LIMIT);
         }
     }
 
@@ -859,13 +848,12 @@ impl Mounts {
         views.iter().filter(|v| v.place.is_for(who)).map(|v| {
             let mut s = status_of(v);
             s.owner = v.place.owner_for(who);
-            if v.place.driver && !s.read_only && !who.admin && v.writer != Some(who.logon) {
-                s.read_only = true;
-                s.ro_reasons.push("You have signed in again since mounting this. Unmount it and mount it again to write".into());
+            if v.place.drive && s.owner.is_none() && !v.logons.contains(&who.logon) {
+                s.notes.push(OTHER_SIGN_IN.into());
             }
             s
         }).chain(waiting.iter().map(|p| MountStatus {
-            driver: p.driver,
+            drive: p.drive,
             owner: p.owner_for(who),
             ..MountStatus::pending(p.target.clone(), p.point.clone())
         })).collect()
@@ -907,8 +895,8 @@ impl Mounts {
     /// A drive remembers names and keeps files open, so there that can't be done.
     fn find_projected(&self, point: &str, who: &Caller) -> Result<Arc<dyn Filesystem>, String> {
         let found = self.find(point, who)?;
-        if matches!(&found.0, What::Mounted(v) if v.place.driver) {
-            return Err("snapshots and subvolumes can't be changed on a drive that the driver serves yet".into());
+        if matches!(&found.0, What::Mounted(v) if v.place.drive) {
+            return Err("snapshots and subvolumes can't be changed yet while the volume has a drive letter".into());
         }
         found.filesystem()
     }
@@ -948,10 +936,19 @@ fn close(e: Entry, limit: Duration) -> Result<(), String> {
             detach
         }
         // The drive closes the engine itself.
-        Host::Driver(drive) => drive.finish(limit),
+        Host::Drive(drive) => drive.finish(limit),
         #[cfg(test)]
         Host::Nothing => e.view.fs.unmount().map_err(|e| e.to_string()),
     }
+}
+
+/// A volume on several disks is only ever read, and this says why.
+fn spread(r: &mut MountRequest) -> Vec<String> {
+    if !r.write || !matches!(r.target, Target::Group { .. }) {
+        return vec![];
+    }
+    r.write = false;
+    vec![safe::SPREAD.into()]
 }
 
 fn describe(v: &View) -> Volume {
@@ -990,7 +987,7 @@ fn status_of(e: &View) -> MountStatus {
             // With what JSON adds at worst.
             .take_while(|(name, _)| room.checked_sub(name.len() * 6 + 16).is_some_and(|left| { room = left; true }))
             .collect(),
-        driver: e.place.driver,
+        drive: e.place.drive,
         pending: false,
         owner: None,
     }
@@ -999,6 +996,7 @@ fn status_of(e: &View) -> MountStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 
     fn somebody(user: &str, admin: bool) -> Caller {
         let mut who = crate::caller::tests::me();
@@ -1021,23 +1019,48 @@ mod tests {
 
     /// Refused before anything is opened, so the disk named here is never touched.
     #[test]
-    fn without_the_driver_only_administrators_mount_and_nobody_writes() {
-        let mounts = Arc::<Mounts>::default();
+    fn disks_are_for_administrators_and_older_windows_is_pointed_to_0_2_4() {
         let image = || Target::Image { path: r"C:\no such folder\a.img".into(), partition: None };
-        if drive::running() {
-            eprintln!("skipped: the driver is running here");
-            return;
+        for supported in [true, false] {
+            let mut mounts = Mounts::default();
+            mounts.drives.supported = supported;
+            let mounts = Arc::new(mounts);
+            let ask = |r, admin| mounts.mount(r, None, &somebody("S-1-5-21-1", admin)).unwrap_err();
+            for write in [false, true] {
+                assert_eq!(ask(request(Target::Partition { disk: 9999, part: 1 }, write), false), NEEDS_ADMIN);
+                assert_eq!(ask(request(Target::Group { members: vec![(9999, 1), (9999, 2)] }, write), false), NEEDS_ADMIN);
+            }
+            if !supported {
+                assert_eq!(ask(request(image(), true), false), drive::TOO_OLD);
+                assert_eq!(ask(request(image(), true), true), drive::TOO_OLD);
+                assert_eq!(ask(request(image(), false), false), drive::TOO_OLD);
+                assert_eq!(ask(request(Target::Partition { disk: 9999, part: 1 }, true), true), drive::TOO_OLD);
+            }
         }
-        let ask = |r, admin| mounts.mount(r, None, &somebody("S-1-5-21-1", admin)).unwrap_err();
-        assert!(ask(request(image(), true), false).contains("driver isn't running"));
-        assert!(ask(request(image(), true), true).contains("driver isn't running"));
-        assert!(ask(request(image(), false), false).contains("needs administrator rights"));
-        for write in [false, true] {
-            assert_eq!(ask(request(Target::Partition { disk: 9999, part: 1 }, write), false), NEEDS_ADMIN);
-            assert_eq!(ask(request(Target::Group { members: vec![(9999, 1), (9999, 2)] }, write), false), NEEDS_ADMIN);
-        }
-        assert!(ask(request(Target::Partition { disk: 9999, part: 1 }, true), true).contains("driver isn't running"));
-        assert_eq!(mounts.driver(), DriverState::Missing);
+        assert!(drive::TOO_OLD.contains("24H2") && drive::TOO_OLD.contains("0.2.4"));
+    }
+
+    /// Only a volume on several disks loses the right to write because of that.
+    #[test]
+    fn a_volume_on_several_disks_is_only_read() {
+        let mut one = request(Target::Partition { disk: 9999, part: 1 }, true);
+        assert!(spread(&mut one).is_empty() && one.write);
+        let mut two = request(Target::Group { members: vec![(9999, 1), (9999, 2)] }, true);
+        assert_eq!(spread(&mut two), [safe::SPREAD]);
+        assert!(!two.write && spread(&mut two).is_empty());
+    }
+
+    /// Letters go with the sign-in they belong to, and so does what is still being opened for it.
+    #[test]
+    fn signing_out_ends_what_was_being_opened_there() {
+        let mounts = Mounts::default();
+        let who = somebody("S-1-5-21-1", false);
+        let r = request(Target::Image { path: r"C:\a.img".into(), partition: None }, false);
+        let start = mounts.begin(&r, By::Caller(&who), true).ok().unwrap();
+        mounts.signed_out(who.session + 1);
+        assert!(!start.attempt.cancelled());
+        mounts.signed_out(who.session);
+        assert!(start.attempt.cancelled());
     }
 
     /// An image that never finishes opening, because whoever owns it holds on to it.
@@ -1062,12 +1085,11 @@ mod tests {
             wait(1);
             // Its owner and administrators see it, and administrators also whose it is.
             let seen = mounts.status(&user);
-            assert!(seen.len() == 1 && seen[0].pending && seen[0].driver && seen[0].owner.is_none());
+            assert!(seen.len() == 1 && seen[0].pending && seen[0].drive && seen[0].owner.is_none());
             let point = seen[0].mount_point.clone();
             assert!(mounts.status(&other).is_empty() && mounts.find(&point, &other).is_err());
             assert_eq!(mounts.status(&admin)[0].owner, Some(user.name()));
-            // It keeps its letter, and the driver isn't taken.
-            assert_ne!(mounts.driver(), DriverState::InUse);
+            // It keeps its letter, and others can have another.
             assert!(mounts.begin(&MountRequest { mount_point: point.clone(), ..r.clone() }, By::Caller(&other), true).is_err_and(|e| e.contains("in use")));
             let second = mounts.begin(&r, By::Caller(&other), true).ok().unwrap();
             assert_ne!(second.place.point, point);
@@ -1228,15 +1250,15 @@ mod tests {
         let who = somebody("S-1-5-21-1", true);
         let image = Target::Image { path: r"C:\a.img".into(), partition: None };
         let disk = Target::Partition { disk: 9999, part: 1 };
-        // A partition is an administrator's choice also when the driver serves it.
-        for (target, by, driver, known) in [
+        // A partition is an administrator's choice also when it is their drive.
+        for (target, by, drive, known) in [
             (&image, By::Rule(None), false, true),
             (&image, By::Caller(&who), true, false),
             (&disk, By::Rule(None), false, true),
             (&disk, By::Caller(&who), true, true),
         ] {
             let r = MountRequest { expected_uuid: Some("1234".into()), ..request(target.clone(), false) };
-            let start = mounts.begin(&r, by, driver).ok().unwrap();
+            let start = mounts.begin(&r, by, drive).ok().unwrap();
             assert_eq!(mounts.find(&start.place.point, &who).unwrap().trusted_uuid(), known.then(|| "1234".into()));
         }
     }

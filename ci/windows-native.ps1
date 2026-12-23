@@ -23,7 +23,6 @@ function Assert-Refused {
 
 if (Test-Path "$env:ProgramFiles\NixMount") { throw 'Existing program directory' }
 if (Test-Path "$env:ProgramData\NixMount") { throw 'Existing settings' }
-Invoke-NativeMount driver status
 try {
     # The Rust cache can bring back this folder from an earlier run. Start empty so
     # the uploaded images are only this run's.

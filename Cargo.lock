@@ -459,7 +459,7 @@ dependencies = [
  "luks",
  "nixmount-drive",
  "nixmount-image",
- "nixmount-protocol",
+ "nixmount-share",
  "serde",
  "serde_json",
  "windows-sys",

@@ -62,7 +62,7 @@ fn main() -> Res<()> {
         Some("steal") => {
             let at = port()?;
             println!("reservation -> {:?}", nixmount_share::reserved(at, PORTS));
-            let r = nixmount_share::listen(Port::Reserved { first: at, count: PORTS });
+            let r = nixmount_share::listen(Port::Reserved { first: at, count: PORTS, prefer: 0 });
             println!("with the reservation -> {:?}", r.map(drop));
             for a in ["127.0.0.1", "0.0.0.0", "::", "::1"] {
                 println!("bind {a} -> {:?}", std::net::TcpListener::bind((a, at)).map(drop));
@@ -104,7 +104,7 @@ fn serve(image: &str, args: &[String], letter: char) -> Res<()> {
     let ids = tokens.iter().map(|t| unsafe { who(*t) }).collect::<Res<Vec<_>>>()?;
     let logons: Vec<u64> = ids.iter().map(|i| i.1).collect();
     println!("logons {logons:x?}");
-    let at = value("--port").map_or(Port::Any, |p| Port::Reserved { first: p.parse().unwrap(), count: PORTS });
+    let at = value("--port").map_or(Port::Any, |p| Port::Reserved { first: p.parse().unwrap(), count: PORTS, prefer: 0 });
     let peers = if has("--anyone") { Peers::Anyone } else { Peers::Windows };
     let server = Server::start(ids[0].0.clone(), at, peers)?;
     let session = Session::new(fs, NonZeroU64::MIN, write);

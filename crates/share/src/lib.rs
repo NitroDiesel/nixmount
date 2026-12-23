@@ -21,8 +21,10 @@ mod wire;
 use conn::Conn;
 use nixmount_drive::Session;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use login::Who;
@@ -69,6 +71,9 @@ pub struct Share {
     logons: Vec<u64>,
     /// Gone once the share has ended. Every request holds this while it works on the volume.
     volume: RwLock<Option<Volume>>,
+    ended: AtomicBool,
+    /// A request crashed the engine, so nothing that it remembers can be relied on.
+    crashed: AtomicBool,
     locks: locks::Locks,
     watches: notify::Watches,
     pub counts: Arc<Counts>,
@@ -82,10 +87,24 @@ impl Share {
     /// Runs a request on the volume. Never call this from within itself: a share that is ending
     /// lets no new request in, and that would wait for the outer one.
     fn with<T>(&self, f: impl FnOnce(&Volume) -> Result<T, u32>) -> Result<T, u32> {
+        if self.ended.load(SeqCst) || self.crashed.load(SeqCst) {
+            return Err(status::NETWORK_NAME_DELETED);
+        }
         match &*self.volume.read().unwrap_or_else(|e| e.into_inner()) {
-            Some(v) => f(v),
+            Some(v) => catch_unwind(AssertUnwindSafe(|| f(v))).unwrap_or_else(|_| {
+                self.crashed.store(true, SeqCst);
+                Err(status::INTERNAL_ERROR)
+            }),
             None => Err(status::NETWORK_NAME_DELETED),
         }
+    }
+
+    /// From now on every request for this share fails, also while others hang because its disk
+    /// does. [`Server::remove`] does the rest.
+    pub fn end(&self) {
+        self.ended.store(true, SeqCst);
+        self.locks.end();
+        self.watches.end();
     }
 
     /// Open files and folders. Zero once the share has ended.
@@ -100,7 +119,7 @@ impl Share {
             v.session.tick();
             Ok(!v.session.failed())
         })
-        .unwrap_or(true)
+        .unwrap_or(!self.crashed.load(SeqCst))
     }
 }
 
@@ -108,6 +127,7 @@ impl Share {
 pub struct Server {
     door: Arc<Door>,
     port: u16,
+    accepting: Option<JoinHandle<()>>,
 }
 
 /// What all connections share.
@@ -176,7 +196,8 @@ impl Server {
             conns: Mutex::default(),
         });
         let inner = door.clone();
-        std::thread::Builder::new().name("share-door".into()).spawn(move || net::serve(&listener, port, peers, &inner))?;
+        let accepting = std::thread::Builder::new().name("share-door".into()).spawn(move || net::serve(&listener, port, peers, &inner))?;
+        let server = Server { door: door.clone(), port, accepting: Some(accepting) };
         let weak = Arc::downgrade(&door);
         std::thread::Builder::new().name("share-sweep".into()).spawn(move || {
             while let Some(door) = weak.upgrade().filter(|d| !d.closed.load(SeqCst)) {
@@ -185,7 +206,7 @@ impl Server {
                 std::thread::sleep(Duration::from_secs(5));
             }
         })?;
-        Ok(Server { door, port })
+        Ok(server)
     }
 
     pub fn port(&self) -> u16 {
@@ -203,6 +224,8 @@ impl Server {
             name: name.into(),
             logons,
             volume: RwLock::new(Some(volume)),
+            ended: AtomicBool::new(false),
+            crashed: AtomicBool::new(false),
             locks: locks::Locks::default(),
             watches: notify::Watches::default(),
             counts: Arc::default(),
@@ -211,17 +234,11 @@ impl Server {
         Ok(share)
     }
 
-    /// Whether a name is still free.
-    pub fn free(&self, name: &str) -> bool {
-        !lock(&self.door.shares).iter().any(|s| s.name.to_lowercase() == name.to_lowercase())
-    }
-
     /// Ends a share and gives its volume back, once the requests that are working on it are done.
     /// Files that are still open there are closed. What programs do with them fails from now on.
     pub fn remove(&self, share: &Arc<Share>) -> Option<Volume> {
         lock(&self.door.shares).retain(|s| !Arc::ptr_eq(s, share));
-        share.locks.end();
-        share.watches.end();
+        share.end();
         let volume = share.volume.write().unwrap_or_else(|e| e.into_inner()).take()?;
         volume.session.direct().close_all();
         Some(volume)
@@ -236,8 +253,11 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.door.closed.store(true, SeqCst);
-        // The door waits for its next visitor.
-        net::knock(self.port);
+        // The door waits for its next visitor. Once it is gone the port is free again.
+        let awake = net::knock(self.port);
+        if let Some(t) = self.accepting.take().filter(|_| awake) {
+            let _ = t.join();
+        }
         for (c, _) in lock(&self.door.conns).iter() {
             if let Some(c) = c.upgrade() {
                 c.hang_up();

@@ -18,8 +18,6 @@ mod disk;
 #[cfg(windows)]
 mod drive;
 #[cfg(windows)]
-mod driver;
-#[cfg(windows)]
 mod gui;
 #[cfg(windows)]
 mod install;

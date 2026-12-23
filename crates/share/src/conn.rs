@@ -19,8 +19,10 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-/// Requests are served by this many threads, so one that waits for the disk holds up few others.
+/// Requests are served by this many threads. When all of them wait for a disk, more join in, so
+/// that one that hangs doesn't hold up the user's other drives.
 const WORKERS: usize = 4;
+const MAX_WORKERS: usize = 32;
 /// Each covers 64 KiB of a request or its answer.
 const CREDITS: u64 = 512;
 /// Requests that have arrived and wait for a thread.
@@ -113,6 +115,8 @@ struct Job {
 struct Queue {
     jobs: VecDeque<Job>,
     size: usize,
+    /// Threads that wait for a job.
+    idle: usize,
 }
 
 #[derive(Default)]
@@ -328,7 +332,13 @@ impl Conn {
                     }
                     queue.size += frame.len();
                     queue.jobs.push_back(Job { frame, parts });
+                    let short = queue.jobs.len() > queue.idle;
+                    drop(queue);
                     self.more.notify_one();
+                    if short && lock(&self.workers).len() < MAX_WORKERS {
+                        // Without another thread the job waits its turn.
+                        let _ = self.hire();
+                    }
                 }
             }
         }
@@ -462,7 +472,7 @@ impl Conn {
                 l.signer.sign(&mut out[4..]);
                 lock(&self.logins).insert(l.id, l);
                 if !self.known.swap(true, SeqCst) {
-                    self.hire()?;
+                    (0..WORKERS).try_for_each(|_| self.hire())?;
                 }
             }
         }
@@ -471,11 +481,9 @@ impl Conn {
     }
 
     fn hire(self: &Arc<Self>) -> Option<()> {
-        for _ in 0..WORKERS {
-            let conn = self.clone();
-            let t = std::thread::Builder::new().name("share-work".into()).spawn(move || conn.work()).ok()?;
-            lock(&self.workers).push(t);
-        }
+        let conn = self.clone();
+        let t = std::thread::Builder::new().name("share-work".into()).spawn(move || conn.work()).ok()?;
+        lock(&self.workers).push(t);
         Some(())
     }
 
@@ -492,7 +500,9 @@ impl Conn {
                     self.room.notify_one();
                     break job;
                 }
+                queue.idle += 1;
                 queue = self.more.wait(queue).unwrap_or_else(|e| e.into_inner());
+                queue.idle -= 1;
             };
             drop(queue);
             // A bug in here must not take the service with it, and may not leave the client

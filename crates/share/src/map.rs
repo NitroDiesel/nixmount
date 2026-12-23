@@ -6,7 +6,9 @@
 #![allow(unsafe_code)]
 use std::io;
 use std::ptr::{null, null_mut};
+use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::NetworkManagement::WNet::*;
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
 /// The first build of Windows whose client takes a port.
 pub const FIRST_BUILD: u32 = 26100;
@@ -14,6 +16,14 @@ pub const FIRST_BUILD: u32 = 26100;
 /// The only name for this PC that is used. Windows keeps one port for each server name in a logon
 /// session, and leaves `localhost` alone this way.
 pub const HOST: &str = "127.0.0.1";
+
+/// Whether this Windows can do it.
+pub fn supported() -> bool {
+    let mut v = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    // SAFETY: the structure says how large it is.
+    unsafe { RtlGetVersion(&mut v) };
+    v.dwBuildNumber >= FIRST_BUILD
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()

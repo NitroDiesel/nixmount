@@ -27,6 +27,7 @@ pub const LOCK_NOT_GRANTED: u32 = 0xc000_0055;
 pub const DELETE_PENDING: u32 = 0xc000_0056;
 pub const PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
 pub const LOGON_FAILURE: u32 = 0xc000_006d;
+pub const INTERNAL_ERROR: u32 = 0xc000_00e5;
 pub const RANGE_NOT_LOCKED: u32 = 0xc000_007e;
 pub const DISK_FULL: u32 = 0xc000_007f;
 pub const INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;

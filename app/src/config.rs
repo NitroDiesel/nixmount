@@ -37,6 +37,22 @@ pub struct Config {
     /// mount. If that was cut off, this PC may pick it up again, and nobody else's mount.
     #[serde(default)]
     pub mounted: Vec<(String, String)>,
+    /// The first of the network ports that Windows keeps for NixMount.
+    #[serde(default)]
+    pub ports: Option<u16>,
+    /// The drive letters that are connected now.
+    #[serde(default)]
+    pub letters: Vec<Left>,
+}
+
+/// A drive letter that stays behind should the service be killed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Left {
+    /// The SID of whoever has it.
+    pub user: String,
+    pub letter: char,
+    /// The name that its volume has as a network folder.
+    pub share: String,
 }
 
 /// How many of those are kept.

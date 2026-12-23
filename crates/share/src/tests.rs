@@ -312,10 +312,14 @@ fn locking(file: [u8; 16], ranges: &[(u64, u64, u32)]) -> Vec<u8> {
 }
 
 fn volume(write: bool) -> Volume {
+    volume_on(write, |dev| dev)
+}
+
+fn volume_on(write: bool, disk: impl FnOnce(Arc<dyn fscore::BlockDev>) -> Arc<dyn fscore::BlockDev>) -> Volume {
     let gz = include_bytes!("../../../tests/fixtures/ext4-default.img.gz");
     let mut img = vec![];
     flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut img).unwrap();
-    let fs = ext4::Ext4::open(Arc::new(fscore::MemDev::new(img)), fscore::MountOpts { write, cache_bytes: 0 }).unwrap();
+    let fs = ext4::Ext4::open(disk(Arc::new(fscore::MemDev::new(img))), fscore::MountOpts { write, cache_bytes: 0 }).unwrap();
     let fs: Arc<dyn fscore::Filesystem> = Arc::new(fs);
     Volume { session: Session::new(fs, NonZeroU64::MIN, write), label: "Daten ü".into(), kind: "ext4".into(), serial: 7 }
 }
@@ -526,6 +530,91 @@ fn a_share_ends_with_open_files_and_waiting_requests() {
     v.session.detach().unwrap();
 }
 
+/// A disk that can stop answering, or make the engine crash.
+struct Bad {
+    dev: Arc<dyn fscore::BlockDev>,
+    how: Arc<Mutex<How>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Fine,
+    Hangs,
+    Crashes,
+}
+
+impl fscore::BlockDev for Bad {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> fscore::Result<()> {
+        while *lock(&self.how) == How::Hangs {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(*lock(&self.how) != How::Crashes, "on purpose");
+        self.dev.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, data: &[u8]) -> fscore::Result<()> {
+        self.dev.write_at(off, data)
+    }
+    fn flush(&self) -> fscore::Result<()> {
+        self.dev.flush()
+    }
+    fn len(&self) -> u64 {
+        self.dev.len()
+    }
+}
+
+/// A server whose disk does what the last part says, with a client that has a file open.
+fn on_a_bad_disk() -> (Server, Arc<Share>, Client, [u8; 16], Arc<Mutex<How>>) {
+    let how = Arc::new(Mutex::new(How::Fine));
+    let me = login::myself();
+    let s = Server::start(me.user, Port::Any, Peers::Anyone).unwrap();
+    let disk = how.clone();
+    let v = volume_on(true, |dev| Arc::new(Bad { dev, how: disk }));
+    let share = s.add("Linux", vec![me.logon], v).map_err(|_| ()).unwrap();
+    let mut c = client(&s);
+    let f = c.ask(5, &opening("big", ALL, 7, 3, 0)).file();
+    assert_eq!(c.write(f, 0, &[7; 300_000]), SUCCESS);
+    assert_eq!(c.ask(7, &[&[24, 0, 0, 0, 0, 0, 0, 0][..], &f].concat()).status, SUCCESS);
+    (s, share, c, f, how)
+}
+
+/// The disk was pulled out, and a request hangs on it. Nobody else may have to wait for that.
+#[test]
+fn a_share_can_end_while_its_disk_hangs() {
+    let (s, share, mut c, f, how) = on_a_bad_disk();
+    let mut other = client(&s);
+    *lock(&how) = How::Hangs;
+    assert!(c.post(8, &reading(f, 0, 300_000)));
+    std::thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    share.end();
+    assert_eq!(other.ask(5, &opening("big", 1, 7, 1, 0)).status, NETWORK_NAME_DELETED);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    std::thread::scope(|scope| {
+        let gone = scope.spawn(|| s.remove(&share));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!gone.is_finished(), "closed under a request that is still working on it");
+        *lock(&how) = How::Fine;
+        assert!(gone.join().unwrap().is_some());
+    });
+}
+
+/// What the engine remembers can't be trusted after a crash, so the share is of no more use. The
+/// server and other shares are.
+#[test]
+fn a_crash_in_the_engine_ends_only_its_share() {
+    let (s, share, mut c, f, how) = on_a_bad_disk();
+    let second = s.add("Second", share.logons.clone(), volume(true)).map_err(|_| ()).unwrap();
+    assert!(share.tick());
+    *lock(&how) = How::Crashes;
+    assert_eq!(c.read(f, 0, 300_000).status, INTERNAL_ERROR);
+    *lock(&how) = How::Fine;
+    assert_eq!(c.read(f, 0, 100).status, NETWORK_NAME_DELETED);
+    assert!(!share.tick() && second.tick());
+    assert_eq!(c.connect("second"), SUCCESS);
+    assert_eq!(c.ask(5, &opening("hello.txt", 1, 7, 1, 0)).status, SUCCESS);
+    assert!(s.remove(&share).is_some());
+}
+
 #[test]
 fn files_are_closed_when_the_client_goes_away() {
     let (s, share) = server(true);
@@ -642,7 +731,9 @@ fn no_other_program_can_take_the_port() {
     }
     let port = s.port();
     drop(s);
-    assert_ne!(net::listener(port), Some(std::process::id()));
+    // It is free as soon as the server is gone, so the next one can have it.
+    assert_eq!(net::listener(port), None);
+    assert!(net::squat("127.0.0.1", port, false));
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! An image that mounts automatically is the exception, because nobody is there to ask for it.
 //! The service opens that one itself, and only if nobody but administrators can have changed
 //! what it is about to read, see [`open_automatic`].
-use nixmount_drive::host::{targets, Grant, VOLUME};
+use nixmount_drive::host::targets;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -27,6 +27,7 @@ use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+use windows_sys::Win32::System::RemoteDesktop::{WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken};
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
     ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE, SECURITY_MANDATORY_MEDIUM_RID,
@@ -44,7 +45,9 @@ pub struct Caller {
     pub logon: u64,
     /// SYSTEM, or an administrator who agreed to use those rights.
     pub admin: bool,
-    /// The desktop logon of an administrator who did, which has drive letters of its own.
+    /// The Windows session they are in, which ends when they sign out.
+    pub session: u32,
+    /// The desktop logon of an administrator who did.
     desktop: Option<OwnedHandle>,
 }
 
@@ -145,18 +148,14 @@ impl Caller {
             // SAFETY: the query handed over ownership of this handle.
             let linked = unsafe { OwnedHandle::from_raw_handle(linked) };
             logon = logon_of(linked.as_raw_handle())?;
-            let mut own = null_mut();
-            // SAFETY: a valid token, and an out-pointer that receives an owned handle. Only
-            // SYSTEM is given a token that can be acted with.
-            if unsafe { DuplicateToken(linked.as_raw_handle(), SecurityImpersonation, &mut own) } != 0 {
-                desktop = Some(unsafe { OwnedHandle::from_raw_handle(own) });
-            }
+            // Only SYSTEM is given a token that can be acted with.
+            desktop = to_act_with(&linked).ok();
         }
         let admin = is_member(h, WinBuiltinAdministratorsSid)?;
         if !admin && !is_member(h, WinInteractiveSid)? {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "only people signed in to this PC can use NixMount"));
         }
-        Ok(Caller { token, user, logon, admin, desktop })
+        Ok(Caller { session: info::<u32>(h, TokenSessionId)?, token, user, logon, admin, desktop })
     }
 
     /// The account's name, for telling an administrator whose something is.
@@ -174,9 +173,31 @@ impl Caller {
         named.unwrap_or_else(|_| self.user.clone())
     }
 
-    /// The write grant for a drive this caller asked for.
-    pub fn grant(&self) -> Grant {
-        if self.logon > LAST_SYSTEM_LOGON { Grant::Logon(self.logon) } else { Grant::Administrators }
+    /// Whether this is a person, who can have drive letters of their own.
+    pub fn is_person(&self) -> bool {
+        self.logon > LAST_SYSTEM_LOGON
+    }
+
+    /// The sign-ins that a drive of theirs is for. The first is that of their desktop.
+    pub fn seats(&self) -> io::Result<Vec<Seat>> {
+        let seat = |t: &OwnedHandle| Ok(Seat { logon: logon_of(t.as_raw_handle())?, token: t.try_clone()? });
+        self.desktop.iter().chain([&self.token]).map(seat).collect()
+    }
+
+    pub fn binary_sid(&self) -> io::Result<Vec<u8>> {
+        // SAFETY: the SID of a token is valid, and as long as Windows says.
+        with_sid(self.token.as_raw_handle(), TokenUser, |sid| unsafe {
+            Ok(std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize).to_vec())
+        })
+    }
+
+    /// Whose desktop this program is on, if it is somebody else's: that of a person who typed in
+    /// an administrator's password. Only the service can find out.
+    pub fn on_foreign_desktop(&self) -> bool {
+        session_token(self.session).is_ok_and(|t| {
+            // SAFETY: the SID of a token is valid.
+            with_sid(t.as_raw_handle(), TokenUser, |sid| unsafe { sid_text(sid) }).is_ok_and(|user| user != self.user)
+        })
     }
 
     /// Runs `f` with this caller's rights and nothing else.
@@ -223,6 +244,66 @@ impl Caller {
     pub fn check_automatic(&self, path: &Path) -> Result<(), String> {
         let file = self.open(path, For::Checking)?;
         only_admins_change(&file, path, Some(&self.user))
+    }
+}
+
+/// One sign-in of a person, with drive letters of its own.
+pub struct Seat {
+    token: OwnedHandle,
+    pub logon: u64,
+}
+
+impl Seat {
+    /// Runs `f` as that sign-in and nothing else.
+    pub fn act<T>(&self, f: impl FnOnce() -> T) -> io::Result<T> {
+        act_as(&self.token, f)
+    }
+
+    /// Everybody who is signed in to this PC: their SID, and their sign-ins with letters of
+    /// their own. Only the service can ask that.
+    pub fn signed_in() -> Vec<(String, Vec<Seat>)> {
+        let (mut list, mut n) = (null_mut(), 0);
+        // SAFETY: on success `list` has `n` entries. It is freed once.
+        let ids: Vec<u32> = unsafe {
+            if WTSEnumerateSessionsW(null_mut(), 0, 1, &mut list, &mut n) == 0 {
+                return vec![];
+            }
+            let ids = std::slice::from_raw_parts(list, n as usize).iter().map(|s| s.SessionId).collect();
+            WTSFreeMemory(list.cast());
+            ids
+        };
+        let person = |id| -> io::Result<(String, Vec<Seat>)> {
+            let token = session_token(id)?;
+            let h = token.as_raw_handle();
+            // SAFETY: the SID of a token is valid.
+            let user = with_sid(h, TokenUser, |sid| unsafe { sid_text(sid) })?;
+            let linked = info::<TokenLink>(h, TokenLinkedToken).ok();
+            // SAFETY: the query handed over ownership of this handle.
+            let linked = linked.map(|l| unsafe { OwnedHandle::from_raw_handle(l.0) });
+            let seat = |t: &OwnedHandle| Ok(Seat { logon: logon_of(t.as_raw_handle())?, token: to_act_with(t)? });
+            Ok((user, [Some(token), linked].iter().flatten().map(seat).collect::<io::Result<_>>()?))
+        };
+        ids.into_iter().filter_map(|id| person(id).ok()).collect()
+    }
+}
+
+/// The token of whoever is signed in to a Windows session.
+fn session_token(session: u32) -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // SAFETY: an out-pointer that receives an owned handle.
+    match unsafe { WTSQueryUserToken(session, &mut token) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(unsafe { OwnedHandle::from_raw_handle(token) }),
+    }
+}
+
+/// A copy of a token that a thread can take on.
+fn to_act_with(token: &OwnedHandle) -> io::Result<OwnedHandle> {
+    let mut own = null_mut();
+    // SAFETY: a valid token, and an out-pointer that receives an owned handle.
+    match unsafe { DuplicateToken(token.as_raw_handle(), SecurityImpersonation, &mut own) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(unsafe { OwnedHandle::from_raw_handle(own) }),
     }
 }
 
@@ -372,9 +453,6 @@ fn real_file(file: &File) -> Result<(), String> {
     let real = final_path(file, VOLUME_NAME_GUID);
     let volume = real.strip_prefix(r"\\?\").and_then(|r| r.split_once('\\')).map(|(volume, _)| volume);
     let volume = volume.filter(|v| v.starts_with("Volume{")).ok_or(REFUSED)?;
-    if volume.eq_ignore_ascii_case(VOLUME) {
-        return Err("this image is on a NixMount drive. Copy it to another disk first".into());
-    }
     let root = crate::wide(&format!(r"\\?\{volume}\"));
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;

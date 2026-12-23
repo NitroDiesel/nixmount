@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
+use windows_sys::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    RegisterDeviceNotificationW, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+    RegisterDeviceNotificationW, WTS_SESSION_LOGOFF, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
 };
 
 pub const NAME: &str = "NixMount";
@@ -54,7 +55,7 @@ fn set_state(state: u32, accept: u32, exit: u32) {
     unsafe { SetServiceStatus(h as SERVICE_STATUS_HANDLE, &st) };
 }
 
-unsafe extern "system" fn control(code: u32, ty: u32, _data: *mut std::ffi::c_void, _ctx: *mut std::ffi::c_void) -> u32 {
+unsafe extern "system" fn control(code: u32, ty: u32, data: *mut std::ffi::c_void, _ctx: *mut std::ffi::c_void) -> u32 {
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_PRESHUTDOWN | SERVICE_CONTROL_SHUTDOWN => {
             if let Some(stop) = STOP.get() { let _ = stop.send(NO_ERROR); }
@@ -71,6 +72,14 @@ unsafe extern "system" fn control(code: u32, ty: u32, _data: *mut std::ffi::c_vo
                 PBT_APMSUSPEND => before_sleep(),
                 PBT_APMRESUMEAUTOMATIC => after_sleep(),
                 _ => {}
+            }
+            NO_ERROR
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            if ty == WTS_SESSION_LOGOFF && !data.is_null() {
+                // SAFETY: Windows passes this structure with this event.
+                let session = unsafe { (*data.cast::<WTSSESSION_NOTIFICATION>()).dwSessionId };
+                std::thread::spawn(move || if let Some(s) = STATE.get() { s.mounts.signed_out(session) });
             }
             NO_ERROR
         }
@@ -149,11 +158,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let mounts = Arc::new(Mounts::default());
     let _ = STATE.set(State { mounts: mounts.clone(), ..State::default() });
     watch_devices(h);
-    set_state(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_POWEREVENT, NO_ERROR);
+    set_state(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_POWEREVENT | SERVICE_ACCEPT_SESSIONCHANGE, NO_ERROR);
     // Scanning disks can take a while, and the service manager shouldn't wait for it.
     std::thread::spawn(move || {
         // A service that was killed can have left the letter of a drive that no longer works.
-        let _ = crate::drive::ready();
+        mounts.drives.clear();
         automount(&mounts);
     });
     std::thread::spawn(move || serve(stop));
@@ -191,8 +200,8 @@ fn dismissed() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
 /// Mounts remembered volumes that are present. Returns false if one isn't there yet or
 /// wouldn't mount, which is worth another look once the disk has settled.
 ///
-/// They come back as read-only views and never through the driver: the right to write there
-/// belongs to one sign-in, and nobody has signed in yet.
+/// They come back as read-only views that everybody sees. A drive belongs to one sign-in, and
+/// nobody has signed in yet.
 fn automount(mounts: &Arc<Mounts>) -> bool {
     // Overlapping device events must not mount one volume twice.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -258,7 +267,7 @@ fn handle(who: &Caller, r: Request) -> Response {
             Response::Status {
                 mounts: s.mounts.status(who),
                 host_available: crate::host::available(),
-                driver: s.mounts.driver(),
+                drives: s.mounts.drives.supported,
                 automount_uuids: autos.into_iter()
                     .filter(|a| a.mount.check_host(false).is_ok())
                     .map(|a| a.uuid).collect(),
@@ -466,7 +475,7 @@ pub fn run() -> Result<(), String> {
 pub fn run_foreground() -> Result<(), String> {
     let server = ipc::Server::open().map_err(|e| format!("could not take the service's place, is it running? {e}"))?;
     let mounts = Arc::new(Mounts::default());
-    let _ = crate::drive::ready();
+    mounts.drives.clear();
     let _ = STATE.set(State { mounts: mounts.clone(), ..State::default() });
     automount(&mounts);
     server.run(handle)
@@ -596,7 +605,7 @@ fn stop_within(
 }
 
 /// Stops the service and waits for its process to exit, which commits and detaches every
-/// mount and lets go of the program file and the driver's DLL. An error means that it may
+/// mount and lets go of the program file. An error means that it may
 /// still be running, and nothing it uses may be replaced.
 fn stop_and_wait(svc: &ScHandle) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};

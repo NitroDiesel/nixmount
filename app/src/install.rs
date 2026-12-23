@@ -277,10 +277,11 @@ fn patiently(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> 
     f()
 }
 
-/// Remove this package. Leave separately installed drivers alone.
+/// Removes everything that installing and using NixMount left on this PC.
 pub fn uninstall() -> Result<(), String> {
     let dir = program_dir();
     service::unregister()?;
+    crate::drive::release_ports();
     config::remove();
     let _ = std::fs::remove_file(start_menu_link());
     // Last, so that an uninstall that failed before this can be run again from Settings.

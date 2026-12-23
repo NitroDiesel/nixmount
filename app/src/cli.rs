@@ -16,11 +16,10 @@ NixMount: mount ext2/3/4 and Btrfs volumes on Windows.
 
 Usage:
   nixmount                        Open the interface
-  nixmount driver status          Query the independent driver without mounting
   nixmount list                   List Linux volumes and what is mounted
   nixmount info <target>          Show a volume's details and write eligibility
   nixmount mount <target> [X:]    Mount through the service, read-only
-      --rw                        Let you write to it. Needs the NixMount driver
+      --rw                        Let you write to it. Needs Windows 11 24H2 or later
       --foreground                Mount in this process until Enter
       --show-dotfiles             Don't mark dotfiles hidden
   nixmount import <target> <local-file> </new/path> --rw --uuid <UUID>
@@ -43,8 +42,9 @@ A volume on several disks is 1:3+2:1, as in the list. Disks need administrator r
 Encrypted (LUKS) volumes ask for their passphrase in a window, or take the first line of piped input.";
 
 const HOST_HELP: &str = "\
-While the NixMount driver runs, image files and partitions get a real drive, which can be writable. It
-serves one at a time. Everything else gets a read-only view. Encrypted volumes can be browsed and exported.";
+On Windows 11 24H2 or later, volumes get a drive letter for the account that mounts them, which can be
+writable. Automatic mounts and older Windows get a read-only view. Encrypted volumes can be browsed and
+exported. To write on older Windows, use NixMount 0.2.4.";
 
 fn parse_target(s: &str) -> Target {
     let on_disk = |s: &str| s.split_once(':').and_then(|(d, p)| Some((d.parse().ok()?, p.parse().ok()?)));
@@ -389,7 +389,6 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 return Err("administrator rights are needed".into());
             }
         }
-        "driver" if args.as_slice() == ["status"] => crate::driver::status()?,
         "list" => {
             let vols = match ipc::call(&Request::Scan) {
                 Ok(Response::Volumes(v)) => v,
@@ -445,14 +444,14 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 uid,
                 gid,
             };
-            // The service knows whether the driver runs, which is what can write.
+            // The service knows whether this Windows can have a drive that is written to.
             if fg { req.check_host(false)?; }
             if volumes::luks_header(&req.target).is_some() { MountRequest { write: false, ..req.clone() }.check_host(true)?; }
             let key = if crate::host::SUPPORTS_ENCRYPTED { key_for(&req.target, &name)? } else { None };
             if fg {
                 return foreground(req, key);
             }
-            let what = |m: &crate::mounts::MountStatus| match (m.driver, m.read_only) {
+            let what = |m: &crate::mounts::MountStatus| match (m.drive, m.read_only) {
                 (true, true) => "a read-only drive",
                 (true, false) => "a drive you can write to",
                 (false, _) => "a read-only view",

@@ -74,8 +74,9 @@ pub fn release(first: u16, count: u16) -> io::Result<()> {
 pub enum Port {
     /// Wherever Windows likes. For tests: once the server is gone, anyone can take the port.
     Any,
-    /// One of the `count` ports from `first` on that [`reserve`] kept.
-    Reserved { first: u16, count: u16 },
+    /// One of the `count` ports from `first` on that [`reserve`] kept. The one at `prefer` is
+    /// tried first.
+    Reserved { first: u16, count: u16, prefer: u16 },
 }
 
 /// Listens on 127.0.0.1. No other program can take the same address and port, whatever options
@@ -83,10 +84,10 @@ pub enum Port {
 pub fn listen(port: Port) -> io::Result<TcpListener> {
     match port {
         Port::Any => listen_on(0, None),
-        Port::Reserved { first, count } => {
+        Port::Reserved { first, count, prefer } => {
             let token = token(first, count)?;
             let mut none = Err(io::ErrorKind::InvalidInput.into());
-            for port in (0..count).map(|n| first + n) {
+            for port in (0..count).map(|n| first + (prefer % count + n) % count) {
                 none = listen_on(port, Some(token));
                 if none.is_ok() {
                     break;
@@ -197,10 +198,10 @@ pub fn serve(listener: &TcpListener, port: u16, peers: Peers, door: &Arc<Door>) 
     }
 }
 
-/// Wakes the thread that waits for connections.
-pub fn knock(port: u16) {
+/// Wakes the thread that waits for connections. False if that didn't work.
+pub fn knock(port: u16) -> bool {
     let at = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-    let _ = TcpStream::connect_timeout(&at, Duration::from_secs(1));
+    TcpStream::connect_timeout(&at, Duration::from_secs(1)).is_ok()
 }
 
 /// Tries to take a port that is in use, as another program would. True if that works.

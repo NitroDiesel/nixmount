@@ -20,8 +20,8 @@ pub const CHANGED: &str = "Something else wrote to the disk while it was mounted
 const JITTER: u64 = 200;
 /// How old a comparison may get before the next write, in milliseconds.
 const OFTEN: u64 = 1000;
-/// How long writing waits for the PC to fall asleep, in milliseconds. The driver gives up on an
-/// answer after 30 seconds.
+/// How long writing waits for the PC to fall asleep, in milliseconds. Windows' SMB client
+/// gives up on an answer after 60 seconds.
 const HOLD: u64 = 10_000;
 
 /// Milliseconds that this PC has been awake since Windows started.

@@ -7,9 +7,9 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-nixmount-protocol = { path = "../crates/drive-protocol" }
 nixmount-image = { path = "../crates/image" }
 nixmount-drive = { path = "../crates/drive" }
+nixmount-share = { path = "../crates/share" }
 fscore = { path = "../crates/fscore" }
 ext4 = { path = "../crates/ext4" }
 btrfs = { path = "../crates/btrfs" }
@@ -40,6 +40,7 @@ features = [
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",

@@ -2,7 +2,7 @@
 //! a named pipe that only people signed in to this PC can open. The service looks at who sent
 //! each request before it does anything, see `service::handle`.
 use crate::caller::Caller;
-use crate::mounts::{DriverState, MountRequest, MountStatus, Notice};
+use crate::mounts::{MountRequest, MountStatus, Notice};
 use crate::volumes::{Target, Volume};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -152,7 +152,9 @@ pub enum Response {
     Status {
         mounts: Vec<MountStatus>,
         host_available: bool,
-        driver: DriverState,
+        /// Whether this Windows can give a volume a drive letter that can be written to.
+        #[serde(default)]
+        drives: bool,
         automount_uuids: Vec<String>,
         /// Drives of the caller that went away on their own, oldest first.
         notices: Vec<Notice>,
@@ -369,7 +371,7 @@ pub fn describe(target: &Target, ask: &dyn Fn(&Request) -> std::io::Result<Respo
 /// Sends one request to the service, once sure of who is answering. A refusal comes back as
 /// an error response, so what people see is the reason and not a missing service.
 pub fn call(req: &Request) -> std::io::Result<Response> {
-    // The service opens these images, and looks for free letters, as whoever asks.
+    // The service opens these images, and makes drive letters, as whoever asks.
     let lend = matches!(req, Request::Mount { .. } | Request::SetAutomount { .. } | Request::Scan);
     let p = connect(PIPE, lend)?;
     if let Err(e) = check_server(&p, matches!(req, Request::Mount { key: Some(_), .. })) {
