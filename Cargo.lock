@@ -497,6 +497,20 @@ name = "nixmount-protocol"
 version = "0.3.0"
 
 [[package]]
+name = "nixmount-share"
+version = "0.3.0"
+dependencies = [
+ "btrfs",
+ "ext4",
+ "flate2",
+ "fscore",
+ "nixmount-drive",
+ "nixmount-image",
+ "nixmount-protocol",
+ "windows-sys",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

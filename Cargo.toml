@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["driver"]
-members = ["crates/fscore", "crates/ext4", "crates/btrfs", "crates/luks", "crates/image", "crates/drive-protocol", "crates/drive", "app"]
+members = ["crates/fscore", "crates/ext4", "crates/btrfs", "crates/luks", "crates/image", "crates/drive-protocol", "crates/drive", "crates/share", "app"]
 
 [workspace.package]
 version = "0.3.0"

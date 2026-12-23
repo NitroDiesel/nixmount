@@ -41,10 +41,10 @@ impl Session {
         &self,
         dir: &Open,
         ino: Ino,
-        r: &Request<'_>,
+        args: &ListArgs,
+        wanted: &[u8],
         out: &mut [u8],
     ) -> Result<usize> {
-        let args = ListArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
         let (id_at, name_at) = layout(args.class).ok_or(Fail::Status(Status::Unsupported))?;
         if self.fs.stat(ino)?.kind != FileKind::Dir {
             return refuse(Status::NotDir);
@@ -59,7 +59,7 @@ impl Session {
                 ..Scan::default()
             };
         }
-        let pattern = match (&scan.pattern, r.data) {
+        let pattern = match (&scan.pattern, wanted) {
             (Some(pattern), _) => pattern.clone(),
             (None, []) => vec![u16::from(b'*')],
             (None, data) => units(data),

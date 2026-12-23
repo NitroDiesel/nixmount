@@ -1,0 +1,25 @@
+[package]
+name = "nixmount-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Serves a volume to Windows' own SMB client on this PC"
+
+[dependencies]
+nixmount-protocol = { path = "../drive-protocol" }
+nixmount-drive = { path = "../drive" }
+fscore = { path = "../fscore" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_WNet", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_System_Threading"] }
+
+[dev-dependencies]
+fscore = { path = "../fscore", features = ["testkit"] }
+ext4 = { path = "../ext4" }
+btrfs = { path = "../btrfs" }
+nixmount-image = { path = "../image" }
+flate2 = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_RemoteDesktop"] }

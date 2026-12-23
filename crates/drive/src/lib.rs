@@ -3,6 +3,7 @@
 //! binding accepts write frames. The driver checks each handle's access rights.
 //! Everything about names, sharing and pending deletions is decided here.
 #![deny(unsafe_code)]
+pub mod direct;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod host;
@@ -463,7 +464,10 @@ impl Session {
                 Ok((0, 0))
             }
             Op::Flush => self.sync().map(|()| (0, 0)),
-            Op::List => self.list(open, ino, r, out).map(|n| (0, n)),
+            Op::List => {
+                let args = ListArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
+                self.list(open, ino, &args, r.data, out).map(|n| (0, n))
+            }
             Op::Info => {
                 let mut info = self.info(ino)?;
                 info.deleting = state.pending.contains_key(&open.link());

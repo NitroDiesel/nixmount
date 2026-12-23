@@ -1,0 +1,250 @@
+//! Gives a volume a drive letter without a driver of our own: a server for Windows' built-in SMB
+//! client, on this PC only. It speaks just what that client needs. That is SMB 3.1.1, with every
+//! message signed and the login left to Windows. Anything optional is refused.
+//!
+//! The port is open to every program on the PC, so nothing before the login is trusted, see
+//! [`wire`] and the limits in [`conn`]. After it, a share serves only the user and the logon
+//! sessions it was made for.
+#![cfg(windows)]
+#![deny(unsafe_code)]
+mod conn;
+mod crypto;
+mod files;
+mod locks;
+mod login;
+pub mod map;
+mod net;
+mod notify;
+mod status;
+mod wire;
+
+use conn::Conn;
+use nixmount_drive::Session;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+pub use login::Who;
+pub use net::{listen, listener, release, reserve, reserved, Peers, Port};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a share shows.
+pub struct Volume {
+    pub session: Session,
+    pub label: String,
+    /// The name of the filesystem.
+    pub kind: String,
+    pub serial: u32,
+}
+
+/// What went through a share.
+#[derive(Default)]
+pub struct Counts {
+    pub reads: AtomicU64,
+    pub read_bytes: AtomicU64,
+    pub writes: AtomicU64,
+    pub written_bytes: AtomicU64,
+}
+
+impl Counts {
+    fn read(&self, n: usize) {
+        self.reads.fetch_add(1, SeqCst);
+        self.read_bytes.fetch_add(n as u64, SeqCst);
+    }
+
+    fn wrote(&self, n: usize) {
+        self.writes.fetch_add(1, SeqCst);
+        self.written_bytes.fetch_add(n as u64, SeqCst);
+    }
+}
+
+/// One volume as a network folder.
+pub struct Share {
+    name: String,
+    /// The logon sessions that may use it. Their user is the server's.
+    logons: Vec<u64>,
+    /// Gone once the share has ended. Every request holds this while it works on the volume.
+    volume: RwLock<Option<Volume>>,
+    locks: locks::Locks,
+    watches: notify::Watches,
+    pub counts: Arc<Counts>,
+}
+
+impl Share {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Runs a request on the volume. Never call this from within itself: a share that is ending
+    /// lets no new request in, and that would wait for the outer one.
+    fn with<T>(&self, f: impl FnOnce(&Volume) -> Result<T, u32>) -> Result<T, u32> {
+        match &*self.volume.read().unwrap_or_else(|e| e.into_inner()) {
+            Some(v) => f(v),
+            None => Err(status::NETWORK_NAME_DELETED),
+        }
+    }
+
+    /// Open files and folders. Zero once the share has ended.
+    pub fn handles(&self) -> usize {
+        self.with(|v| Ok(v.session.direct().handles())).unwrap_or(0)
+    }
+
+    /// Commits changes that nobody has flushed. Call once a second. False once the volume can't
+    /// be written any more, and the share should end.
+    pub fn tick(&self) -> bool {
+        self.with(|v| {
+            v.session.tick();
+            Ok(!v.session.failed())
+        })
+        .unwrap_or(true)
+    }
+}
+
+/// A server for one user.
+pub struct Server {
+    door: Arc<Door>,
+    port: u16,
+}
+
+/// What all connections share.
+struct Door {
+    user: Vec<u8>,
+    doorman: login::Doorman,
+    guid: [u8; 16],
+    shares: Mutex<Vec<Arc<Share>>>,
+    closed: AtomicBool,
+    /// Connections and when they were made.
+    conns: Mutex<Vec<(Weak<Conn>, Instant)>>,
+}
+
+/// Connections at a time. Windows' client needs one, and for a moment a second one.
+const MAX_CONNECTIONS: usize = 64;
+/// Of those, how many may not have logged in yet. The oldest makes room for a new one.
+const MAX_STRANGERS: usize = 16;
+/// How long a login may take. Windows asks a domain controller in some networks.
+const LOGIN_TIME: Duration = Duration::from_secs(30);
+
+impl Door {
+    fn admit(&self, conn: &Arc<Conn>) -> bool {
+        let mut all = lock(&self.conns);
+        all.retain(|(c, _)| c.strong_count() > 0);
+        if self.closed.load(SeqCst) || all.len() >= MAX_CONNECTIONS {
+            return false;
+        }
+        let mut strangers: Vec<_> = all.iter().filter_map(|(c, _)| c.upgrade()).filter(|c| !c.known()).collect();
+        if strangers.len() >= MAX_STRANGERS {
+            strangers.remove(0).hang_up();
+        }
+        all.push((Arc::downgrade(conn), Instant::now()));
+        true
+    }
+
+    /// Ends logins that take too long.
+    fn sweep(&self) {
+        let late = |(c, at): &(Weak<Conn>, Instant)| c.upgrade().filter(|c| at.elapsed() > LOGIN_TIME && !c.known());
+        let late: Vec<_> = lock(&self.conns).iter().filter_map(late).collect();
+        late.iter().for_each(|c| c.hang_up());
+    }
+
+    /// Whether any share is for this caller.
+    fn knows(&self, who: &Who) -> bool {
+        who.user == self.user && lock(&self.shares).iter().any(|s| s.logons.contains(&who.logon))
+    }
+
+    fn share(&self, name: &str, who: &Who) -> Option<Arc<Share>> {
+        let wanted = |s: &&Arc<Share>| s.name.to_lowercase() == name.to_lowercase();
+        let found = lock(&self.shares).iter().find(wanted).cloned();
+        found.filter(|s| who.user == self.user && s.logons.contains(&who.logon))
+    }
+}
+
+impl Server {
+    /// Serves `user`, given as a binary SID, on a port of 127.0.0.1.
+    pub fn start(user: Vec<u8>, at: Port, peers: Peers) -> io::Result<Server> {
+        let listener = net::listen(at)?;
+        let port = listener.local_addr()?.port();
+        let door = Arc::new(Door {
+            user,
+            doorman: login::Doorman::new()?,
+            guid: crypto::random(),
+            shares: Mutex::default(),
+            closed: AtomicBool::new(false),
+            conns: Mutex::default(),
+        });
+        let inner = door.clone();
+        std::thread::Builder::new().name("share-door".into()).spawn(move || net::serve(&listener, port, peers, &inner))?;
+        let weak = Arc::downgrade(&door);
+        std::thread::Builder::new().name("share-sweep".into()).spawn(move || {
+            while let Some(door) = weak.upgrade().filter(|d| !d.closed.load(SeqCst)) {
+                door.sweep();
+                drop(door);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        })?;
+        Ok(Server { door, port })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Serves a volume as `\\127.0.0.1\name` to these logon sessions. The volume comes back if
+    /// there is already a share with this name.
+    pub fn add(&self, name: &str, logons: Vec<u64>, volume: Volume) -> Result<Arc<Share>, Box<Volume>> {
+        let mut shares = lock(&self.door.shares);
+        if shares.iter().any(|s| s.name.to_lowercase() == name.to_lowercase()) {
+            return Err(Box::new(volume));
+        }
+        let share = Arc::new(Share {
+            name: name.into(),
+            logons,
+            volume: RwLock::new(Some(volume)),
+            locks: locks::Locks::default(),
+            watches: notify::Watches::default(),
+            counts: Arc::default(),
+        });
+        shares.push(share.clone());
+        Ok(share)
+    }
+
+    /// Whether a name is still free.
+    pub fn free(&self, name: &str) -> bool {
+        !lock(&self.door.shares).iter().any(|s| s.name.to_lowercase() == name.to_lowercase())
+    }
+
+    /// Ends a share and gives its volume back, once the requests that are working on it are done.
+    /// Files that are still open there are closed. What programs do with them fails from now on.
+    pub fn remove(&self, share: &Arc<Share>) -> Option<Volume> {
+        lock(&self.door.shares).retain(|s| !Arc::ptr_eq(s, share));
+        share.locks.end();
+        share.watches.end();
+        let volume = share.volume.write().unwrap_or_else(|e| e.into_inner()).take()?;
+        volume.session.direct().close_all();
+        Some(volume)
+    }
+
+    /// How many shares there are.
+    pub fn shares(&self) -> usize {
+        lock(&self.door.shares).len()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.door.closed.store(true, SeqCst);
+        // The door waits for its next visitor.
+        net::knock(self.port);
+        for (c, _) in lock(&self.door.conns).iter() {
+            if let Some(c) = c.upgrade() {
+                c.hang_up();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
