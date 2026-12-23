@@ -24,13 +24,14 @@ installer was withdrawn; its source tag remains available.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|
-| Native (default) | Experimental read-only drive letters using Windows ProjFS. With the lab driver, writable ones for partitions and image files | Browse, export, verify images and import a new file offline |
+| Native (default) | On Windows 11 24H2 or later, drive letters for partitions and image files, writable if you allow it. Automatic mounts and older Windows get a read-only view | Browse, export, verify images and import a new file offline |
 | `nixmount-image` | None | Portable read-only image inspection, verification and export |
 
-**The native build contains no WinFsp driver or installer.** Its optional Explorer integration
-uses [Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system).
-Windows caches files on the system drive. Encrypted volumes stay in the browser to avoid
-caching decrypted files. See the [guide](docs/guide.md) for restrictions.
+**The native build contains no WinFsp driver or installer.** Only the read-only views need
+something else, the optional
+[Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system),
+which caches opened files on the system drive. Encrypted volumes don't get a letter. You can
+browse them in the window. See the [guide](docs/guide.md) for the restrictions.
 
 ### Development build for Windows x64
 Use a recent stable Rust toolchain and the Windows SDK to build the desktop program.
@@ -41,9 +42,9 @@ Use a recent stable Rust toolchain and the Windows SDK to build the desktop prog
 .\target\x86_64-pc-windows-msvc\release\nixmount-image.exe export backup.img /home/me/report.pdf report.pdf
 ```
 
-Run `target/x86_64-pc-windows-msvc/release/nixmount.exe` to browse without installing. For read-only drive letters
-enable Windows Projected File System and select **Install**. Installing over 0.2.4 replaces its service and removes access
-to writable mounts. Keep the older installation if you depend on those mounts.
+Run `target/x86_64-pc-windows-msvc/release/nixmount.exe` to browse without installing. For drive
+letters select **Install**. Installing over 0.2.4 replaces its service. Before Windows 11 24H2 that
+also removes writable drive letters, so keep the older installation there.
 
 ## How far to trust it
 

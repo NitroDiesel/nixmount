@@ -5,8 +5,8 @@ supported. Otherwise it mounts read-only and says why. NixMount never ignores a 
 write access.
 
 These tables describe the Rust engines. Drive letters omit symlinks and special files, and exclude LUKS.
-Those that can be written to are [in development](../driver/README.md), and also leave out volumes on several
-disks. A partition can be read-only for [other reasons](guide.md#before-you-write-to-a-disk).
+Writing through one needs Windows 11 24H2 or later. A volume on several disks is read-only there. A
+partition can be read-only for [other reasons](guide.md#before-you-write-to-a-disk).
 
 ## ext2, ext3, ext4
 
@@ -86,11 +86,11 @@ Replaced by something better:
 
 | Original | NixMount |
 |---|---|
-| Kernel drivers | Rust engines in user mode with optional read-only Windows ProjFS |
-| 54,000 lines of code page tables | UTF-8 in the projected view |
+| Kernel drivers | Rust engines in user mode, behind Windows' own network drives |
+| 54,000 lines of code page tables | UTF-8 names |
 | `Ext2Mgr`, `Ext2Srv`, `shellbtrfs.dll`, `mkbtrfs.exe` and two drivers | One executable |
 | Registry-based mount settings | Saved per volume by UUID |
-| Dead drive letter cleanup | Not needed: letters are removed with the mount |
+| Dead drive letter cleanup | Letters are removed with the mount, or when the service starts again after a crash |
 | Tray icon and manager autostart | Not needed: the service does this |
 
 Removed on purpose:

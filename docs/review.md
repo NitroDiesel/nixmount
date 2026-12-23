@@ -49,21 +49,43 @@ The optional [virtual disk test](../app/src/disk/vhd.rs) additionally exercised 
 partition locks, flushes and readback on two temporary Linux partitions. Neither
 test loaded the NixMount driver or reformatted physical media.
 
-Test the [driver](../driver/README.md) in an isolated Windows VM first. Once a writable
-drive letter works there, repeat the tests on the dedicated USB SSD with separate
-Btrfs and ext4 partitions. Check dismount, reconnect, interrupted writes and Linux
-readback before considering drives containing valuable data.
+Before considering drives containing valuable data, repeat the tests through a drive letter on a
+dedicated USB SSD with separate Btrfs and ext4 partitions, including interrupted writes and Linux
+readback. So far that was done on [virtual disks](#drives-through-windows-own-network-client) only.
+
+## Drives through Windows' own network client
+
+Checked on 2026-12-23 and 24 in an isolated Windows 11 VM, with ext4 and Btrfs on image
+files and on virtual disks with GPT and MBR partitions. The person at the desktop had no
+administrator rights unless a disk was mounted.
+
+| What | Result |
+|---|---|
+| Command Prompt, PowerShell, Explorer copy and move, replacing files as editors do, mapped files, running a program | Read back the same after mounting again. `e2fsck`, `btrfs check` and the Linux kernel found the same contents and no errors |
+| Volumes that mustn't be written: not closed by Linux, hibernated Linux, RAID, damaged, several disks, write-protected | Read-only drive that says why. LUKS, offline disks, partitions in use and wrong partition tables were refused |
+| Another person, the same person's other sign-in, SYSTEM | Couldn't reach the drive. A person without administrator rights couldn't take the ports, also after the service was killed |
+| Programs of the same person with fewer rights | App containers can't reach a drive. Low integrity doesn't stop a program from writing to one, [as with any network drive](security.md#limits-to-be-aware-of) |
+| Disk pulled out while writing | The letter went at once. All 1,050 or so files that had been flushed were intact, on Windows and after recovery by Linux |
+| Windows hibernating with a drive mounted | Writing went on afterwards. If Linux had written to the disk meanwhile, the letter went away and nothing more was written |
+| Shutting down with Fast Startup | The drive was unmounted with the sign-out. What Linux then wrote stayed as it was |
+| Signing out with open files | Unmounted within seconds, and what was flushed was there |
+| Service stopped or killed with open files | Programs got an error after 5 to 7 seconds. Flushed files were there |
+
+A 1,500 MB file copied in at 110 to 124 MB/s and out at 74 to 110 MB/s, where a copy within the VM's own
+disk ran at 127 MB/s. A folder with 1,000 files listed in 7 ms. Opening many small files is slower than
+on a local disk, about 3 to 5 ms each.
 
 ## Remaining risks and verification
 
-* **Native Explorer support is experimental.** In an isolated Windows 11 VM the
+* **Read-only views are experimental.** In an isolated Windows 11 VM the
   [integration suite](../ci/windows-native.ps1) mounted both fixtures, read projected
   files, rejected writes to an existing file and removed the letters and caches.
   Reinstallation restored a saved read-only mount. Broader application testing is still needed.
   A machine crash can leave unencrypted cached data on the system disk.
-* **There is no released writable Explorer provider yet.** Offline import creates a
-  new file. In-place saves, concurrent handles and file locking work only in the
-  [driver lab](../driver/README.md), on test images in a VM.
+* **Drives that can be written to are not released yet.** They have run in one VM on virtual disks. Office
+  programs, long use, real USB disks, PCs in a domain and PCs where NTLM is turned off by policy
+  are untested. Windows treats them as network drives, so programs that refuse those won't
+  work there.
 * **A successful local suite is insufficient for real-volume write confidence.**
   The [Linux jobs](../.github/workflows/ci.yml) exercise kernel-generated journals,
   compressed snapshots, parity layouts and independent filesystem checks. Run those
@@ -74,7 +96,7 @@ readback before considering drives containing valuable data.
   checked after remount. Ordinary ext4 data overwrites lack atomic content guarantees.
 * **Performance measurements are still needed.** Measure cold and warm folder opens,
   peak memory and foreground read latency during verification on the same images
-  before and after driver integration. Cache bounds and concurrency tests establish behavior. Throughput remains unmeasured.
+  through a drive letter. Cache bounds and concurrency tests establish behavior. Throughput was measured only [in a VM](#drives-through-windows-own-network-client).
 
 ## Local Windows checks
 

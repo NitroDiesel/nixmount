@@ -16,23 +16,12 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
 
 ## Hostile disks
 
-- **User-mode parsing.** The filesystem engines run in user mode, also for a drive served
-  through the [driver](../driver/README.md). That handles Windows I/O and validates protocol
-  messages. The desktop app never installs or loads it. Its kernel code is experimental and
-  should only run in a disposable VM.
-- **Parsing as SYSTEM.** Anyone signed in can have the service open an image of theirs while
-  the driver runs. A flaw in an engine would then be a flaw in a SYSTEM process. The next
-  three points are what stands against that.
-- **Lab writes.** The lab client accepts no caller-supplied device or image paths.
-  Its writable sources are copies of the two embedded fixtures, kept in memory
-  or in new files under `C:\NixMount-Lab`. The control device accepts only SYSTEM
-  and administrators. Signed-in users can read the lab drive. Writing takes elevation or
-  a [grant for one desktop logon](../driver/README.md#who-may-do-what), and never works
-  below medium integrity. Programs in an app container cannot even read it. File
-  permissions have no effect.
-  The guest marker guards against running a test by mistake. It does not prove
-  isolation or protect against another administrator. Use an offline VM with
-  no disk passthrough and no other clients.
+- **User-mode parsing.** The filesystem engines and the server that drives are read through run in
+  user mode. NixMount adds no kernel code. The [driver in this repository](../driver/README.md) is a
+  lab project that setup doesn't include and the app doesn't use.
+- **Parsing as SYSTEM.** Anyone signed in can have the service open an image of theirs. A flaw in
+  an engine would then be a flaw in a SYSTEM process. The next three points are what stands
+  against that.
 - **Memory safety.** The engines are `#![forbid(unsafe_code)]`. Out-of-bounds reads return zero
   or an error, and offsets and sizes from the disk are range-checked before use.
 - **Bounded work.** Tree walks, directory walks, journal scans, partition chains and decompression
@@ -43,7 +32,8 @@ unencrypted disk. Linux permissions aren't enforced on Windows.
   seconds to mount for writing. Such a mount can be cancelled. A single request to a mounted volume
   can't be, but it goes through at most 128 MiB of an ext4 folder. In a folder made to be slow,
   opening a file took up to 0.8 seconds and a search 6 seconds.
-- **Contained failure.** A panic is caught at the Windows provider callback boundary and fails that one request.
+- **Contained failure.** A panic in a view fails that one request. In a drive it ends the drive,
+  because what the engine remembers can't be relied on any more. Other drives go on.
 - **Checksums first.** Btrfs tree blocks are verified and structurally validated before any field
   is used.
 - **Symlinks stay inside.** Link targets are resolved against the volume root, as in a chroot.
@@ -68,7 +58,8 @@ The service runs as SYSTEM, so its boundaries matter:
   free between two clients.
 - **It comes back.** If the service crashes or ends with an error, Windows starts it again: twice
   after a second, and from the third time in a day after 30 seconds. The letter of a drive it was
-  serving stays until then, but the drive no longer works. An upgrade that is under way at that
+  serving stays until then, but the drive no longer works, and [nobody can take the service's
+  place](#drives). An upgrade that is under way at that
   moment stops it again.
 - **What they can ask.** The service looks at the sender of every request. Without administrator
   rights they can mount an unencrypted image file, and see, verify and unmount their own drives.
@@ -94,30 +85,24 @@ The service runs as SYSTEM, so its boundaries matter:
   asking anybody. The new one still has to have the UUID of the rule, which can be copied, and it
   only gets a read-only view. For an image that mounts automatically, use a disk that stays in
   the PC.
-- **Who can write.** The write grant names the one logon that asked, and no mount writes unless
-  the request says so. Everybody else can only read, see
-  [the driver's rules](../driver/README.md#who-may-do-what). A drive outlives a sign-out, but
-  the grant does not.
+- **Who gets a drive.** Only the person who mounted it, see [below](#drives). No mount writes
+  unless the request says so. A view can be read by everybody who is signed in.
 - **Nobody can tie it up.** One sign-in has at most 16 connections, a request has at most 64 KiB,
   and a client that stalls for 10 seconds is dropped. Messages are decoded with a schema, not
   parsed by hand. Whoever owns an image can make opening it take forever. So opening gives up
-  after 10 seconds, happens before the driver is claimed, and holds up no other request. A mount
+  after 10 seconds and holds up no other request. A mount
   that isn't finished is listed, and its owner or an administrator can cancel it. Stopping the
   service or Windows doesn't wait for it. Each mounted volume can be verified on its own, so one
-  person's pass doesn't block another's. The driver serves one drive, so a person who keeps one
-  mounted does keep others from mounting. An administrator can unmount it, even while files on it
-  are open. Its owner has to close them first.
+  person's pass doesn't block another's. Without administrator rights a person can have eight
+  drives, and eight people can have drives at a time. An administrator can unmount all of them, even
+  while files are open there. The owner has to close them first.
 - **A drive only gets a letter that is free for its owner.** A letter counts as taken if the person
   who asks has a network drive or a `subst` there, which the service itself can't see.
 - **Letters of absent disks are kept.** Windows remembers the letter of a disk that isn't connected
-  under `HKLM\SYSTEM\MountedDevices`. Giving that letter to a drive replaces the entry, and
-  unmounting removes it, so the disk comes back under another letter. Worse, a backup or another
-  privileged task that expects the disk there would find files that somebody else chose. NixMount
-  therefore never picks such a letter by itself, and refuses it to people without administrator
-  rights. An administrator can still ask for one by name, and Windows then forgets the disk's
-  letter. A letter that Windows doesn't remember is open to everyone, just as `subst` and network
-  drives are for a person's own programs. But a real drive is there for the whole PC. A privileged
-  task shouldn't trust files only because of their letter.
+  under `HKLM\SYSTEM\MountedDevices`. A backup or another task that expects the disk there would
+  find files that somebody else chose, and the disk would come back to a letter that is taken.
+  NixMount therefore never picks such a letter by itself, and refuses it to people without
+  administrator rights. An administrator can still ask for one by name.
 - It runs from `Program Files`, not from wherever it was downloaded, and its path is quoted. A
   service binary in a user-writable folder would be a privilege-escalation hole.
 - The settings decide what the service mounts, so they live in `settings` beside the installed
@@ -130,8 +115,6 @@ The service runs as SYSTEM, so its boundaries matter:
   earlier install locked it. A folder anyone else made is neither believed nor touched.
 - The native provider loads ProjectedFSLib from System32. Local projection caches are
   readable by signed-in users. Encrypted volumes cannot be projected.
-- The driver's control device accepts only SYSTEM and administrators. For everyone else the
-  service is the only way to it. The desktop installer never installs or starts the driver.
 - The window remembers added images in a list in the user's own profile. A window opened as
   administrator reads the same list, and treats what is on it as an untrusted image. It doesn't
   save the list, since writing with administrator rights into a folder that the user controls
@@ -139,11 +122,59 @@ The service runs as SYSTEM, so its boundaries matter:
 - If a commit crashes, the drive is taken down like one whose disk was unplugged, and its owner is
   told. A drive never stays up with changes that can no longer be saved.
 
+## Drives
+
+A drive is a network share that the service serves to Windows' own SMB client on the same PC. That
+needs a port, which every program on the PC can reach, so these are the rules for it.
+
+- **It never leaves this PC.** The service listens on `127.0.0.1` only, with one port for each
+  person who has drives. No firewall rule is involved. A person's port stays open until the service
+  stops, also when nothing is shared there.
+- **Only Windows itself is let in.** The client connects from the kernel. A connection whose other
+  end belongs to any program is closed before a byte of it is read.
+- **Nobody can stand in for the service.** Windows signs in to whatever answers at the port, so
+  an impostor could collect logins and hand out false files. With the first drive, NixMount has Windows
+  keep eight ports for administrators. Nobody else can listen there, also while the service is
+  stopped or has crashed. They are given back when NixMount is removed. The service also takes
+  its port exclusively, and before it connects a letter it checks that the process listening there is
+  its own. A leftover letter of a crashed service is removed when the service starts again.
+- **Windows decides who is calling.** Its own login package runs the exchange, and the service sees
+  neither password nor hash. It gets the caller's token, with the account and the sign-in they are
+  in. A share is only for the account and the sign-ins it was made for. SYSTEM, other administrators
+  and other people get the answer that they couldn't log in. That also holds for a login that somebody passes on
+  from elsewhere, because Windows makes a new sign-in for it.
+- **Every message is signed,** with a key that only this login has. Windows' defaults stay as they are:
+  signing is required, and logins as a guest are blocked. NixMount changes no setting of the SMB client.
+- **Little is read before the login.** Only two kinds of message are accepted, of at most 64 KiB. At
+  most 16 connections may be waiting to log in. The oldest makes room for a new one, and each has
+  30 seconds. Afterwards there are limits too: 64 connections, 32 logins and 8 attempts for each
+  connection, 64 open shares, 16,384 open files, 8 MiB of waiting requests and 1 MiB for each read or write.
+  Everything the client needn't use is refused. The code is safe Rust except for calls
+  into Windows, and is tested with cut-off, oversized and random messages.
+- **Windows keeps no copy.** The share forbids Offline Files, so nothing lands on the
+  system disk. The client is never given the right to cache file contents, so each read asks the
+  service, and a write reaches it before the program goes on. A flush only returns once the disk
+  has the data. Windows does remember names, sizes and times for some seconds. A program that maps a
+  file into memory has pages of it in memory while it is open.
+
+**Administrator rights are checked when a disk is mounted, not when it is used.** The request
+comes through the service's pipe, and Windows says whether its sender has those rights switched on. A
+person who agrees to use them has two sign-ins: one for programs with these rights and one for the
+desktop, where Explorer runs. The drive is given to both. So a program without the rights can read, and
+change if writing was allowed, the files of a disk that its user chose to mount. That is what the
+letter is for, and Windows treats its own disks the same way. It gets the files and never the disk
+itself: it can't mount, unmount by force, take snapshots or reach another partition. If somebody else
+typed an administrator's password on this desktop, only that administrator has the letter.
+
+A person who mounts an image without those rights gets it on the desktop only. Their programs with
+administrator rights don't see it, which also keeps files from an image that anybody could have
+made away from those programs.
+
 ## Encrypted volumes
 
 - The passphrase stays in the window or command that unlocks. It never reaches the service, is
   never saved, and NixMount wipes its copies once the key is derived.
-- Encrypted volumes stay outside the projected filesystem. Exporting a file creates
+- Encrypted volumes don't get a drive letter. Exporting a file creates
   a plaintext copy at the selected destination.
 - A key is checked against the volume's own digest before use, so a wrong one can't turn writes
   into garbage.
@@ -160,7 +191,6 @@ makes installers a classic target:
 
 - The executable is linked so that its imported DLLs load from `System32` only, never from next to
   the file. Tools it runs are found through the Windows system directory, not the search path.
-- The build checks the WDK package hash before extracting driver libraries.
 
 ## Data safety
 
@@ -207,9 +237,12 @@ again. Windows doesn't restart the service by itself there.
 
 ## Limits to be aware of
 
-- Volume-level permissions: every signed-in user can read a mounted volume, including an image
-  only its owner could read as a file. The window says so before mounting. See the
-  [guide](guide.md#permissions).
+- Volume-level permissions: every signed-in user can read a view, whatever Linux says about its files.
+  A drive is for one person, who can reach every file on it. See the [guide](guide.md#permissions).
+- **A program with low integrity can write to a drive that allows writing.** On a local disk
+  Windows would only let it read. This holds for every network drive: Windows sends the requests of
+  a sign-in through one login, and doesn't tell the server which program they come from. Such a program
+  still can't mount anything. Programs in an app container can't reach a drive at all.
 - `NixMount-Setup.exe` isn't code-signed, so Windows can't vouch for it. Check it against the
   published SHA-256 hash, or build it from source.
 - A hibernated Linux is found by what it leaves in a swap partition or swap file. One whose swap space is

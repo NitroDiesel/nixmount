@@ -6,38 +6,51 @@ Run the desktop program to browse and export files without installing. It starts
 administrator rights and shows image files. **Show disks as administrator** opens it again
 with the partitions of your disks. To mount drives, select **Install** or run
 `nixmount install`. Setup adds a Start menu shortcut and a service under `Program Files`.
-Service mounts persist after the window closes and are visible to other users on this PC.
 
-**Native** uses the optional [Windows Projected File System feature](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system)
-for read-only drive letters. Enable it in Windows Features and restart if Windows asks.
-No third-party driver is installed. Files opened through Explorer occupy local space under
-`Program Files\NixMount\view-*`. Unmount removes that cache. After a crash or failed
-cleanup, cached data may remain. Use Browse for sensitive data. Windows may show the free
-space and type of the underlying NTFS drive. Local changes never sync back to Linux.
+**Drive letters need Windows 11 24H2 or later.** Setup adds no driver and turns on no Windows
+feature. On older Windows you can browse, export and import files, and an administrator can
+mount read-only views. For a drive that you can write to there, use
+[NixMount 0.2.4](https://github.com/NitroDiesel/nixmount/releases/tag/v0.2.4).
 
-**The NixMount driver** gives partitions and image files a real drive, which can be writable. It is a
-[development driver](../driver/README.md) for a test VM. Setup never installs or starts it.
-
-**Upgrading from 0.2.4** replaces the service. Without the driver this version cannot
-provide writable drive letters. Saved write rules stay inactive. Setup leaves third-party drivers alone.
+**Upgrading from 0.2.4** replaces the service. Saved write rules stay inactive. Setup leaves
+third-party drivers alone.
 
 ## Two kinds of drive letters
 
-| | Real drive | Read-only view |
+| | Drive | Read-only view |
 |---|---|---|
-| Needs | The NixMount driver | Windows Projected File System |
-| For | A partition or an image file | Image files, partitions and volumes on several disks |
+| Needs | Windows 11 24H2 or later | The optional feature Windows Projected File System |
+| For | Partitions, image files and volumes on several disks | The same |
 | Who can mount | Administrators. Image files: anyone signed in who may open them | Administrators |
+| Who has the letter | Whoever mounted it, until they sign out | Everybody on this PC |
 | Writing | If you allow it | Never |
-| Copies files to your disk | No | Yes, those you open |
-| At once | One | Several |
+| Copies files to your disk | No | Yes, those that are opened |
 | Mount automatically | No | Yes |
 
-NixMount picks for you: a partition or image gets a real drive while the driver runs, and
-anything else gets a view. A partition that you only want to read also gets a view if the
-driver is busy with another volume. A view cannot write, and a real drive is needed to do so safely.
-Automatic mounts are always views, since the right to write belongs to one sign-in and
-nobody is signed in when Windows starts.
+NixMount picks for you. What you mount yourself becomes a drive if Windows can do it. An
+automatic mount is always a view, because a drive belongs to somebody who is signed in, and
+nobody is when Windows starts.
+
+**Explorer lists a drive under network locations,** for example as `Photos (\\127.0.0.1) (Z:)`.
+Windows' own support for network drives carries it, so programs treat it as a network drive.
+The files still never leave this PC: `127.0.0.1` is Windows' name for the PC itself. That
+support needs a network adapter that is turned on, connected or not.
+
+A few things are different from a disk in this PC:
+
+- There is no Recycle Bin. What you delete is gone.
+- Programs with administrator rights have the letter if an administrator mounted the drive with
+  those rights. If you mount an image without them, only your ordinary programs have it.
+- Another sign-in doesn't have it, such as somebody else's, a scheduled task that runs without
+  you or a service.
+- `\\127.0.0.1\Photos` leads to the drive too, but only as long as it is mounted.
+
+**A view** needs the
+[Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system).
+Enable it in Windows Features and restart if Windows asks. Opened files are kept under
+`Program Files\NixMount\view-*` until you unmount. After a crash or failed cleanup they may
+remain, so use Browse for sensitive data. Windows may show the free space and type of the
+underlying NTFS drive. What an administrator changes in a view never reaches Linux.
 
 If you don't choose a letter, NixMount takes a free one. It leaves out your network drives and the
 letters of disks that aren't connected now, see [why](security.md#the-service).
@@ -48,10 +61,14 @@ Linux volumes appear in the list automatically. Pick one, choose a drive letter 
 particular one, and select **Mount**. A green dot marks mounted volumes. **Open** shows the
 volume in Explorer.
 
-Choose **Unmount** before unplugging a disk. A view's cache is removed with it. A real
-drive is saved first, and stays if files on it are still open. An administrator can unmount it
+Choose **Unmount** before unplugging a disk. Changes are saved first, and the drive stays if files
+on it are still open. An administrator can unmount it
 anyway, in a window opened as administrator or with `nixmount unmount L: --force`. Programs then
-lose what they haven't saved.
+lose what they haven't saved. **Disconnect** in Explorer unmounts a drive too, but doesn't wait
+for the disk or tell you if saving fails.
+
+**Signing out unmounts your drives,** and so does shutting Windows down. They don't come back by
+themselves.
 
 To mount a disk image, select **Add image**. Images with a partition table work too.
 The image must be a file on a disk of this PC, and not a link or on a network share.
@@ -73,8 +90,7 @@ cancel them. On the command line, use `nixmount list` and `nixmount unmount`.
 
 Volumes encrypted with LUKS, which Linux installers use for full-disk encryption, show a lock in
 the list. Select one, type the passphrase you use when Linux starts, and select **Unlock**. It
-then opens in the browser. Encrypted drive letters are disabled to avoid a plaintext
-projection cache. **Lock** or close the window to forget the key.
+then opens in the browser. They don't get a drive letter. **Lock** or close the window to forget the key.
 
 Unlocking takes a few seconds: LUKS makes each passphrase guess deliberately slow. Select
 **Cancel** or press Escape to stop waiting and do something else. The
@@ -87,20 +103,19 @@ window of their own, or read the first line of piped input.
 
 ## Write to a drive
 
-With the driver running, turn on **Allow writing** before you select **Mount**. NixMount
+Turn on **Allow writing** before you select **Mount**. NixMount
 asks once more, and asks again for every later mount. For a disk you need administrator
 rights, and for an image permission to change the file. On the command line add `--rw` to
 `nixmount mount`.
 
 While a volume is mounted for writing, no other program can open it. The same goes for an
-image that is mounted for reading. Everybody signed in to this PC can read the drive. Only
-programs you started from this sign-in, and administrators, can write to it. If you sign out
-and in again, unmount it and mount it again to write.
+image that is mounted for reading.
 
 Changes are saved every few seconds, whenever a program flushes a file, and when you
 unmount. If the disk is unplugged or the service stops, the letter goes away and the window
 says why. Changes since the last save can then be missing, and the volume can be mounted
-again.
+again. If the service crashes, a program that uses the drive can wait about six seconds for an
+error. The letter goes away once Windows has started the service again.
 
 ### Before you write to a disk
 
@@ -124,7 +139,7 @@ shows that a Btrfs disk was pulled out of a running or sleeping Linux either.
 saved first. If Linux or another PC writes to the disk before Windows is back, the letter goes
 away and NixMount writes nothing more to it. Unmount first to avoid that.
 
-### Without the driver
+### Without a drive letter
 
 The desktop program can import one **new file** into an unmounted filesystem. Get the
 filesystem UUID with `nixmount info backup.img`. Supply that UUID and an existing parent
@@ -161,17 +176,15 @@ or an interrupted job.
 
 ## Permissions
 
-Drive letters expose files to other signed-in users. Linux owner and mode
-bits do not control access on Windows. The projection skips symlinks and special files.
-Names that map ambiguously to Windows names can prevent directory enumeration.
+Only you can use a drive that you mounted. A view is open to everybody who is signed in. Linux
+owner and mode bits do not control access on Windows. Symlinks and special files are left out.
+Names that map ambiguously to Windows names can prevent directory enumeration in a view.
 
 ## Command line
 
-Run `nixmount help` for all commands. These examples read a local image and query
-the development driver's status. Checking status never starts or installs a driver.
+Run `nixmount help` for all commands. These examples read a local image.
 
 ```powershell
-nixmount driver status
 nixmount info backup.img
 nixmount ls backup.img /home
 nixmount export backup.img /home/me/report.pdf report.pdf
@@ -186,7 +199,7 @@ Use a disk and partition number such as `1:3` for a physical partition, as in
 `ls` and `export` tell you its drive letter to use instead. Only one partition of an image can be
 mounted at a time, also automatically.
 
-A drive letter requires the service, and the driver or the optional Windows feature.
+A drive letter requires the service.
 `--foreground` gives a temporary view without the service.
 
 ## Troubleshooting
@@ -194,12 +207,21 @@ A drive letter requires the service, and the driver or the optional Windows feat
 **No volumes are listed.** Reading disks needs administrator rights: select **Show disks as
 administrator**. In Disk Management, check that Windows sees the disk.
 
-**"The NixMount driver isn't running."** On an ordinary PC this is expected, see
-[above](#two-kinds-of-drive-letters). You can browse the image, or mount a read-only view
-as administrator.
+**"Drive letters that can be written to need Windows 11 version 24H2 or later."** Use
+[NixMount 0.2.4](https://github.com/NitroDiesel/nixmount/releases/tag/v0.2.4) on this PC.
 
-**"The driver serves one drive at a time."** Another volume is mounted, perhaps by somebody
-else who uses this PC. It has to be unmounted first.
+**"Windows can't connect drives while this PC has no network adapter that is turned on."** Turn
+on Wi-Fi or another adapter in Windows' network settings. It needn't be connected to anything.
+
+**"Windows' own support for network drives doesn't answer."** Start the service named
+Workstation, and check that **Client for Microsoft Networks** is on for an adapter.
+
+**A program doesn't see the letter.** It may run as administrator while the drive was mounted
+without those rights, or as somebody else. See
+[Two kinds of drive letters](#two-kinds-of-drive-letters).
+
+**"You mounted this in another sign-in."** The letter belongs to a sign-in that is still open.
+Unmount the drive and mount it again to have it here.
 
 **"Windows keeps Z: for a disk that isn't connected now."** Choose another letter, or leave the
 choice to NixMount.
@@ -232,8 +254,8 @@ using the disk, such as a disk tool, a virtual machine or WSL. An image file giv
 message if something else has it open for writing, including NixMount itself under another
 drive letter.
 
-**Can I edit files on a mounted drive?** Only with the driver running, see
-[Write to a drive](#write-to-a-drive). Offline import can add a new file without it.
+**Can I edit files on a mounted drive?** Yes, on Windows 11 24H2 or later if you allow writing
+when you mount it, see [Write to a drive](#write-to-a-drive).
 
 **An encrypted volume won't unlock with the right passphrase.** If Linux unlocks it with a TPM
 or security key alone, it may have no passphrase at all. Add one in Linux with

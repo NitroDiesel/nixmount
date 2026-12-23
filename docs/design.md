@@ -3,26 +3,44 @@
 ## Why user mode
 
 The filesystem engines run in user mode. They use safe Rust and share the same traits
-on Windows and Linux. The desktop executable uses two hosts for drive letters.
+on Windows and Linux. The desktop executable has two ways to give a volume a drive letter.
 
-* The provider dynamically loads ProjectedFSLib from System32. Windows asks it
+* **A drive** is a network share for Windows' own SMB client, served by
+  [`crates/share`](../crates/share/src/lib.rs) inside the service. Windows brings the kernel
+  part, so NixMount needs no driver of its own, and any program can use the letter. The client can
+  reach a server at another port than 445 since Windows 11 24H2, which is why
+  that version is needed: port 445 belongs to Windows' own file sharing. The server speaks SMB
+  3.1.1 with signing, and only as much of it as that client uses.
+* **A view** uses the Windows Projected File System. The provider loads ProjectedFSLib from
+  System32. Windows asks it
   for sorted directory entries, placeholder metadata and aligned byte ranges. Each
   mount has a fresh local cache and a drive letter mapped with DefineDosDevice.
   Windows caches reads and has no general write-through contract here. NixMount
   refuses writable and encrypted projections before opening the volume. It removes
   the exact drive mapping and stops callbacks before removing the cache.
-* The [independent driver](../driver/README.md) builds separately. Its control
-  device owns a bounded queue. Only the lab build exposes a file namespace.
-  Its drive letter routes Windows requests to a user-mode worker. While it runs,
-  the service is that worker for image files and partitions. A writable session needs a
-  request for it, an image its owner may change or an administrator who asks for a disk, and
-  an engine that accepted a writable mount.
 
-An image or partition goes to the driver if it runs, and everything else to ProjFS. ProjFS
-keeps its place because it needs no driver and serves several volumes at once.
-Falling back from one to the other is never silent for writing: such a request fails
-without the driver. Mounts at startup stay with ProjFS, as a write grant names one
-desktop logon.
+What somebody mounts becomes a drive if Windows can do it. Automatic mounts are views, since a
+drive belongs to a sign-in and there is none when the service starts. On older Windows an
+administrator gets a view, and a request to write fails.
+
+### Drives
+
+The engine's files go through [`crates/drive`](../crates/drive/src/lib.rs), which decides about names,
+share modes, renames and pending deletions. The server turns SMB requests into calls to it.
+
+* **One server for each person, with its own port.** Windows' client shares one connection between
+  all users of a server name. A letter belongs to the sign-in of the thread that asks for
+  it, so the service acts as the person while it connects it.
+* **No oplocks and no leases.** The client then keeps no file contents, so nothing has to be called
+  back or flushed. Copying a large file runs at the speed of the disks in the lab. Each open
+  costs a few round trips, which shows with thousands of small files.
+* **Ending.** Unmounting waits up to three seconds for open files. Folders don't count, because
+  Explorer keeps those of a window open. Then the letter goes, the share ends and the volume is
+  committed and closed. If the disk is gone, the share ends first, so that no program waits for it.
+* **A letter that is connected again takes time** after the service was killed. Windows waits up to
+  about five seconds before it tries the port again.
+
+See [Security](security.md#drives) for who may use the port.
 
 ## Setup
 
@@ -39,15 +57,18 @@ crates/btrfs    Btrfs engine               #![forbid(unsafe_code)]
 crates/luks     LUKS1/LUKS2 unlocking and sector encryption   #![forbid(unsafe_code)]
 crates/image    Portable read-only tool and shared export logic
 crates/drive-protocol  Shared no_std request format
-crates/drive    User-mode drive session and file handles
-                  host.rs     Client of the driver's control device
-driver          Separate x64 kernel control device
+crates/drive    Drive session, file handles and names. Its host.rs is for the lab driver
+crates/share    SMB server for Windows' own client, on this PC only
+                  net.rs, login.rs, crypto.rs   The port, Windows' login and signatures
+                  wire.rs     Reads messages, and trusts none of them
+                  conn.rs, files.rs, locks.rs, notify.rs   Answers them
+                  map.rs      Connects and removes letters
+driver          Lab project: an x64 kernel driver. No part of the app
 app             The Windows executable:
                   projected.rs  Native read-only provider
                   import.rs   Offline creation of new files
-                  driver.rs   Driver status probe
                   service.rs  Owns the mounts, as a Windows service
-                  mounts.rs   The mounts and whose they are   drive.rs  Those through the driver
+                  mounts.rs   The mounts and whose they are   drive.rs  Drives
                   ipc.rs      Named-pipe protocol between the interface and the service
                   caller.rs   Who sent a request, and opening an image as them
                   disk.rs     Raw partition access and enumeration
@@ -58,8 +79,8 @@ app             The Windows executable:
                   cli.rs      The command line
 ```
 
-The Windows app, the kernel driver and the driver's client in `host.rs` use `unsafe` for
-OS calls. The rest of the drive dispatcher and its shared protocol contain none.
+The Windows app, the kernel driver, its client in `host.rs` and the first three files and `map.rs` of
+`crates/share` use `unsafe` for OS calls. The rest of the server and the drive session contain none.
 
 Engines know nothing about Windows. They see a `BlockDev` (read, write, flush) and expose a
 `Filesystem` keyed by inode. Everything else is built on those two traits, including the crash
@@ -163,8 +184,9 @@ independent judges. Each runs in CI on every push.
 | Planted damage | Scrub must find a damaged sector or tree block and name it, and rewrite it when a good copy exists, after which `btrfs check` finds every checksum in order |
 | Full volumes | Filling a volume must fail cleanly, and still pass `e2fsck` or `btrfs check` afterwards |
 | Native Windows | Read-only projections of two fixture images, source hashes, cleanup and offline import round-trip |
-| Windows imports | Linux checks both images with filesystem tools, mounts them read-only and verifies the imported file hash |
-| Driver | Compile and inspect the unsigned x64 binary. Round-trip service requests against both engines in memory |
+| Windows imports | Linux checks both images with filesystem tools, mounts them read-only and verifies the imported file hash. The same for the images that a drive wrote to |
+| Drives | On Windows Server 2025, both fixture images are written through a drive letter and read back. The server's parsers get cut-off, oversized and random messages, and a test client plays through logins, files, locks and lost disks |
+| Lab driver | Compile and inspect the unsigned x64 binary. Round-trip service requests against both engines in memory |
 | cryptsetup | LUKS volumes in five configurations made by `cryptsetup` and filled by the kernel are unlocked, read and edited here, then decrypted by Linux and checked as above. cryptsetup's own test images must decrypt to the checksums its test suite expects |
 
 Run the portable subset with `cargo test`. Tests needing the Linux tools skip themselves when

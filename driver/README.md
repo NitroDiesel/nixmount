@@ -6,9 +6,12 @@ translates Windows requests for it. Neither WinFsp nor WinBtrfs is involved.
 
 **Development only.** The normal driver creates a restricted control device and
 reports zero mount and write capabilities. The separate lab build adds a drive
-letter, for test images in an isolated VM. The [desktop app](../docs/guide.md#two-kinds-of-drive-letters)
-uses it for image files and partitions when it finds it running. The driver itself never opens a
-disk or a file. Both are excluded from installation and release, and the app never installs or starts them.
+letter, for test images in an isolated VM. The driver itself never opens a
+disk or a file.
+
+**The desktop app doesn't use it.** Since drives go through
+[Windows' own network client](../docs/design.md#drives), this stays as a lab project. What
+is said below about the app describes a version from before that change.
 
 ## Build and inspect
 
@@ -20,10 +23,6 @@ separate Rust static library and links `target/driver/NixMount.sys`. Inspect
 **unsigned** binary. Building it changes no service, boot option or trust store.
 With `-Lab` it builds `NixMountLab.sys` instead, and checks that only this variant
 contains the drive letter.
-
-`nixmount driver status` opens the control device for a synchronous read-only query.
-A missing, incompatible or inaccessible driver never enables a mount. The command
-does not load the driver.
 
 ## How it works
 
