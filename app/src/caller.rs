@@ -19,7 +19,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    LocalFree, RtlNtStatusToDosError, ERROR_BAD_IMPERSONATION_LEVEL, ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+    LocalFree, RtlNtStatusToDosError, ERROR_BAD_IMPERSONATION_LEVEL, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_WRITE, HANDLE,
     OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT};
@@ -27,12 +27,14 @@ use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
-use windows_sys::Win32::System::RemoteDesktop::{WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken};
+use windows_sys::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken};
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
     ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE, SECURITY_MANDATORY_MEDIUM_RID,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken, SetThreadToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, SetThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 /// Logons up to this number are Windows' own services and not people.
 const LAST_SYSTEM_LOGON: u64 = 0x3FF;
@@ -259,9 +261,52 @@ impl Seat {
         act_as(&self.token, f)
     }
 
-    /// Everybody who is signed in to this PC: their SID, and their sign-ins with letters of
-    /// their own. Only the service can ask that.
-    pub fn signed_in() -> Vec<(String, Vec<Seat>)> {
+    /// The sign-ins of these people, given by SID, in which a program runs. None stands for one
+    /// that can't be acted with. This finds those of desktops, and also that of somebody who typed
+    /// in their password on another person's. Without a program nobody can use its letters. Only
+    /// the service can see them all.
+    pub fn of(users: &[String]) -> io::Result<Vec<(String, Option<Seat>)>> {
+        let mut found: Vec<(String, Option<Seat>)> = vec![];
+        let mut unusable = vec![];
+        let mut add = |token: &OwnedHandle| -> io::Result<()> {
+            let h = token.as_raw_handle();
+            // SAFETY: the SID of a token is valid.
+            let user = with_sid(h, TokenUser, |sid| unsafe { sid_text(sid) })?;
+            let logon = logon_of(h)?;
+            if !users.contains(&user) || found.iter().any(|(_, s)| s.as_ref().is_some_and(|s| s.logon == logon)) {
+                return Ok(());
+            }
+            // A sandboxed program can't do all that its user can. Another one will.
+            // SAFETY: a valid token.
+            let sandboxed = info::<u32>(h, TokenIsAppContainer)? != 0 || unsafe { IsTokenRestricted(h) } != 0;
+            match to_act_with(token) {
+                Ok(token) if !sandboxed => found.push((user, Some(Seat { logon, token }))),
+                _ => unusable.push((user, logon)),
+            }
+            Ok(())
+        };
+        for token in desktops() {
+            for t in linked(&token).iter().chain([&token]) {
+                let _ = add(t);
+            }
+        }
+        let mut closed = vec![];
+        for (user, id) in programs()?.into_iter().filter(|(user, _)| users.contains(user)) {
+            match process_token(id).and_then(|t| add(&t)) {
+                Ok(()) => {}
+                // It has just ended.
+                Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {}
+                Err(_) => closed.push(user),
+            }
+        }
+        unusable.retain(|(_, logon)| !found.iter().any(|(_, s)| s.as_ref().is_some_and(|s| s.logon == *logon)));
+        found.extend(unusable.into_iter().map(|(user, _)| user).chain(closed).map(|user| (user, None)));
+        Ok(found)
+    }
+}
+
+/// The people at the desktops of this PC.
+fn desktops() -> Vec<OwnedHandle> {
         let (mut list, mut n) = (null_mut(), 0);
         // SAFETY: on success `list` has `n` entries. It is freed once.
         let ids: Vec<u32> = unsafe {
@@ -272,18 +317,44 @@ impl Seat {
             WTSFreeMemory(list.cast());
             ids
         };
-        let person = |id| -> io::Result<(String, Vec<Seat>)> {
-            let token = session_token(id)?;
-            let h = token.as_raw_handle();
-            // SAFETY: the SID of a token is valid.
-            let user = with_sid(h, TokenUser, |sid| unsafe { sid_text(sid) })?;
-            let linked = info::<TokenLink>(h, TokenLinkedToken).ok();
-            // SAFETY: the query handed over ownership of this handle.
-            let linked = linked.map(|l| unsafe { OwnedHandle::from_raw_handle(l.0) });
-            let seat = |t: &OwnedHandle| Ok(Seat { logon: logon_of(t.as_raw_handle())?, token: to_act_with(t)? });
-            Ok((user, [Some(token), linked].iter().flatten().map(seat).collect::<io::Result<_>>()?))
-        };
-        ids.into_iter().filter_map(|id| person(id).ok()).collect()
+        ids.into_iter().filter_map(|id| session_token(id).ok()).collect()
+}
+
+/// The other sign-in of somebody who may use administrator rights.
+fn linked(token: &OwnedHandle) -> Option<OwnedHandle> {
+    let l = info::<TokenLink>(token.as_raw_handle(), TokenLinkedToken).ok()?;
+    // SAFETY: the query handed over ownership of this handle.
+    Some(unsafe { OwnedHandle::from_raw_handle(l.0) })
+}
+
+/// Every program that runs: the SID of whose it is, and its number.
+fn programs() -> io::Result<Vec<(String, u32)>> {
+    let (mut list, mut n) = (null_mut(), 0);
+    // SAFETY: on success `list` has `n` entries with valid SIDs or none. It is freed once.
+    unsafe {
+        if WTSEnumerateProcessesW(null_mut(), 0, 1, &mut list, &mut n) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let all = std::slice::from_raw_parts(list, n as usize).iter().filter(|p| !p.pUserSid.is_null());
+        let all = all.filter_map(|p| Some((sid_text(p.pUserSid).ok()?, p.ProcessId))).collect();
+        WTSFreeMemory(list.cast());
+        Ok(all)
+    }
+}
+
+fn process_token(id: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: both calls hand over ownership of the handle they return.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = OwnedHandle::from_raw_handle(process);
+        let mut token = null_mut();
+        if OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(token))
     }
 }
 
@@ -557,7 +628,44 @@ unsafe fn sid_text(sid: PSID) -> io::Result<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use std::sync::{Mutex, MutexGuard};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// A drive letter that leads to a folder for as long as this lives. Tests that pick a free
+    /// letter would get in each other's way, so there is one of these at a time.
+    pub struct Letter {
+        pub letter: char,
+        _one: MutexGuard<'static, ()>,
+    }
+
+    impl Letter {
+        /// `pick` chooses it once no other test has one.
+        pub fn new(pick: impl FnOnce() -> char) -> Letter {
+            static ONE: Mutex<()> = Mutex::new(());
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let l = Letter { letter: pick(), _one: one };
+            let to = crate::wide(r"C:\Windows");
+            // SAFETY: NUL-terminated strings. The letter is removed again when this is dropped.
+            unsafe { assert_ne!(DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, l.name().as_ptr(), to.as_ptr()), 0) };
+            l
+        }
+
+        fn name(&self) -> Vec<u16> {
+            crate::wide(&format!("{}:", self.letter))
+        }
+    }
+
+    impl Drop for Letter {
+        fn drop(&mut self) {
+            // SAFETY: a NUL-terminated string.
+            unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION, self.name().as_ptr(), null()) };
+        }
+    }
+
+    /// A letter that is free for the account running the tests.
+    pub fn free() -> char {
+        ('D'..='Z').rev().find(|l| !me().has_letter(*l)).unwrap()
+    }
 
     /// The account running the tests, as if it had called.
     pub fn me() -> Caller {
@@ -691,14 +799,21 @@ pub mod tests {
     #[test]
     fn a_persons_own_letters_are_seen() {
         let who = me();
-        let Some(letter) = ('D'..='Z').rev().find(|l| !who.has_letter(*l)) else { return };
-        let (name, to) = (crate::wide(&format!("{letter}:")), crate::wide(r"C:\Windows"));
-        // SAFETY: NUL-terminated strings. The letter is removed again below.
-        unsafe { assert_ne!(DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, name.as_ptr(), to.as_ptr()), 0) };
-        let seen = who.has_letter(letter);
-        // SAFETY: as above.
-        unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION, name.as_ptr(), null()) };
+        let l = Letter::new(free);
+        let (letter, seen) = (l.letter, who.has_letter(l.letter));
+        drop(l);
         assert!(seen && !who.has_letter(letter));
         assert!(who.name().contains('\\'), "{}", who.name());
+    }
+
+    /// The one that these tests run in is found by its programs too, and only once.
+    #[test]
+    fn a_persons_sign_ins_are_found() {
+        let who = me();
+        let mine = logon_of(who.token.as_raw_handle()).unwrap();
+        let found = Seat::of(std::slice::from_ref(&who.user)).unwrap();
+        assert!(found.iter().all(|(user, _)| *user == who.user));
+        assert_eq!(found.iter().flat_map(|(_, s)| s).filter(|s| s.logon == mine).count(), 1);
+        assert!(Seat::of(&["S-1-5-21-1".into()]).unwrap().is_empty());
     }
 }

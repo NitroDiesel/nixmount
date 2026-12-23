@@ -29,6 +29,8 @@ use std::{
 pub use transport::Refusal;
 
 const MAX_HANDLES: usize = 65536;
+/// UTF-16 units in the paths of all of them.
+const MAX_PATHS: usize = 16 << 20;
 /// Directory entries remembered for case-insensitive lookups. A larger folder is gone through for
 /// each lookup instead.
 const MAX_FOLDED: usize = 500_000;
@@ -118,6 +120,8 @@ fn sharing(rights: u32) -> u8 {
 #[derive(Default)]
 struct State {
     handles: HashMap<u64, Open>,
+    /// How long their paths are together.
+    paths: usize,
     /// Live handles of each inode.
     live: HashMap<Ino, Vec<u64>>,
     /// Links to remove with the last live handle opened by each, and the inode
@@ -552,7 +556,9 @@ impl Session {
                 }
                 let result = self.cleanup(state, r.handle);
                 if r.op == Op::Close {
-                    let ino = state.handles.remove(&r.handle).and_then(|f| f.ino);
+                    let old = state.handles.remove(&r.handle);
+                    state.paths -= old.as_ref().map_or(0, |f| f.path.len());
+                    let ino = old.and_then(|f| f.ino);
                     if let Some((ino, (_, handles))) =
                         ino.and_then(|i| Some((i, state.nodes.get_mut(&i)?)))
                     {
@@ -651,7 +657,10 @@ impl Session {
     fn open(&self, state: &mut State, r: &Request<'_>) -> Result<(u64, u8, u64, FileInfo)> {
         let args = OpenArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
         let (base, mut dir) = state.get(r.handle)?;
-        if state.handles.len() >= MAX_HANDLES {
+        // A path is never longer than the name it was opened with, which is in bytes here.
+        if state.handles.len() >= MAX_HANDLES
+            || state.paths + base.path.len() + r.data.len() > MAX_PATHS
+        {
             return refuse(Status::NoSpace);
         }
         let mut path = units(r.data);
@@ -806,6 +815,7 @@ impl Session {
             live: true,
             scan: Mutex::default(),
         };
+        state.paths += open.path.len();
         state.handles.insert(handle, open);
         Ok((handle, result, node, info))
     }
@@ -965,16 +975,26 @@ impl Session {
                 replace = true;
             }
         }
+        path.push(SEPARATOR);
+        path.extend(names::to_windows(&new));
+        let same = |f: &Open| f.ino == Some(ino) && f.parent == from && f.name == old;
+        let (count, before) = state
+            .handles
+            .values()
+            .filter(|f| same(f))
+            .fold((0, 0), |(n, all), f| (n + 1, all + f.path.len()));
+        let paths = state.paths - before + count * path.len();
+        if paths > MAX_PATHS && paths > state.paths {
+            return refuse(Status::NoSpace);
+        }
         self.changed();
         self.fs.rename(from, &old, to, &new, replace)?;
+        state.paths = paths;
         self.name_removed(from, &old);
         if !replace {
             self.name_added(to, &new);
         }
-        path.push(SEPARATOR);
-        path.extend(names::to_windows(&new));
-        let same = |f: &&mut Open| f.ino == Some(ino) && f.parent == from && f.name == old;
-        for f in state.handles.values_mut().filter(same) {
+        for f in state.handles.values_mut().filter(|f| same(f)) {
             f.parent = to;
             f.name = new.clone();
             f.path = path.clone();

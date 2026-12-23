@@ -280,6 +280,7 @@ fn patiently(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> 
 /// Removes everything that installing and using NixMount left on this PC.
 pub fn uninstall() -> Result<(), String> {
     let dir = program_dir();
+    crate::drive::clear_for_removal();
     service::unregister()?;
     crate::drive::release_ports();
     config::remove();

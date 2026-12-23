@@ -572,3 +572,38 @@ fn each_hard_link_is_deleted_by_its_own_handles() {
         w.session.detach().unwrap();
     }
 }
+
+/// Every open file remembers its path. Programs can open one with a long path again and again, or
+/// give a longer path to one that is already open many times.
+#[test]
+fn the_paths_of_open_files_have_a_limit() {
+    let mut w = Worker::new(mount(KINDS[0], image(KINDS[0]), true));
+    let folder = OpenArgs { disposition: CREATE, flags: DIRECTORY_FILE, ..OPEN_ALL };
+    let mut deep = String::new();
+    for _ in 0..10 {
+        deep = format!("{deep}\\{}", "d".repeat(250));
+        let h = w.try_open(ROOT, &wide(&deep), folder).unwrap().0;
+        w.close(h);
+    }
+    let first = w.create(ROOT, "short");
+    let mut short = vec![first];
+    short.extend((0..7000).map(|_| w.open(ROOT, "short")));
+    let dir = w.open(ROOT, &deep);
+    w.call(Op::Move, first, dir, &wide("short"), Status::NoSpace);
+    assert_eq!(w.path(first), "\\short", "nothing has moved");
+    let mut long = vec![];
+    let full = loop {
+        match w.try_open(ROOT, &wide(&deep), OPEN_ALL) {
+            Ok((h, ..)) => long.push(h),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(full, Status::NoSpace);
+    assert!((6000..7000).contains(&long.len()), "{}", long.len());
+    long.drain(..).for_each(|h| w.close(h));
+    short.drain(1..).for_each(|h| w.close(h));
+    w.call(Op::Move, first, dir, &wide("short"), Status::Ok);
+    w.close(first);
+    w.close(dir);
+    w.session.detach().unwrap();
+}

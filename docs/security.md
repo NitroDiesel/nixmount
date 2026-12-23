@@ -128,27 +128,48 @@ A drive is a network share that the service serves to Windows' own SMB client on
 needs a port, which every program on the PC can reach, so these are the rules for it.
 
 - **It never leaves this PC.** The service listens on `127.0.0.1` only, with one port for each
-  person who has drives. No firewall rule is involved. A person's port stays open until the service
-  stops, also when nothing is shared there.
+  person who has drives. No firewall rule is involved. A person's port stays open when nothing is
+  shared there any more, until the service stops or a ninth person needs one.
 - **Only Windows itself is let in.** The client connects from the kernel. A connection whose other
   end belongs to any program is closed before a byte of it is read.
 - **Nobody can stand in for the service.** Windows signs in to whatever answers at the port, so
   an impostor could collect logins and hand out false files. With the first drive, NixMount has Windows
   keep eight ports for administrators. Nobody else can listen there, also while the service is
-  stopped or has crashed. They are given back when NixMount is removed. The service also takes
-  its port exclusively, and before it connects a letter it checks that the process listening there is
-  its own. A leftover letter of a crashed service is removed when the service starts again.
+  stopped or has crashed. Windows has another kind of reserved range that doesn't stop anybody, so
+  NixMount tries each port without its reservation, and only uses it if Windows refuses that. The
+  service also takes its port exclusively, and before it connects a letter it checks that the process
+  listening there is its own.
+- **Leftover letters go first.** When a service that crashed starts again, it removes the letters it left
+  behind from every sign-in that still has a program running, whether that is at a desktop or not. One that
+  can't be removed stays on its list for the next start. Removing NixMount does the same and
+  then gives the ports back, but not if a letter still leads there.
+- **Only its own letters are removed.** A person can disconnect a letter in Windows and use it for something
+  else. So the service looks where the letter leads in each sign-in before it takes it away.
 - **Windows decides who is calling.** Its own login package runs the exchange, and the service sees
   neither password nor hash. It gets the caller's token, with the account and the sign-in they are
   in. A share is only for the account and the sign-ins it was made for. SYSTEM, other administrators
   and other people get the answer that they couldn't log in. That also holds for a login that somebody passes on
   from elsewhere, because Windows makes a new sign-in for it.
-- **Every message is signed,** with a key that only this login has. Windows' defaults stay as they are:
-  signing is required, and logins as a guest are blocked. NixMount changes no setting of the SMB client.
-- **Little is read before the login.** Only two kinds of message are accepted, of at most 64 KiB. At
-  most 16 connections may be waiting to log in. The oldest makes room for a new one, and each has
-  30 seconds. Afterwards there are limits too: 64 connections, 32 logins and 8 attempts for each
-  connection, 64 open shares, 16,384 open files, 8 MiB of waiting requests and 1 MiB for each read or write.
+- **Requests and their results are signed,** with a key that only this login has. The service refuses
+  requests that aren't. What it sends without a signature gives nothing away: its part of the
+  negotiation and of an unfinished or refused login, and the note that a request has to wait, whose result
+  is signed again.
+- **The client insists on it too.** NixMount changes no setting of Windows' SMB client. By default
+  that client [requires signatures](https://learn.microsoft.com/en-us/windows-server/storage/file-server/smb-signing)
+  in the Pro, Enterprise and Education editions of Windows 11, but not in Home, where it also still
+  [accepts a login as a guest](https://techcommunity.microsoft.com/blog/filecab/accessing-a-third-party-nas-with-smb-in-windows-11-24h2-may-fail/4154300).
+  So NixMount asks Windows for a connection with signatures each time it connects a letter. This hasn't been
+  tested on Home. There, more than elsewhere, it is the kept ports that keep impostors away.
+- **Little is read before the login.** Only a negotiation and a login are accepted, of at most 64 KiB, and
+  once per connection the SMB 1 greeting with which Windows begins. It is answered with
+  the request to go on in SMB 3. At most 16 connections may be waiting to log in. The oldest makes room
+  for a new one, and each has 30 seconds. A connection can have 8 unfinished logins at a time, with the same
+  rules, so nobody can keep others out by never finishing.
+- **Nobody can use up the service's memory.** It holds everybody's drives. So there are limits for each
+  person, over all their drives and connections: 32 connections, 64 MiB for open files, 8 MiB for news from
+  watched folders, 32 MiB of waiting requests and 65,536 locks. A program whose news doesn't fit is told to look
+  at the folder again. A connection can have 32 logins with 64 open shares each and 16,384
+  open files in each of those, and a read or write is 1 MiB at most.
   Everything the client needn't use is refused. The code is safe Rust except for calls
   into Windows, and is tested with cut-off, oversized and random messages.
 - **Windows keeps no copy.** The share forbids Offline Files, so nothing lands on the
@@ -194,8 +215,9 @@ makes installers a classic target:
 
 ## Data safety
 
-- A drive that loses its image or its service disappears at once, and its owner is told. Programs
-  get an error and are not left waiting.
+- A drive that loses its image or disk disappears at once, and its owner is told. Programs
+  get an error and are not left waiting. If the service itself crashes, the letter stays
+  [until it is back](#the-service), and programs get an error after some seconds.
 - Volumes mount read-only by default, and read-only mounts open the device without write access.
 - **A partition is locked before anything is written,** also by the offline import. That fails while another
   program has it open or Windows uses it itself, and a disk that Windows has offline is refused, since a

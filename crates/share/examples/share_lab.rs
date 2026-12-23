@@ -8,10 +8,12 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Networking::WinSock::*;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::System::Threading::*;
 
+static ON: i32 = 1;
 /// How many ports the lab keeps.
 const PORTS: u16 = 8;
 
@@ -60,17 +62,42 @@ fn main() -> Res<()> {
         }
         // What another program would try, to stand in for the server.
         Some("steal") => {
-            let at = port()?;
-            println!("reservation -> {:?}", nixmount_share::reserved(at, PORTS));
-            let r = nixmount_share::listen(Port::Reserved { first: at, count: PORTS, prefer: 0 });
-            println!("with the reservation -> {:?}", r.map(drop));
-            for a in ["127.0.0.1", "0.0.0.0", "::", "::1"] {
-                println!("bind {a} -> {:?}", std::net::TcpListener::bind((a, at)).map(drop));
+            let (at, count) = (port()?, value("--count").map_or(Ok(PORTS), |n| n.parse())?);
+            println!("kept for us -> {:?}", nixmount_share::reserved(at, count));
+            let r = nixmount_share::listen(Port::Reserved { first: at, count, prefer: 0 });
+            println!("listening with the reservation -> {:?}", r.map(drop));
+            for port in at..at + count {
+                for a in ["127.0.0.1", "0.0.0.0", "::", "::1"] {
+                    println!("port {port}: listen on {a} -> {:?}", std::net::TcpListener::bind((a, port)).map(drop));
+                }
+                for (name, option) in [("SO_REUSEADDR", SO_REUSEADDR), ("SO_EXCLUSIVEADDRUSE", SO_EXCLUSIVEADDRUSE)] {
+                    for a in [std::net::Ipv4Addr::LOCALHOST, std::net::Ipv4Addr::UNSPECIFIED] {
+                        println!("port {port}: listen on {a} with {name} -> {:?}", listen_with(a, port, option));
+                    }
+                }
             }
             Ok(())
         }
         Some(image) => serve(image, &args, letter),
         None => Err("share_lab <image> [--write] [--console] [--anyone] --control PATH".into()),
+    }
+}
+
+fn listen_with(address: std::net::Ipv4Addr, port: u16, option: i32) -> std::io::Result<()> {
+    let address = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from(address).to_be() } },
+        sin_zero: [0; 8],
+    };
+    unsafe {
+        let s = socket(AF_INET.into(), SOCK_STREAM, IPPROTO_TCP);
+        let done = setsockopt(s, SOL_SOCKET, option, (&raw const ON).cast(), 4) == 0
+            && bind(s, (&raw const address).cast(), size_of::<SOCKADDR_IN>() as i32) == 0
+            && listen(s, 1) == 0;
+        let r = if done { Ok(()) } else { Err(std::io::Error::from_raw_os_error(WSAGetLastError())) };
+        closesocket(s);
+        r
     }
 }
 

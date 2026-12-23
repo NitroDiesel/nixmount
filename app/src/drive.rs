@@ -63,21 +63,20 @@ impl Drives {
         Arc::strong_count(&self.open) > 1
     }
 
-    /// Takes away the letters that a service which was killed left behind. Runs once.
+    /// Takes away the letters that a service which was killed left behind. Runs once. What can't
+    /// be removed stays on the list, for the next time.
     pub fn clear(&self) {
         self.cleared.call_once(|| {
             let left = Config::load().map(|c| c.letters).unwrap_or_default();
             if left.is_empty() {
                 return;
             }
-            for (user, seats) in Seat::signed_in() {
-                for l in left.iter().filter(|l| l.user == user) {
-                    for seat in seats.iter().filter(|s| leads_to(s, l.letter, &l.share)) {
-                        let _ = seat.act(|| map::remove(l.letter, true));
-                    }
-                }
-            }
-            let _ = Config::update(|c| c.letters.clear());
+            let users: Vec<String> = left.iter().map(|l| l.user.clone()).collect();
+            let Ok(seats) = Seat::of(&users) else { return };
+            // Those of somebody who has signed out went with the sign-in.
+            let gone = |l: &Left| seats.iter().filter(|(user, s)| *user == l.user && !s.as_ref().is_some_and(|s| take_back(s, l))).count() == 0;
+            let gone: Vec<Left> = left.into_iter().filter(gone).collect();
+            let _ = Config::update(|c| c.letters.retain(|l| !gone.contains(l)));
         });
     }
 
@@ -116,9 +115,28 @@ fn ports() -> Result<u16, String> {
     Ok(first)
 }
 
-/// Gives the ports back, when NixMount is removed.
+fn letters_left() -> bool {
+    Config::load().is_ok_and(|c| !c.letters.is_empty())
+}
+
+/// Has the service take back every letter, before NixMount is removed. It closes its own drives
+/// when it stops. If it was killed and some are left, it removes them once it starts again, which
+/// only it can do for everybody.
+pub fn clear_for_removal() {
+    if !letters_left() || crate::service::stop().is_err() || !letters_left() || crate::service::start_installed().is_err() {
+        return;
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while letters_left() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Gives the ports back, when NixMount is removed. Not while a letter still leads there: then
+/// anybody could answer in place of the service.
 pub fn release_ports() {
-    if let Some(first) = Config::load().ok().and_then(|c| c.ports) {
+    let Ok(config) = Config::load() else { return };
+    if let Some(first) = config.ports.filter(|_| config.letters.is_empty()) {
         let _ = nixmount_share::release(first, PORTS);
     }
 }
@@ -134,12 +152,20 @@ fn share_name(label: &str) -> String {
     }
 }
 
-/// Whether `letter` is that share for somebody.
-fn leads_to(seat: &Seat, letter: char, share: &str) -> bool {
-    let end = format!(r"\{}\{share}", map::HOST).to_lowercase();
-    let now = seat.act(|| targets(&format!("{letter}:"))).and_then(|t| t);
-    // When in doubt it does.
-    now.map_or(true, |t| t.first().is_some_and(|t| t.to_lowercase().ends_with(&end)))
+/// Whether a letter is still that share in a sign-in. Its owner can have disconnected it, and may
+/// use it for something else by now. None if Windows doesn't say.
+fn leads_to(seat: &Seat, l: &Left) -> Option<bool> {
+    let end = format!(r"\{}\{}", map::HOST, l.share).to_lowercase();
+    let now = seat.act(|| targets(&format!("{}:", l.letter))).and_then(|t| t).ok()?;
+    Some(now.first().is_some_and(|t| t.to_lowercase().ends_with(&end)))
+}
+
+/// Removes a letter whatever is open there, if it is still ours. True once it isn't.
+fn take_back(seat: &Seat, l: &Left) -> bool {
+    if leads_to(seat, l) == Some(true) {
+        let _ = seat.act(|| map::remove(l.letter, true));
+    }
+    leads_to(seat, l) == Some(false)
 }
 
 /// What a failure to connect means for people.
@@ -184,7 +210,8 @@ enum End {
 pub struct Control {
     server: Arc<Server>,
     share: Arc<Share>,
-    letter: char,
+    /// Its letter, and whose it is.
+    left: Left,
     /// The sign-ins that have the letter. The first is that of the desktop.
     seats: Vec<Seat>,
     /// Held while the letter goes or comes back.
@@ -205,15 +232,28 @@ impl Control {
         let _moving = lock(&self.moving);
         let traffic = || (self.share.counts.reads.load(Ordering::Relaxed), self.share.counts.writes.load(Ordering::Relaxed));
         let (mut quiet, mut before) = (Instant::now(), traffic());
+        let mut taken = vec![];
         // The desktop's last: there people would see it go and come back.
-        for (i, seat) in self.seats.iter().enumerate().rev() {
+        for seat in self.seats.iter().rev() {
             loop {
+                match leads_to(seat, &self.left) {
+                    Some(true) => {}
+                    // Disconnected already. Whatever has this letter now is none of our business.
+                    Some(false) => break,
+                    None => {
+                        self.restore(&taken);
+                        return Err("Windows didn't say where the drive letter leads".into());
+                    }
+                }
                 let now = traffic();
                 if self.share.in_use() > 0 || now != before {
                     (quiet, before) = (Instant::now(), now);
                 }
-                let e = match seat.act(|| map::remove(self.letter, quiet.elapsed() >= QUIET)).and_then(|r| r) {
-                    Ok(()) => break,
+                let e = match seat.act(|| map::remove(self.left.letter, quiet.elapsed() >= QUIET)).and_then(|r| r) {
+                    Ok(()) => {
+                        taken.push(seat);
+                        break;
+                    }
                     Err(e) => e,
                 };
                 let busy = match e.raw_os_error().unwrap_or_default() as u32 {
@@ -222,7 +262,7 @@ impl Control {
                     _ => false,
                 };
                 if !busy || Instant::now() > end {
-                    self.restore(i + 1);
+                    self.restore(&taken);
                     return if busy { Ok(false) } else { Err(format!("the drive letter could not be removed: {e}")) };
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -231,7 +271,7 @@ impl Control {
         // Programs can also have come by the share's own name.
         while self.share.in_use() > 0 {
             if Instant::now() > end {
-                self.restore(0);
+                self.restore(&taken);
                 return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -240,10 +280,10 @@ impl Control {
         Ok(true)
     }
 
-    /// Gives the letter back to the sign-ins from this one on.
-    fn restore(&self, from: usize) {
-        for seat in &self.seats[from..] {
-            let _ = connect(seat, self.letter, self.share.name(), self.server.port());
+    /// Gives the letter back to these sign-ins.
+    fn restore(&self, seats: &[&Seat]) {
+        for seat in seats {
+            let _ = connect(seat, self.left.letter, self.share.name(), self.server.port());
         }
     }
 
@@ -251,7 +291,7 @@ impl Control {
     fn let_go(&self) -> bool {
         let _moving = lock(&self.moving);
         let going = self.ended.load(Ordering::Acquire) || self.released.load(Ordering::Acquire);
-        !going && !leads_to(&self.seats[0], self.letter, self.share.name())
+        !going && leads_to(&self.seats[0], &self.left) == Some(false)
     }
 
     /// Commits now and then, and notices when that doesn't work any more.
@@ -304,10 +344,11 @@ impl Drive {
             }
         };
         let (tell, told) = mpsc::channel();
+        let left = Left { user: who.user.clone(), letter, share: share.name().into() };
         let mut control = Control {
             server,
             share,
-            letter,
+            left: left.clone(),
             seats: vec![],
             moving: Mutex::default(),
             released: AtomicBool::new(false),
@@ -315,7 +356,6 @@ impl Drive {
             lost: Mutex::default(),
             tell,
         };
-        let left = Left { user: who.user.clone(), letter, share: control.share.name().into() };
         // Noted first: a letter that nobody knows about would stay after a crash.
         let noted = Config::update(|c| c.letters.push(left));
         for (i, seat) in seats.into_iter().enumerate() {
@@ -407,19 +447,25 @@ impl Control {
 
     /// Takes the letter away, and then closes the volume. `then` runs in between.
     fn close(&self, then: Option<Box<dyn FnOnce() + '_>>) -> Result<(), String> {
-        {
+        let gone = {
             let _moving = lock(&self.moving);
             self.ended.store(true, Ordering::Release);
-            for seat in self.seats.iter().rev().filter(|s| leads_to(s, self.letter, self.share.name())) {
-                let _ = seat.act(|| map::remove(self.letter, true));
-            }
+            // All of them, also after one that can't be removed.
+            self.seats.iter().rev().filter(|s| !take_back(s, &self.left)).count() == 0
+        };
+        if gone {
+            let _ = Config::update(|c| c.letters.retain(|l| *l != self.left));
         }
-        let _ = Config::update(|c| c.letters.retain(|l| l.letter != self.letter));
         if let Some(f) = then {
             f();
         }
-        let Some(volume) = self.server.remove(&self.share) else { return Ok(()) };
-        let closed = catch_unwind(AssertUnwindSafe(|| volume.session.detach()));
+        self.close_volume()
+    }
+
+    /// Closes the files that are still open, and then the volume. Both run the engine, which must
+    /// not take the service with it should it crash.
+    fn close_volume(&self) -> Result<(), String> {
+        let closed = catch_unwind(AssertUnwindSafe(|| self.server.remove(&self.share).map_or(Ok(()), |volume| volume.session.detach())));
         closed.unwrap_or_else(|_| Err(fscore::FsError::Io(io::Error::other("internal error")))).map_err(|e| format!("the last changes could not be saved: {e}"))
     }
 }
@@ -427,6 +473,79 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caller::tests::{free, me, Letter};
+    use nixmount_protocol::request::{OpenArgs, DELETE, DELETE_ON_CLOSE, OPEN};
+    use std::io::Read;
+
+    /// A disk that crashes the engine when told to.
+    struct Trap(fscore::MemDev, Arc<AtomicBool>);
+
+    impl fscore::BlockDev for Trap {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> fscore::Result<()> {
+            assert!(!self.1.load(Ordering::SeqCst), "on purpose");
+            self.0.read_at(off, buf)
+        }
+        fn write_at(&self, off: u64, data: &[u8]) -> fscore::Result<()> {
+            assert!(!self.1.load(Ordering::SeqCst), "on purpose");
+            self.0.write_at(off, data)
+        }
+        fn flush(&self) -> fscore::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A drive with this letter that Windows knows nothing about, for the account running the
+    /// tests, and what makes its disk crash the engine. It has a file open that goes when closed.
+    fn drive(letter: char) -> (Control, Arc<AtomicBool>) {
+        let who = me();
+        let mut image = vec![];
+        flate2::read::GzDecoder::new(&include_bytes!("../../tests/fixtures/ext4-default.img.gz")[..]).read_to_end(&mut image).unwrap();
+        let trap = Arc::new(AtomicBool::new(false));
+        let dev = Arc::new(Trap(fscore::MemDev::new(image), trap.clone()));
+        let fs = ext4::Ext4::open(dev, fscore::MountOpts { write: true, cache_bytes: 0 }).unwrap();
+        let session = Session::new(Arc::new(fs) as Arc<dyn Filesystem>, NonZeroU64::MIN, true);
+        let args = OpenArgs { rights: DELETE, attributes: 0, share: 7, disposition: OPEN, flags: DELETE_ON_CLOSE };
+        session.direct().open(&"hello.txt".encode_utf16().collect::<Vec<_>>(), args).unwrap();
+        let server = Arc::new(Server::start(who.binary_sid().unwrap(), Port::Any, Peers::Windows).unwrap());
+        let volume = Volume { session, label: String::new(), kind: "ext4".into(), serial: 1 };
+        let share = server.add("NixMount test", vec![], volume).map_err(|_| ()).unwrap();
+        let control = Control {
+            server,
+            left: Left { user: who.user.clone(), letter, share: share.name().into() },
+            share,
+            seats: who.seats().unwrap(),
+            moving: Mutex::default(),
+            released: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            lost: Mutex::default(),
+            tell: mpsc::channel().0,
+        };
+        (control, trap)
+    }
+
+    #[test]
+    fn a_letter_that_leads_elsewhere_by_now_is_left_alone() {
+        let l = Letter::new(free);
+        let (control, _) = drive(l.letter);
+        assert_eq!(leads_to(&control.seats[0], &control.left), Some(false));
+        assert!(control.let_go(), "its owner has disconnected it");
+        assert_eq!(control.release(Duration::ZERO), Ok(true));
+        assert!(take_back(&control.seats[0], &control.left));
+        assert!(me().has_letter(l.letter));
+        control.close_volume().unwrap();
+    }
+
+    /// Files that are still open are closed first, and that already changes the volume.
+    #[test]
+    fn a_crash_while_closing_files_is_only_an_error() {
+        let (control, trap) = drive('Z');
+        trap.store(true, Ordering::SeqCst);
+        assert!(control.close_volume().unwrap_err().contains("internal error"));
+        assert_eq!(control.close_volume(), Ok(()), "there is nothing left to close");
+    }
 
     #[test]
     fn a_label_becomes_a_name_that_windows_takes() {

@@ -1375,13 +1375,10 @@ mod tests {
     /// A network drive is somebody's own, and the service can't see it as itself.
     #[test]
     fn a_letter_the_caller_already_has_is_not_chosen() {
-        use windows_sys::Win32::Storage::FileSystem::{DefineDosDeviceW, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION};
         let who = somebody("S-1-5-21-1", false);
         let r = request(Target::Partition { disk: 0, part: 1 }, false);
-        let first = r.resolve_point(Some(&who), &[]).unwrap();
-        let (name, to) = (crate::wide(&first), crate::wide(r"C:\Windows"));
-        // SAFETY: NUL-terminated strings. The letter is removed again below.
-        unsafe { assert_ne!(DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, name.as_ptr(), to.as_ptr()), 0) };
+        let taken = crate::caller::tests::Letter::new(|| r.resolve_point(Some(&who), &[]).unwrap().chars().next().unwrap());
+        let first = format!("{}:", taken.letter);
         let next = r.resolve_point(Some(&who), &[]);
         // It can also happen while the image is being opened, and then the image is closed again.
         let mounts = Mounts::default();
@@ -1391,8 +1388,7 @@ mod tests {
         start.place.point = first.clone();
         let late = start.recheck(&r, By::Caller(&who), &fs);
         let same = MountRequest { mount_point: first.clone(), ..r.clone() }.resolve_point(Some(&who), &[]);
-        // SAFETY: as above.
-        unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION, name.as_ptr(), std::ptr::null()) };
+        drop(taken);
         assert_ne!(next.unwrap(), first);
         assert!(late.unwrap_err().contains("already in use") && fs.info().read_only);
         assert!(same.unwrap_err().contains("already in use"));

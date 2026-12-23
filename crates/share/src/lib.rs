@@ -7,6 +7,7 @@
 //! sessions it was made for.
 #![cfg(windows)]
 #![deny(unsafe_code)]
+mod budget;
 mod conn;
 mod crypto;
 mod files;
@@ -18,6 +19,7 @@ mod notify;
 mod status;
 mod wire;
 
+use budget::Budgets;
 use conn::Conn;
 use nixmount_drive::Session;
 use std::io;
@@ -75,6 +77,7 @@ pub struct Share {
     /// A request crashed the engine, so nothing that it remembers can be relied on.
     crashed: AtomicBool,
     busy: AtomicUsize,
+    budgets: Arc<Budgets>,
     locks: locks::Locks,
     watches: notify::Watches,
     pub counts: Arc<Counts>,
@@ -134,6 +137,7 @@ impl Share {
 pub struct Server {
     door: Arc<Door>,
     port: u16,
+    stop: net::Stop,
     accepting: Option<JoinHandle<()>>,
 }
 
@@ -144,30 +148,49 @@ struct Door {
     guid: [u8; 16],
     shares: Mutex<Vec<Arc<Share>>>,
     closed: AtomicBool,
+    budgets: Arc<Budgets>,
     /// Connections and when they were made.
     conns: Mutex<Vec<(Weak<Conn>, Instant)>>,
 }
 
-/// Connections at a time. Windows' client needs one, and for a moment a second one.
-const MAX_CONNECTIONS: usize = 64;
-/// Of those, how many may not have logged in yet. The oldest makes room for a new one.
+/// Connections that have logged in. Windows' client needs one, and for a moment a second one.
+const MAX_CONNECTIONS: usize = 32;
+/// And those that haven't yet. The oldest makes room for a new one.
 const MAX_STRANGERS: usize = 16;
+/// Together with those that have been ended, each of which has a thread for a moment longer.
+const MAX_THREADS: usize = 256;
 /// How long a login may take. Windows asks a domain controller in some networks.
 const LOGIN_TIME: Duration = Duration::from_secs(30);
 
 impl Door {
+    /// Makes room for a new connection. Those that had to go are not in its way any more, however
+    /// long their threads take to notice.
     fn admit(&self, conn: &Arc<Conn>) -> bool {
-        let mut all = lock(&self.conns);
-        all.retain(|(c, _)| c.strong_count() > 0);
-        if self.closed.load(SeqCst) || all.len() >= MAX_CONNECTIONS {
-            return false;
+        let patience = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut all = lock(&self.conns);
+            all.retain(|(c, _)| c.strong_count() > 0);
+            if self.closed.load(SeqCst) {
+                return false;
+            }
+            if all.len() < MAX_THREADS {
+                let there: Vec<_> = all.iter().filter_map(|(c, _)| c.upgrade()).filter(|c| !c.gone()).collect();
+                let strangers: Vec<_> = there.iter().filter(|c| !c.known()).collect();
+                if there.len() - strangers.len() >= MAX_CONNECTIONS {
+                    return false;
+                }
+                if strangers.len() >= MAX_STRANGERS {
+                    strangers[0].hang_up();
+                }
+                all.push((Arc::downgrade(conn), Instant::now()));
+                return true;
+            }
+            drop(all);
+            if Instant::now() > patience {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        let mut strangers: Vec<_> = all.iter().filter_map(|(c, _)| c.upgrade()).filter(|c| !c.known()).collect();
-        if strangers.len() >= MAX_STRANGERS {
-            strangers.remove(0).hang_up();
-        }
-        all.push((Arc::downgrade(conn), Instant::now()));
-        true
     }
 
     /// Ends logins that take too long.
@@ -194,17 +217,19 @@ impl Server {
     pub fn start(user: Vec<u8>, at: Port, peers: Peers) -> io::Result<Server> {
         let listener = net::listen(at)?;
         let port = listener.local_addr()?.port();
+        let (entrance, stop) = net::Entrance::new(listener)?;
         let door = Arc::new(Door {
             user,
             doorman: login::Doorman::new()?,
             guid: crypto::random(),
             shares: Mutex::default(),
             closed: AtomicBool::new(false),
+            budgets: Arc::default(),
             conns: Mutex::default(),
         });
         let inner = door.clone();
-        let accepting = std::thread::Builder::new().name("share-door".into()).spawn(move || net::serve(&listener, port, peers, &inner))?;
-        let server = Server { door: door.clone(), port, accepting: Some(accepting) };
+        let accepting = std::thread::Builder::new().name("share-door".into()).spawn(move || entrance.serve(port, peers, &inner))?;
+        let server = Server { door: door.clone(), port, stop, accepting: Some(accepting) };
         let weak = Arc::downgrade(&door);
         std::thread::Builder::new().name("share-sweep".into()).spawn(move || {
             while let Some(door) = weak.upgrade().filter(|d| !d.closed.load(SeqCst)) {
@@ -234,8 +259,9 @@ impl Server {
             ended: AtomicBool::new(false),
             crashed: AtomicBool::new(false),
             busy: AtomicUsize::new(0),
-            locks: locks::Locks::default(),
-            watches: notify::Watches::default(),
+            budgets: self.door.budgets.clone(),
+            locks: locks::Locks::new(self.door.budgets.locks.clone()),
+            watches: notify::Watches::new(self.door.budgets.news.clone()),
             counts: Arc::default(),
         });
         shares.push(share.clone());
@@ -261,9 +287,9 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.door.closed.store(true, SeqCst);
-        // The door waits for its next visitor. Once it is gone the port is free again.
-        let awake = net::knock(self.port);
-        if let Some(t) = self.accepting.take().filter(|_| awake) {
+        // Once this thread is gone the port is free again.
+        self.stop.now();
+        if let Some(t) = self.accepting.take() {
             let _ = t.join();
         }
         for (c, _) in lock(&self.door.conns).iter() {

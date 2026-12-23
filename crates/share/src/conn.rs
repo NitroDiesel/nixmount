@@ -7,7 +7,7 @@ use crate::crypto::{derive, random, sha512, Signer};
 use crate::files::{Handle, FULL, READ_ONLY};
 use crate::login::{Exchange, Step, Who};
 use crate::wire::{self, Command, FileId, Header, Malformed, HEADER, MAX_IO};
-use crate::{lock, status::*, Door, Share};
+use crate::{budget::Part, lock, status::*, Door, Share, LOGIN_TIME};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -17,7 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Requests are served by this many threads. When all of them wait for a disk, more join in, so
 /// that one that hangs doesn't hold up the user's other drives.
@@ -27,9 +27,12 @@ const MAX_WORKERS: usize = 32;
 const CREDITS: u64 = 512;
 /// Requests that have arrived and wait for a thread.
 const MAX_QUEUED: usize = 8 << 20;
+/// A thread with nothing to do keeps no more than this for its next answer.
+const MAX_SPARE: usize = 64 * 1024;
 /// Requests that wait for something to happen, such as a change in a folder.
 const MAX_PENDING: usize = 1024;
 const MAX_LOGINS: usize = 32;
+/// Logins that are under way. The oldest makes room for a new one.
 const MAX_ATTEMPTS: usize = 8;
 const MAX_TREES: usize = 64;
 /// Open files of one drive in one login.
@@ -102,6 +105,7 @@ impl Login {
 /// A login that is under way, and the hash of all its messages so far.
 struct Attempt {
     id: u64,
+    since: Instant,
     exchange: Exchange,
     hash: [u8; 64],
 }
@@ -111,12 +115,20 @@ struct Job {
     parts: Vec<(Header, Range<usize>)>,
 }
 
-#[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
     size: usize,
+    room: Part,
     /// Threads that wait for a job.
     idle: usize,
+}
+
+impl Queue {
+    /// Sets room aside for another request.
+    fn fits(&mut self, n: usize) -> bool {
+        let size = self.size + n;
+        size <= MAX_QUEUED && self.room.hold(size)
+    }
 }
 
 #[derive(Default)]
@@ -165,8 +177,10 @@ pub struct Conn {
     room: Condvar,
     flight: Mutex<Flight>,
     over: AtomicBool,
+    /// The server has ended it, whether its threads know that yet or not.
+    gone: AtomicBool,
     next: AtomicU64,
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<(Vec<JoinHandle<()>>, Part)>,
 }
 
 /// What a message in a chain takes over from the one before it.
@@ -214,6 +228,7 @@ const PLAIN: [u8; 9] = [9, 0, 0, 0, 0, 0, 0, 0, 0];
 
 impl Conn {
     pub fn new(door: Arc<Door>, stream: TcpStream) -> Arc<Conn> {
+        let (queued, helpers) = (door.budgets.queued.part(), door.budgets.helpers.part());
         Arc::new(Conn {
             door,
             stream,
@@ -222,13 +237,14 @@ impl Conn {
             logins: Mutex::default(),
             known: AtomicBool::new(false),
             gmac: AtomicBool::new(false),
-            queue: Mutex::default(),
+            queue: Mutex::new(Queue { jobs: VecDeque::new(), size: 0, room: queued, idle: 0 }),
             more: Condvar::new(),
             room: Condvar::new(),
             flight: Mutex::default(),
             over: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             next: AtomicU64::new(1),
-            workers: Mutex::default(),
+            workers: Mutex::new((vec![], helpers)),
         })
     }
 
@@ -236,7 +252,12 @@ impl Conn {
         self.known.load(SeqCst)
     }
 
+    pub fn gone(&self) -> bool {
+        self.gone.load(SeqCst)
+    }
+
     pub fn hang_up(&self) {
+        self.gone.store(true, SeqCst);
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
@@ -250,7 +271,7 @@ impl Conn {
             self.over.store(true, SeqCst);
             self.more.notify_all();
         }
-        for w in std::mem::take(&mut *lock(&self.workers)) {
+        for w in std::mem::take(&mut lock(&self.workers).0) {
             let _ = w.join();
         }
         let logins = std::mem::take(&mut *lock(&self.logins));
@@ -327,7 +348,8 @@ impl Conn {
                     flight.active.extend(parts.iter().map(|(h, _)| (h.message, false)));
                     drop(flight);
                     let mut queue = lock(&self.queue);
-                    while queue.size > MAX_QUEUED {
+                    // One request always finds room, so that no connection waits for another one.
+                    while queue.size > 0 && !queue.fits(frame.len()) {
                         queue = self.room.wait(queue).unwrap_or_else(|e| e.into_inner());
                     }
                     queue.size += frame.len();
@@ -335,7 +357,7 @@ impl Conn {
                     let short = queue.jobs.len() > queue.idle;
                     drop(queue);
                     self.more.notify_one();
-                    if short && lock(&self.workers).len() < MAX_WORKERS {
+                    if short {
                         // Without another thread the job waits its turn.
                         let _ = self.hire();
                     }
@@ -434,11 +456,17 @@ impl Conn {
             Some(i) => i,
             None if h.session != 0 => return refuse(USER_SESSION_DELETED),
             None => {
-                if attempts.len() >= MAX_ATTEMPTS || lock(&self.logins).len() >= MAX_LOGINS {
+                if lock(&self.logins).len() >= MAX_LOGINS {
                     return refuse(INSUFFICIENT_RESOURCES);
                 }
+                // Many programs share this connection. Logins that nobody finishes, whether that
+                // is on purpose or not, must not keep the others from theirs.
+                attempts.retain(|a| a.since.elapsed() < LOGIN_TIME);
+                if attempts.len() >= MAX_ATTEMPTS {
+                    attempts.remove(0);
+                }
                 let id = u64::from_le_bytes(random()) >> 1 | 1;
-                attempts.push(Attempt { id, exchange: Exchange::default(), hash });
+                attempts.push(Attempt { id, since: Instant::now(), exchange: Exchange::default(), hash });
                 attempts.len() - 1
             }
         };
@@ -480,10 +508,16 @@ impl Conn {
         Some(())
     }
 
+    /// Adds a thread, if the connection may have another one.
     fn hire(self: &Arc<Self>) -> Option<()> {
+        let mut workers = lock(&self.workers);
+        let n = workers.0.len() + 1;
+        if n > MAX_WORKERS || !workers.1.hold(n.saturating_sub(WORKERS)) {
+            return None;
+        }
         let conn = self.clone();
         let t = std::thread::Builder::new().name("share-work".into()).spawn(move || conn.work()).ok()?;
-        lock(&self.workers).push(t);
+        workers.0.push(t);
         Some(())
     }
 
@@ -497,8 +531,13 @@ impl Conn {
                 }
                 if let Some(job) = queue.jobs.pop_front() {
                     queue.size -= job.frame.len();
+                    let size = queue.size;
+                    queue.room.hold(size);
                     self.room.notify_one();
                     break job;
+                }
+                if out.capacity() > MAX_SPARE {
+                    out = vec![];
                 }
                 queue.idle += 1;
                 queue = self.more.wait(queue).unwrap_or_else(|e| e.into_inner());

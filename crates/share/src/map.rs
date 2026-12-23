@@ -63,9 +63,12 @@ pub fn add(letter: char, share: &str, port: u16) -> io::Result<()> {
         ..Default::default()
     };
     let options = transport(port);
+    // Without signatures there is no connection. Most editions of Windows insist on them anyway,
+    // but not Home, which also makes do with a login as a guest.
+    let how = CONNECT_TEMPORARY | CONNECT_REQUIRE_INTEGRITY;
     // SAFETY: the strings end with a zero, the options come with their size, and all of them live
     // through the call.
-    result(unsafe { WNetAddConnection4W(null_mut(), &to, null(), 0, CONNECT_TEMPORARY, options.as_ptr(), options.len() as u32) })
+    result(unsafe { WNetAddConnection4W(null_mut(), &to, null(), 0, how, options.as_ptr(), options.len() as u32) })
 }
 
 /// Takes the letter away again. Unless `force` is set, this fails while files are open there.

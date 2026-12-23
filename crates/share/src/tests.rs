@@ -488,6 +488,106 @@ fn locks_and_news_come_when_they_are_ready() {
     assert_eq!(c.answer().unwrap().status, SUCCESS);
 }
 
+fn watching(folder: [u8; 16]) -> Vec<u8> {
+    [&[32, 0, 1, 0][..], &4096u32.to_le_bytes(), &folder, &[0xff, 1, 0, 0], &[0; 4]].concat()
+}
+
+/// Programs that ask for news and never collect it: together they cost what the person may use,
+/// and each is told to look again.
+#[test]
+fn news_nobody_collects_has_a_limit_for_the_person() {
+    let (s, share) = server(true);
+    let budget = &s.door.budgets.news;
+    let all = budget.left();
+    let mut c = client(&s);
+    let folders: Vec<_> = (0..600).map(|_| c.ask(5, &opening("", 0x81, 7, 1, 1)).file()).collect();
+    for f in &folders {
+        let a = c.ask(15, &watching(*f));
+        assert_eq!(a.status, PENDING);
+        let mut m = header(12, 0, 0, c.session);
+        m[16] |= 2;
+        m[32..40].copy_from_slice(&a.async_id.to_le_bytes());
+        m.extend([4, 0, 0, 0]);
+        c.sign(&mut m);
+        assert!(c.raw(&m));
+        assert_eq!(c.answer().unwrap().status, CANCELLED);
+    }
+    let name: Vec<u16> = r"\".encode_utf16().chain([b'n' as u16; 200]).collect();
+    let mut least = all;
+    for i in 0..100 {
+        share.watches.report(notify::ADDED + i % 2, &name, notify::FILE_NAME);
+        least = least.min(budget.left());
+    }
+    assert!(least < all / 4, "{least} of {all} left");
+    // Whoever had to give up its news gives back the memory, and hears about it when it asks.
+    let told = folders.iter().filter(|f| c.ask(15, &watching(**f)).status == NOTIFY_ENUM_DIR).count();
+    assert!(told > 0);
+    drop(c);
+    let end = Instant::now() + Duration::from_secs(20);
+    while share.handles() > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(budget.left(), all);
+}
+
+#[test]
+fn locks_and_open_files_have_a_limit_for_the_person() {
+    let (s, share) = server(true);
+    let second = s.add("Second", share.logons.clone(), volume(true)).map_err(|_| ()).unwrap();
+    let (locks, files) = (s.door.budgets.locks.left(), s.door.budgets.files.left());
+    let mut c = client(&s);
+    let ranges = |file, from: u64| (0..64).map(|i| (from + i * 2, 1, 2 | 16)).collect::<Vec<_>>().chunks(64).map(|r| locking(file, r)).next().unwrap();
+    let mut held = 0;
+    let (mut full, mut last) = ([0; 16], [0; 16]);
+    'all: for n in 0.. {
+        // Over two drives.
+        if n == 8 {
+            assert_eq!(c.connect("second"), SUCCESS);
+        }
+        full = last;
+        last = c.ask(5, &opening(&format!("locked {n}"), ALL, 7, 3, 0)).file();
+        for i in 0..4096 / 64 {
+            match c.ask(10, &ranges(last, i * 128)).status {
+                SUCCESS => held += 64,
+                e => {
+                    assert_eq!(e, INSUFFICIENT_RESOURCES);
+                    break 'all;
+                }
+            }
+        }
+    }
+    assert_eq!((held, s.door.budgets.locks.left()), (locks, 0));
+    // Letting go of one makes room for one.
+    assert_eq!(c.ask(10, &locking(last, &[(1_000_000, 1, 2 | 16)])).status, INSUFFICIENT_RESOURCES);
+    assert_eq!(c.close(full), SUCCESS);
+    assert_eq!(c.ask(10, &locking(last, &[(1_000_000, 1, 2 | 16)])).status, SUCCESS);
+    drop(c);
+    let end = Instant::now() + Duration::from_secs(20);
+    while share.handles() + second.handles() > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!((s.door.budgets.locks.left(), s.door.budgets.files.left()), (locks, files));
+}
+
+/// Logins that are begun and never finished, on a connection that others use too.
+#[test]
+fn unfinished_logins_do_not_keep_others_out() {
+    let (s, _share) = server(true);
+    let mut c = client(&s);
+    for _ in 0..40 {
+        let token = Sspi::new().step(&[]);
+        let mut m = header(1, c.message, 0, 0);
+        m.extend([25, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 88, 0]);
+        m.extend((token.len() as u16).to_le_bytes());
+        m.extend([0; 8]);
+        m.extend(&token);
+        c.message += 1;
+        assert!(c.raw(&m));
+        assert_eq!(wire::u32_at(&c.frame().unwrap(), 8).unwrap(), MORE_PROCESSING_REQUIRED);
+    }
+    assert_eq!(c.ask(13, &[4, 0, 0, 0]).status, SUCCESS);
+}
+
 #[test]
 fn only_the_right_logon_session_gets_in() {
     let me = login::myself();
@@ -723,7 +823,33 @@ fn many_strangers_do_not_lock_the_owner_out() {
     }
     let mut c = client(&s);
     assert_eq!(c.ask(13, &[4, 0, 0, 0]).status, SUCCESS);
-    assert!(lock(&s.door.conns).iter().filter(|(c, _)| c.strong_count() > 0).count() <= MAX_CONNECTIONS);
+    let there = |c: &Weak<Conn>| c.upgrade().is_some_and(|c| !c.gone());
+    assert!(lock(&s.door.conns).iter().filter(|(c, _)| there(c)).count() <= MAX_STRANGERS + 1);
+}
+
+/// The newest gets in, however many came just before it.
+#[test]
+fn a_burst_of_strangers_does_not_turn_the_next_one_away() {
+    let (s, _share) = server(true);
+    for round in 0..3 {
+        let burst: Vec<_> = (0..150).map(|_| TcpStream::connect(("127.0.0.1", s.port())).unwrap()).collect();
+        let mut c = Client::new(s.port());
+        assert_eq!(c.login(true), SUCCESS, "{round}");
+        drop(burst);
+    }
+}
+
+/// The same port of a program can lead to another address of this PC as well.
+#[test]
+fn a_connection_to_another_address_is_not_taken_for_ours() {
+    let ours = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = ours.local_addr().unwrap().port();
+    let Ok(_other) = std::net::TcpListener::bind(("127.0.0.2", port)) else { return };
+    let c = TcpStream::connect(("127.0.0.2", port)).unwrap();
+    let from = std::net::SocketAddr::from(([127, 0, 0, 1], c.local_addr().unwrap().port()));
+    assert_eq!(net::owner(from, port), None);
+    let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    assert_eq!(net::owner(c.local_addr().unwrap(), port), Some(std::process::id()));
 }
 
 #[test]

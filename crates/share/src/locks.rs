@@ -1,6 +1,6 @@
 //! Byte-range locks. They bind every program on the drive, as on any Windows volume, and live in
 //! the server only: Linux filesystems don't store them.
-use crate::{conn::Waiter, lock, status::*, wire::Range};
+use crate::{budget::{Budget, Part}, conn::Waiter, lock, status::*, wire::Range};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -24,13 +24,28 @@ struct Waiting {
     range: Range,
 }
 
-#[derive(Default)]
 struct File {
     held: Vec<Held>,
     waiting: VecDeque<Waiting>,
+    room: Part,
 }
 
 impl File {
+    fn len(&self) -> usize {
+        self.held.len() + self.waiting.len()
+    }
+
+    /// After locks have gone. Lists keep their memory otherwise.
+    fn tidy(&mut self) {
+        self.room.hold(self.len());
+        if self.held.capacity() > 4 * self.held.len() + 16 {
+            self.held.shrink_to_fit();
+        }
+        if self.waiting.capacity() > 4 * self.waiting.len() + 16 {
+            self.waiting.shrink_to_fit();
+        }
+    }
+
     fn free(&self, handle: u64, r: Range) -> bool {
         let exclusive = r.flags & EXCLUSIVE != 0;
         // A shared lock may lie on an exclusive one of the same handle, but not the other way round.
@@ -64,8 +79,8 @@ fn held(handle: u64, r: Range) -> Held {
 }
 
 /// The locks of all files of a volume, by the number that all opens of a file share.
-#[derive(Default)]
 pub struct Locks {
+    room: Budget,
     files: Mutex<HashMap<u64, File>>,
     count: AtomicUsize,
 }
@@ -77,10 +92,19 @@ pub enum Outcome {
 }
 
 impl Locks {
-    fn update<T>(&self, change: impl FnOnce(&mut HashMap<u64, File>) -> T) -> T {
+    pub fn new(room: Budget) -> Locks {
+        Locks { room, files: Mutex::default(), count: AtomicUsize::new(0) }
+    }
+
+    /// Changes the locks of one file.
+    fn update<T>(&self, node: u64, change: impl FnOnce(&mut File) -> T) -> T {
         let mut files = lock(&self.files);
-        let r = change(&mut files);
-        files.retain(|_, f| !f.held.is_empty() || !f.waiting.is_empty());
+        let f = files.entry(node).or_insert_with(|| File { held: vec![], waiting: VecDeque::new(), room: self.room.part() });
+        let r = change(f);
+        f.tidy();
+        if f.len() == 0 {
+            files.remove(&node);
+        }
         self.count.store(files.len(), SeqCst);
         r
     }
@@ -96,9 +120,9 @@ impl Locks {
         if ranges.iter().any(|r| !matches!(r.flags & !AT_ONCE, 1 | EXCLUSIVE)) || (ranges.len() > 1 && ranges.iter().any(|r| r.flags & AT_ONCE == 0)) {
             return Outcome::Now(INVALID_PARAMETER);
         }
-        self.update(|files| {
-            let f = files.entry(node).or_default();
-            if f.held.len() + f.waiting.len() + ranges.len() > MAX_HELD {
+        self.update(node, |f| {
+            let all = f.len() + ranges.len();
+            if all > MAX_HELD || !f.room.hold(all) {
                 return Outcome::Now(INSUFFICIENT_RESOURCES);
             }
             let before = f.held.len();
@@ -123,8 +147,7 @@ impl Locks {
     }
 
     fn unlock(&self, node: u64, handle: u64, ranges: &[Range]) -> u32 {
-        let (status, done) = self.update(|files| {
-            let Some(f) = files.get_mut(&node) else { return (RANGE_NOT_LOCKED, vec![]) };
+        let (status, done) = self.update(node, |f| {
             for r in ranges {
                 let same = |h: &Held| h.handle == handle && h.start == r.offset && h.end == r.offset + r.length;
                 match f.held.iter().position(same) {
@@ -155,8 +178,7 @@ impl Locks {
         if self.count.load(SeqCst) == 0 {
             return;
         }
-        let (gone, done) = self.update(|files| {
-            let Some(f) = files.get_mut(&node) else { return (vec![], vec![]) };
+        let (gone, done) = self.update(node, |f| {
             f.held.retain(|h| h.handle != handle);
             let (gone, rest) = std::mem::take(&mut f.waiting).into_iter().partition::<Vec<_>, _>(|w| w.handle == handle);
             f.waiting = rest.into();
@@ -169,19 +191,17 @@ impl Locks {
     }
 
     /// Takes back a request that was cancelled.
-    pub fn forget(&self, id: u64) {
-        let done = self.update(|files| {
-            files.values_mut().flat_map(|f| {
-                f.waiting.retain(|w| w.who.id != id);
-                f.wake()
-            }).collect::<Vec<_>>()
+    pub fn forget(&self, node: u64, id: u64) {
+        let done = self.update(node, |f| {
+            f.waiting.retain(|w| w.who.id != id);
+            f.wake()
         });
         done.into_iter().for_each(granted);
     }
 
     /// The volume goes away.
     pub fn end(&self) {
-        for (_, f) in std::mem::take(&mut *lock(&self.files)) {
+        for f in std::mem::take(&mut *lock(&self.files)).into_values() {
             for w in f.waiting {
                 w.who.done(NETWORK_NAME_DELETED, vec![]);
             }

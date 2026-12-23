@@ -3,7 +3,7 @@
 //! part checks what each handle may do, because the volume leaves that to its caller.
 use crate::notify::{self, Watch};
 use crate::wire::{self, Create, Malformed, MAX_IO};
-use crate::{conn::Waiter, lock, locks::Outcome, status::*, Share, Volume};
+use crate::{budget::Part, conn::Waiter, lock, locks::Outcome, status::*, Share, Volume};
 use nixmount_drive::direct::{Change, Opened};
 use nixmount_protocol::reply::{FileInfo, Status, CREATED, DIRECTORY};
 use nixmount_protocol::request::*;
@@ -17,6 +17,9 @@ pub const READ_ONLY: u32 = 0x0012_00a9;
 pub const FULL: u32 = 0x001f_01ff;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const SEPARATOR: u16 = b'\\' as u16;
+
+/// What an open file or folder takes in memory, beside its path.
+const EACH: usize = 1024;
 
 const OPTION_DIRECTORY: u32 = 1;
 const OPTION_WRITE_THROUGH: u32 = 2;
@@ -43,6 +46,7 @@ pub struct Handle {
     closed: AtomicBool,
     /// Written to since the last news about it, and when that was.
     news: Mutex<(bool, Option<Instant>)>,
+    _room: Part,
 }
 
 impl Drop for Handle {
@@ -120,6 +124,12 @@ impl Handle {
         let flags = flags.iter().filter(|(option, _)| c.options & option != 0).fold(0, |all, (_, flag)| all | flag);
         let mut args = OpenArgs { rights: specific(c.access), attributes: c.attributes as u16, share: c.share as u8 & 7, disposition, flags };
         let any = c.access & MAXIMUM_ALLOWED != 0;
+        // The path is kept as text for as long as this is open, and once more if it is watched.
+        // The one on disk can only differ from it in case.
+        let mut room = share.budgets.files.part();
+        if !room.hold(EACH + c.name.len() * 6) {
+            return Err(INSUFFICIENT_RESOURCES);
+        }
         if (args.rights == 0 && !any) || (args.flags & DELETE_ON_CLOSE != 0 && args.rights & DELETE == 0 && !any) {
             return Err(ACCESS_DENIED);
         }
@@ -156,6 +166,7 @@ impl Handle {
             watch: OnceLock::new(),
             closed: AtomicBool::new(false),
             news: Mutex::default(),
+            _room: room,
         });
         if h.busy() {
             share.busy.fetch_add(1, SeqCst);
@@ -259,7 +270,7 @@ impl Handle {
     pub fn forget(&self, id: u64) {
         match self.watch.get() {
             Some(w) => w.forget(id),
-            None => self.share.locks.forget(id),
+            None => self.share.locks.forget(self.node, id),
         }
     }
 

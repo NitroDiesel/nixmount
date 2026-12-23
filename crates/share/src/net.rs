@@ -2,15 +2,16 @@
 #![allow(unsafe_code)]
 use crate::{conn::Conn, crypto, Door};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::os::windows::io::FromRawSocket;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR, WAIT_FAILED};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::Networking::WinSock::*;
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 
 /// Which programs may connect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,7 +37,11 @@ pub fn reserve(count: u16) -> io::Result<u16> {
         let mut token = 0;
         // SAFETY: passes the address of a local variable.
         match unsafe { CreatePersistentTcpPortReservation(first.to_be(), count, &mut token) } {
-            NO_ERROR => return Ok(first),
+            NO_ERROR if (first..first + count).all(refused) => return Ok(first),
+            NO_ERROR => {
+                last = io::Error::other("other programs can still use ports that Windows has reserved");
+                let _ = release(first, count);
+            }
             e => last = io::Error::from_raw_os_error(e as i32),
         }
         if last.kind() == io::ErrorKind::PermissionDenied {
@@ -46,9 +51,17 @@ pub fn reserve(count: u16) -> io::Result<u16> {
     Err(last)
 }
 
-/// Whether exactly these ports are kept, by [`reserve`] or anyone else.
+/// Whether exactly these ports are kept, and Windows really refuses them to others. It also finds
+/// ranges that it only leaves out when it picks a port itself. Anybody can listen in those.
 pub fn reserved(first: u16, count: u16) -> bool {
-    token(first, count).is_ok()
+    token(first, count).is_ok() && (first..first + count).all(refused)
+}
+
+/// Whether Windows refuses this port to a program that doesn't show a reservation for it. Even one
+/// that runs as SYSTEM, so what this finds holds for everybody. A port that is merely in use gets
+/// another error.
+fn refused(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err_and(|e| e.raw_os_error() == Some(WSAEACCES))
 }
 
 fn token(first: u16, count: u16) -> io::Result<u64> {
@@ -88,6 +101,11 @@ pub fn listen(port: Port) -> io::Result<TcpListener> {
             let token = token(first, count)?;
             let mut none = Err(io::ErrorKind::InvalidInput.into());
             for port in (0..count).map(|n| first + (prefer % count + n) % count) {
+                // Both together show that the port is kept, and that nobody had it before.
+                if !refused(port) {
+                    none = Err(io::Error::other("other programs could take the server's port"));
+                    continue;
+                }
                 none = listen_on(port, Some(token));
                 if none.is_ok() {
                     break;
@@ -170,24 +188,85 @@ pub fn listener(on: u16) -> Option<u32> {
 }
 
 /// The process at the other end of a connection from this PC.
-fn owner(peer: SocketAddr, ours: u16) -> Option<u32> {
-    let row = |r: &MIB_TCPROW_OWNER_PID| port(r.dwLocalPort) == peer.port() && port(r.dwRemotePort) == ours && r.dwLocalAddr == u32::from(Ipv4Addr::LOCALHOST).to_be();
-    table(TCP_TABLE_OWNER_PID_CONNECTIONS).into_iter().find(row).map(|r| r.dwOwningPid)
+pub fn owner(peer: SocketAddr, ours: u16) -> Option<u32> {
+    // A program can use the same port of its own towards another address, such as 127.0.0.2.
+    let home = u32::from(Ipv4Addr::LOCALHOST).to_be();
+    let ends = |r: &MIB_TCPROW_OWNER_PID| (r.dwLocalAddr, port(r.dwLocalPort), r.dwRemoteAddr, port(r.dwRemotePort));
+    table(TCP_TABLE_OWNER_PID_CONNECTIONS).into_iter().find(|r| ends(r) == (home, peer.port(), home, ours)).map(|r| r.dwOwningPid)
 }
 
-pub fn serve(listener: &TcpListener, port: u16, peers: Peers, door: &Arc<Door>) {
-    loop {
-        let conn = listener.accept();
-        if door.closed.load(SeqCst) {
+/// Lets the thread that waits for connections go.
+pub struct Stop(OwnedHandle);
+
+impl Stop {
+    pub fn now(&self) {
+        // SAFETY: the event is open for as long as this exists.
+        unsafe { SetEvent(self.0.as_raw_handle()) };
+    }
+}
+
+/// The door as its own thread sees it.
+pub struct Entrance {
+    listener: TcpListener,
+    /// Set when somebody knocks.
+    ready: OwnedHandle,
+    stop: OwnedHandle,
+}
+
+fn event() -> io::Result<OwnedHandle> {
+    // SAFETY: the handle is new, and owned from here on.
+    unsafe {
+        let h = CreateEventW(null(), 0, 0, null());
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(h))
+    }
+}
+
+/// Events for connections, or none.
+fn notify_of(s: &impl AsRawSocket, event: Option<&OwnedHandle>) -> io::Result<()> {
+    let (event, what) = event.map_or((0, 0), |e| (e.as_raw_handle() as isize, FD_ACCEPT as i32));
+    // SAFETY: the socket and the event, if there is one, are open.
+    if unsafe { WSAEventSelect(s.as_raw_socket() as SOCKET, event, what) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl Entrance {
+    pub fn new(listener: TcpListener) -> io::Result<(Entrance, Stop)> {
+        let (ready, stop) = (event()?, event()?);
+        let other = stop.try_clone()?;
+        notify_of(&listener, Some(&ready))?;
+        Ok((Entrance { listener, ready, stop }, Stop(other)))
+    }
+
+    /// Waits for connections until told to stop. The port is free once this is done and gone.
+    pub fn serve(self, port: u16, peers: Peers, door: &Arc<Door>) {
+        let events = [self.stop.as_raw_handle(), self.ready.as_raw_handle()];
+        while !door.closed.load(SeqCst) {
+            match self.listener.accept() {
+                Ok((stream, peer)) => Entrance::welcome(stream, peer, port, peers, door),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // SAFETY: both events are open.
+                    if unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) } == WAIT_FAILED {
+                        return;
+                    }
+                }
+                // Out of memory or sockets. Give others a chance.
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    fn welcome(stream: TcpStream, peer: SocketAddr, port: u16, peers: Peers, door: &Arc<Door>) {
+        if peers == Peers::Windows && owner(peer, port) != Some(SYSTEM) {
             return;
         }
-        let Ok((stream, peer)) = conn else {
-            // Out of memory or sockets. Give others a chance.
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
-        };
-        if peers == Peers::Windows && owner(peer, port) != Some(SYSTEM) {
-            continue;
+        // It has taken over from the listener that nothing on it blocks.
+        if notify_of(&stream, None).and_then(|()| stream.set_nonblocking(false)).is_err() {
+            return;
         }
         let _ = stream.set_nodelay(true);
         let conn = Conn::new(door.clone(), stream);
@@ -198,13 +277,7 @@ pub fn serve(listener: &TcpListener, port: u16, peers: Peers, door: &Arc<Door>) 
     }
 }
 
-/// Wakes the thread that waits for connections. False if that didn't work.
-pub fn knock(port: u16) -> bool {
-    let at = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&at, Duration::from_secs(1)).is_ok()
-}
-
-/// Tries to take a port that is in use, as another program would. True if that works.
+/// Tries to take a port as another program would, without a reservation. True if that works.
 #[cfg(test)]
 pub fn squat(address: &str, port: u16, reuse: bool) -> bool {
     let address = SOCKADDR_IN {

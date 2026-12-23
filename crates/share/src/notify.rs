@@ -1,5 +1,5 @@
 //! Tells programs such as Explorer what changed in the folders they watch.
-use crate::{conn::Waiter, lock, status::*};
+use crate::{budget::{Budget, Part}, conn::Waiter, lock, status::*};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -17,9 +17,11 @@ pub const MODIFIED: u32 = 3;
 pub const RENAMED_FROM: u32 = 4;
 pub const RENAMED_TO: u32 = 5;
 
-/// Kept per folder for a program that is slow to ask. Beyond it, that program is told to look at
-/// the whole folder again.
+/// Kept per folder for a program that is slow to ask. Beyond it, or when all folders together have
+/// used up what there is for the person, that program is told to look at the whole folder again.
 const MAX_KEPT: usize = 32 * 1024;
+/// What one change takes in memory, beside its name.
+const EACH: usize = 64;
 const SEPARATOR: u16 = b'\\' as u16;
 
 /// One folder handle that is being watched. What to report is settled by its first request.
@@ -29,11 +31,12 @@ pub struct Watch {
     state: Mutex<State>,
 }
 
-#[derive(Default)]
 struct State {
     folder: Vec<u16>,
     events: VecDeque<(u32, Vec<u16>)>,
+    /// Of the answer that they make.
     size: usize,
+    room: Part,
     /// Too much happened to keep it all.
     lost: bool,
     waiting: VecDeque<(Waiter, usize)>,
@@ -44,9 +47,28 @@ fn encoded(name: &[u16]) -> usize {
 }
 
 impl State {
+    fn keep(&mut self, action: u32, name: &[u16]) {
+        let size = self.size + encoded(name);
+        let memory = size + (self.events.len() + 1) * EACH;
+        if self.lost || size > MAX_KEPT || !self.room.hold(memory) {
+            self.clear();
+            self.lost = true;
+            return;
+        }
+        self.size = size;
+        self.events.push_back((action, name.to_vec()));
+    }
+
+    /// Gives the memory back too, which the list would otherwise keep.
+    fn clear(&mut self) -> VecDeque<(u32, Vec<u16>)> {
+        (self.size, self.lost) = (0, false);
+        self.room.hold(0);
+        std::mem::take(&mut self.events)
+    }
+
     fn take(&mut self, max: usize) -> Option<(u32, Vec<u8>)> {
         if self.lost || self.size > max {
-            (self.events, self.size, self.lost) = (VecDeque::new(), 0, false);
+            self.clear();
             return Some((NOTIFY_ENUM_DIR, vec![]));
         }
         if self.events.is_empty() {
@@ -54,7 +76,7 @@ impl State {
         }
         let mut out = vec![0; 8];
         let mut last = 0;
-        for (i, (action, name)) in self.events.drain(..).enumerate() {
+        for (i, (action, name)) in self.clear().into_iter().enumerate() {
             let at = out.len();
             if i > 0 {
                 out[last..last + 4].copy_from_slice(&((at - last) as u32).to_le_bytes());
@@ -66,7 +88,6 @@ impl State {
             out.extend(name.iter().flat_map(|u| u.to_le_bytes()));
             out.resize(out.len().next_multiple_of(4), 0);
         }
-        self.size = 0;
         let len = out.len() as u32 - 8;
         out[..2].copy_from_slice(&9u16.to_le_bytes());
         out[2..4].copy_from_slice(&72u16.to_le_bytes());
@@ -99,16 +120,27 @@ impl Watch {
 }
 
 /// All watched folders of a volume.
-#[derive(Default)]
 pub struct Watches {
+    room: Budget,
     all: Mutex<Vec<Arc<Watch>>>,
     /// Spares everyone the lock while nobody watches.
     count: AtomicUsize,
 }
 
 impl Watches {
+    pub fn new(room: Budget) -> Watches {
+        Watches { room, all: Mutex::default(), count: AtomicUsize::new(0) }
+    }
+
     pub fn add(&self, folder: Vec<u16>, tree: bool, filter: u32) -> Arc<Watch> {
-        let w = Arc::new(Watch { tree, filter, state: Mutex::new(State { folder, ..State::default() }) });
+        let w = Arc::new(Watch { tree, filter, state: Mutex::new(State {
+            folder,
+            events: VecDeque::new(),
+            size: 0,
+            room: self.room.part(),
+            lost: false,
+            waiting: VecDeque::new(),
+        }) });
         let mut all = lock(&self.all);
         all.push(w.clone());
         self.count.store(all.len(), SeqCst);
@@ -144,12 +176,7 @@ impl Watches {
             if s.events.back().is_some_and(|(a, n)| *a == action && action == MODIFIED && n == name) {
                 continue;
             }
-            if s.size + encoded(name) > MAX_KEPT {
-                (s.events, s.size, s.lost) = (VecDeque::new(), 0, true);
-            } else if !s.lost {
-                s.size += encoded(name);
-                s.events.push_back((action, name.to_vec()));
-            }
+            s.keep(action, name);
             // A renamed file is told in one piece: its new name follows at once.
             if action != RENAMED_FROM {
                 if let Some((who, max)) = s.waiting.pop_front() {
