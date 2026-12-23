@@ -13,7 +13,7 @@ use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::System::Threading::*;
 
 /// How many ports the lab keeps.
-const PORTS: u16 = 4;
+const PORTS: u16 = 8;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 

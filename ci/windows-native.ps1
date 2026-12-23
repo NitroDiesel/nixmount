@@ -1,9 +1,11 @@
-# Run only on a fresh, elevated CI runner with Client-ProjFS enabled.
+# Run only on a fresh, elevated CI runner. Before Windows 11 24H2 and Server 2025 it needs
+# Client-ProjFS enabled, and tests the read-only views. From there on it tests drives.
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/nixmount.exe).Path
 $tool = (Resolve-Path target/x86_64-pc-windows-msvc/release/nixmount-image.exe).Path
 $out = (New-Item -ItemType Directory -Path "target/native-$([Guid]::NewGuid())").FullName
 $letter = 'R:'
+$drives = [Environment]::OSVersion.Version.Build -ge 26100
 if (Test-Path 'R:\') { throw 'Drive R is occupied' }
 if (Get-Service NixMount -ErrorAction SilentlyContinue) { throw 'NixMount is already installed' }
 $driver = "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll"
@@ -39,7 +41,7 @@ try {
         $file = [IO.File]::Create($path)
         try { $gz.CopyTo($file) } finally { $file.Dispose(); $gz.Dispose(); $stream.Dispose() }
         $hash = (Get-FileHash $path).Hash
-        Assert-Refused mount $path $letter --rw
+        if (!$drives) { Assert-Refused mount $path $letter --rw }
         Invoke-NativeMount mount $path $letter
         try {
             if ((Get-ChildItem 'R:\' -Filter '*.txt').Name -notcontains 'hello.txt') { throw 'Enumeration failed' }
@@ -51,7 +53,31 @@ try {
             Invoke-NativeMount scrub $letter
         } finally { Invoke-NativeMount unmount $letter }
         if (Test-Path 'R:\') { throw 'Drive letter leaked' }
-        if ((Get-FileHash $path).Hash -ne $hash) { throw 'Projection altered source image' }
+        if ((Get-FileHash $path).Hash -ne $hash) { throw 'A read-only mount altered the image' }
+        if ($drives) {
+            Invoke-NativeMount mount $path $letter --rw
+            try {
+                New-Item -ItemType Directory 'R:\new folder' | Out-Null
+                Copy-Item -LiteralPath $exe -Destination 'R:\new folder\program.tmp'
+                Rename-Item 'R:\new folder\program.tmp' 'program.exe'
+                [IO.File]::WriteAllText('R:\new folder\note.txt', 'first')
+                [IO.File]::AppendAllText('R:\new folder\note.txt', ' and second')
+                [IO.File]::WriteAllText('R:\gone.txt', 'gone')
+                Remove-Item 'R:\gone.txt'
+                # Windows must sign in to the service and nothing else, and only from this PC.
+                $service = (Get-CimInstance Win32_Service -Filter "Name='NixMount'").ProcessId
+                $listening = @((Get-NetTCPConnection -State Listen -OwningProcess $service).LocalAddress)
+                if ($listening.Count -ne 1 -or $listening[0] -ne '127.0.0.1') { throw "Listening on $listening" }
+            } finally { Invoke-NativeMount unmount $letter }
+            if (Test-Path 'R:\') { throw 'Drive letter leaked' }
+            Invoke-NativeMount mount $path $letter
+            try {
+                if ((Get-Content 'R:\new folder\note.txt') -ne 'first and second') { throw 'The note is wrong' }
+                if ((Get-FileHash 'R:\new folder\program.exe').Hash -ne (Get-FileHash $exe).Hash) { throw 'The copy is wrong' }
+                if (Test-Path 'R:\gone.txt') { throw 'A deleted file is back' }
+            } finally { Invoke-NativeMount unmount $letter }
+            $hash = (Get-FileHash $path).Hash
+        }
         $info = & $tool info $path | Out-String
         if ($info -notmatch '[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}') { throw 'Image identity missing' }
         $uuid = $Matches[0]

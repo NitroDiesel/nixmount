@@ -79,6 +79,24 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The first server version whose network client can reach the service's drives.
+  drives:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: ./ci/windows-build.ps1
+      - name: Writable drives on disposable images
+        shell: pwsh
+        run: ./ci/windows-native.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drive-images
+          path: target/verified-images
+          if-no-files-found: error
+          retention-days: 3
+
   driver:
     runs-on: windows-2022
     timeout-minutes: 15
@@ -95,13 +113,16 @@ jobs:
         run: cargo run --locked -p nixmount-drive --example driver_lab
 
   verify:
-    needs: native
+    needs: [native, drives]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      matrix:
+        images: [e2e-images, drive-images]
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: e2e-images
+          name: ${{ matrix.images }}
           path: e2e
       - run: sudo apt-get update && sudo apt-get install -y e2fsprogs btrfs-progs
       - run: e2fsck -fn -E no_optimize_extents e2e/ext4-default.img

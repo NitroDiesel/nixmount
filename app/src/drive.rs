@@ -29,7 +29,10 @@ const STILL_WRITING: &str = "the disk is taking too long to finish writing";
 /// server for all couldn't do: Windows' client would let two people share a connection to it.
 const PORTS: u16 = 8;
 /// How long Windows gets to connect. It can need a moment after a server went away.
-const MAP_LIMIT: Duration = Duration::from_secs(5);
+const MAP_LIMIT: Duration = Duration::from_secs(15);
+/// Windows also counts folders as open, and Explorer keeps some for as long as it shows a drive.
+/// If no file was open and nothing was read or written for this long, they needn't stop anybody.
+const QUIET: Duration = Duration::from_secs(1);
 /// How often a drive looks whether its letter is still there.
 const LOOK: Duration = Duration::from_secs(2);
 
@@ -195,15 +198,21 @@ pub struct Control {
 }
 
 impl Control {
-    /// Waits until nothing on the drive is in use and then takes the letter away. False if
+    /// Waits until no file on the drive is in use and then takes the letter away. False if
     /// something still is after `patience`, and then the letter stays.
     pub fn release(&self, patience: Duration) -> Result<bool, String> {
         let end = Instant::now() + patience;
         let _moving = lock(&self.moving);
+        let traffic = || (self.share.counts.reads.load(Ordering::Relaxed), self.share.counts.writes.load(Ordering::Relaxed));
+        let (mut quiet, mut before) = (Instant::now(), traffic());
         // The desktop's last: there people would see it go and come back.
         for (i, seat) in self.seats.iter().enumerate().rev() {
             loop {
-                let e = match seat.act(|| map::remove(self.letter, false)).and_then(|r| r) {
+                let now = traffic();
+                if self.share.in_use() > 0 || now != before {
+                    (quiet, before) = (Instant::now(), now);
+                }
+                let e = match seat.act(|| map::remove(self.letter, quiet.elapsed() >= QUIET)).and_then(|r| r) {
                     Ok(()) => break,
                     Err(e) => e,
                 };
