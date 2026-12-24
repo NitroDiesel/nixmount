@@ -15,6 +15,8 @@ mod compress;
 mod cow;
 mod file;
 mod inode;
+#[cfg(all(test, windows))]
+mod large_io;
 mod mount;
 mod ops;
 mod refs;
@@ -54,6 +56,10 @@ pub const K_FREE_SPACE_BITMAP: u8 = 200;
 pub const K_DEV_EXTENT: u8 = 204;
 pub const K_DEV_ITEM: u8 = 216;
 pub const K_CHUNK_ITEM: u8 = 228;
+/// A balance that hasn't finished, in the root tree.
+pub const K_BALANCE: u8 = 248;
+/// The latest device replace, finished or not, in the device tree.
+pub const K_DEV_REPLACE: u8 = 250;
 pub const K_UUID_SUBVOL: u8 = 251;
 
 pub const ROOT_TREE: u64 = 1;
@@ -70,6 +76,8 @@ pub const BLOCK_GROUP_TREE: u64 = 11;
 pub const FIRST_FREE: u64 = 256;
 pub const LAST_FREE: u64 = u64::MAX - 256;
 pub const CSUM_OBJECTID: u64 = -10i64 as u64;
+pub const BALANCE_OBJECTID: u64 = -4i64 as u64;
+pub const RELOC_TREE: u64 = -8i64 as u64;
 
 /// A B-tree key.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
@@ -90,6 +98,8 @@ impl Key {
 pub struct Root {
     pub bytenr: u64,
     pub level: u8,
+    /// Generation the root block must carry. An older one is a write its device lost.
+    pub gen: u64,
 }
 
 /// Mutable volume state.

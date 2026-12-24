@@ -417,7 +417,7 @@ fn verify(dev: Arc<dyn BlockDev>) {
     match result {
         Ok(rep) => {
             let (gb, secs) = (rep.scanned_bytes as f64 / 1e9, t.elapsed().as_secs_f64());
-            println!("checksums: {gb:.1} GB verified in {secs:.0} s ({:.0} MB/s), {} errors", gb * 1000.0 / secs.max(0.001), rep.errors.len());
+            println!("checksums: {gb:.1} GB verified in {secs:.0} s ({:.0} MB/s), {} errors", gb * 1000.0 / secs.max(0.001), rep.error_count);
             for e in rep.errors.iter().take(10) {
                 println!("  {}", plain(&FsError::Corrupt(e.clone())));
             }

@@ -43,6 +43,22 @@ impl BlockCache {
         g.cold.remove(&k);
     }
 
+    /// Invalidate both generations under one lock. Large extents often have few
+    /// cached blocks, while freeing a single block should remain constant time.
+    pub fn remove_range(&self, range: std::ops::Range<u64>) {
+        let mut g = self.gens.lock().unwrap_or_else(|e| e.into_inner());
+        let Gens { hot, cold } = &mut *g;
+        for map in [hot, cold] {
+            if range.end.saturating_sub(range.start) > map.capacity() as u64 {
+                map.retain(|k, _| !range.contains(k));
+            } else {
+                for k in range.clone() {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+
     pub fn clear(&self) {
         let mut g = self.gens.lock().unwrap_or_else(|e| e.into_inner());
         g.hot.clear();

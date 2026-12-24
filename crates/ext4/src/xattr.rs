@@ -5,6 +5,10 @@ use fscore::{crc32c_raw, FsError, Le, LeMut};
 
 const MAGIC: u32 = 0xEA02_0000;
 
+/// The most memory one file's attributes may take. Linux allows 64 KiB for each, but nothing keeps
+/// a crafted file from naming the same large value thousands of times.
+const MAX_TOTAL: usize = 16 << 20;
+
 pub struct Xattr {
     pub name: Vec<u8>,
     pub value: Vec<u8>,
@@ -26,9 +30,11 @@ fn prefix(index: u8) -> &'static str {
 impl Fs {
     /// Decodes an entry table at `o`; values are relative to `vbase`.
     fn parse_xattrs(&self, region: &[u8], mut o: usize, vbase: usize, out: &mut Vec<Xattr>) -> Result<()> {
+        let mut room = MAX_TOTAL.saturating_sub(out.iter().map(|x| x.value.len()).sum());
         while o + 16 <= region.len() && region.u32_at(o) != 0 {
             let (nlen, idx) = (region.u8_at(o) as usize, region.u8_at(o + 1));
             let (voff, vinum, vsize) = (region.u16_at(o + 2) as usize, region.u32_at(o + 4), region.u32_at(o + 8) as usize);
+            room = room.checked_sub(vsize).ok_or_else(|| FsError::Corrupt("extended attributes too large".into()))?;
             let name = region.get(o + 16..o + 16 + nlen).ok_or_else(|| FsError::Corrupt("xattr name overruns".into()))?;
             let mut full = prefix(idx).as_bytes().to_vec();
             full.extend_from_slice(name);
@@ -47,11 +53,8 @@ impl Fs {
     }
 
     fn read_ea_inode(&self, ino: u32, size: usize) -> Result<Vec<u8>> {
-        if size > 64 << 20 {
-            return corrupt("xattr value too large");
-        }
         let raw = self.inode(ino)?;
-        let mut v = vec![0; size];
+        let mut v = fscore::zeroed(size)?;
         let n = self.read_data(ino, &raw, 0, &mut v)?;
         v.truncate(n);
         Ok(v)

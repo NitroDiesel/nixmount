@@ -7,6 +7,9 @@ pub const ZLIB: u8 = 1;
 pub const LZO: u8 = 2;
 pub const ZSTD: u8 = 3;
 
+/// How much memory a zstd stream may ask for up front. Linux gives it 128 KiB.
+const MAX_WINDOW: u64 = 1 << 20;
+
 fn bad<T>(what: &str) -> Result<T> {
     Err(FsError::Corrupt(format!("{what} stream is invalid")))
 }
@@ -21,7 +24,9 @@ pub fn decompress(kind: u8, src: &[u8], ram_bytes: usize, sector: usize) -> Resu
         },
         LZO => lzo_extent(src, ram_bytes, sector)?,
         ZSTD => {
-            let dec = ruzstd::decoding::StreamingDecoder::new(src);
+            let mut frame = ruzstd::decoding::FrameDecoder::new();
+            frame.set_max_window_size(MAX_WINDOW);
+            let dec = ruzstd::decoding::StreamingDecoder::new_with_decoder(src, frame);
             let Ok(dec) = dec else { return bad("zstd") };
             let mut v = Vec::with_capacity(ram_bytes);
             if dec.take(ram_bytes as u64).read_to_end(&mut v).is_err() {
@@ -170,5 +175,13 @@ mod tests {
     fn lzo_rejects_back_reference_before_start() {
         let seg = [0x40u8, 0xFF];
         assert!(lzo1x(&seg, &mut vec![], 16).is_err());
+    }
+
+    /// An empty stream that asks for a window of 128 MiB, and the same with one of 128 KiB.
+    #[test]
+    fn a_zstd_stream_cannot_ask_for_much_memory() {
+        let stream = |window| [0x28, 0xB5, 0x2F, 0xFD, 0, window, 1, 0, 0];
+        assert!(decompress(ZSTD, &stream(17 << 3), 4096, 4096).is_err());
+        assert_eq!(decompress(ZSTD, &stream(7 << 3), 4096, 4096).unwrap(), vec![0; 4096]);
     }
 }

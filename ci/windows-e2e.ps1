@@ -125,6 +125,14 @@ Check 'read-only mount serves files' ((Get-Content 'M:\hello.txt') -eq 'hello fr
 $blocked = $false
 try { Set-Content 'M:\nope.txt' 'x' -ErrorAction Stop } catch { $blocked = $true }
 Check 'read-only mount refuses writes' $blocked
+$blocked = $false
+try {
+    $writer = [IO.File]::Open($img, 'Open', 'Write', 'ReadWrite')
+    $writer.Dispose()
+} catch [IO.IOException] {
+    $blocked = ($_.Exception.HResult -band 0xffff) -eq 32
+}
+Check 'read-only mount keeps the underlying image stable' $blocked
 NixMount unmount 'M:'
 Check 'read-only mount left the image untouched' ($before -eq (Get-FileHash $img).Hash)
 

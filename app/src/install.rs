@@ -1,6 +1,7 @@
 //! One-step setup. Everything needed ships inside this executable, including the signed
 //! WinFsp installer, so a user runs one file and approves one elevation prompt.
 use crate::{config, service, wide, winfsp};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// The unmodified, Authenticode-signed installer from the WinFsp project. It stays in the
 /// executable's image and is only paged in during setup, so it costs no memory at run time.
-const WINFSP_MSI: &[u8] = include_bytes!("../res/winfsp-2.1.25156.msi");
+const WINFSP_MSI: &[u8] = include_bytes!("../res/winfsp-2.2.26323.msi");
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NixMount";
 
 /// True when this process holds a full administrator token.
@@ -63,27 +64,54 @@ fn start_menu_link() -> PathBuf {
     base.join(r"Microsoft\Windows\Start Menu\Programs\NixMount.lnk")
 }
 
-/// Runs WinFsp's installer if the driver isn't already there.
-///
-/// The MSI is written into the program folder, not a temporary one. It runs elevated, and in
-/// a folder an ordinary user can write to, it could be swapped between writing and running.
-/// A copy left behind also records that NixMount installed WinFsp, so uninstalling knows
-/// whether it is ours to remove.
+/// The MSI product codes of the two signed WinFsp releases bundled with NixMount.
+const PREVIOUS_DRIVER: &str = "{C79D9B29-3AF0-45B3-9DB9-226F3C2D2204}";
+const CURRENT_DRIVER: &str = "{6C5B526B-1884-4388-B46B-5349A211BDD4}";
+
+fn installed(product: &str) -> bool {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::{MsiQueryProductStateW, INSTALLSTATE_DEFAULT};
+    // SAFETY: wide returns a terminated product code valid for the call.
+    unsafe { MsiQueryProductStateW(wide(product).as_ptr()) == INSTALLSTATE_DEFAULT }
+}
+
+/// Only upgrade a driver we installed. Keep the old uninstaller until the new MSI succeeds.
 fn ensure_winfsp(dir: &Path) -> Result<(), String> {
-    if winfsp::driver_present() {
+    let msi = dir.join("winfsp.msi");
+    let pending = dir.join("winfsp-update.msi");
+    if pending.is_file() && installed(CURRENT_DRIVER) {
+        // Setup stopped after Windows Installer finished but before the rename.
+        return std::fs::rename(pending, msi).map_err(|e| e.to_string());
+    }
+    let upgrade = msi.is_file() && installed(PREVIOUS_DRIVER);
+    if winfsp::driver_present() && !upgrade {
         return Ok(());
     }
-    let msi = dir.join("winfsp.msi");
-    std::fs::write(&msi, WINFSP_MSI).map_err(|e| format!("could not unpack the driver: {e}"))?;
-    match run_msi("/i", &msi)? {
-        // Success, and success with a restart pending.
-        Some(0 | 1641 | 3010) => Ok(()),
-        Some(1618) => Err("another installation is running, wait for it to finish and try again".into()),
-        code => {
-            let _ = std::fs::remove_file(&msi);
-            Err(format!("the WinFsp driver failed to install (code {code:?})"))
+    std::fs::write(&pending, WINFSP_MSI).map_err(|e| format!("could not unpack the driver: {e}"))?;
+    // A nested MSI uninstall opens a separate Restart Manager session even
+    // when disabled on the parent. It can terminate the caller mid-upgrade.
+    if upgrade {
+        match run_msi("/x", &msi) {
+            Ok(Some(0 | 1641 | 3010)) => {}
+            other => {
+                let _ = std::fs::remove_file(&pending);
+                return Err(format!("could not remove the previous WinFsp driver: {other:?}"));
+            }
         }
     }
+    let result = match run_msi("/i", &pending) {
+        Ok(Some(0 | 1641 | 3010)) => return std::fs::rename(pending, msi).map_err(|e| e.to_string()),
+        Ok(Some(1618)) => "another installation is running, wait for it to finish and try again".into(),
+        Ok(code) => format!("the WinFsp driver failed to install (code {code:?})"),
+        Err(e) => e,
+    };
+    let _ = std::fs::remove_file(pending);
+    if upgrade && !installed(CURRENT_DRIVER) && !installed(PREVIOUS_DRIVER) {
+        match run_msi("/i", &msi) {
+            Ok(Some(0 | 1641 | 3010)) => {}
+            other => return Err(format!("{result}. Could not restore WinFsp 2.1: {other:?}")),
+        }
+    }
+    Err(result)
 }
 
 /// Runs Windows Installer quietly. Its Restart Manager would otherwise close whatever holds a
@@ -91,6 +119,7 @@ fn ensure_winfsp(dir: &Path) -> Result<(), String> {
 /// including whoever ran this. Disabled, a locked file just finishes at the next restart.
 fn run_msi(action: &str, msi: &Path) -> Result<Option<i32>, String> {
     let mut cmd = Command::new(system_dir().join("msiexec.exe"));
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg(action).arg(msi).args(["/qn", "/norestart", "MSIRESTARTMANAGERCONTROL=Disable"]);
     if let Some(log) = std::env::var_os("NIXMOUNT_MSI_LOG") {
         cmd.arg("/l*v").arg(log);
@@ -162,6 +191,45 @@ fn create_shortcut(exe: &Path) {
 
 /// Installs or upgrades everything. Safe to run again: each step keeps what is already right.
 pub fn install() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let result = Command::new(exe)
+        .arg("--install-worker")
+        .output()
+        .map_err(|e| format!("could not start setup: {e}"))?;
+    if result.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&result.stderr);
+    if error.trim().is_empty() {
+        return Err(format!("setup failed: {}", result.status));
+    }
+    Err(error.trim().to_owned())
+}
+
+// Reserve a file alongside the program directory, where only administrators
+// can create it. Windows deletes it when setup closes, even after a crash.
+fn setup_guard() -> Result<std::fs::File, String> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(program_dir().with_file_name("NixMount.setup.lock"))
+        .map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+                "NixMount setup is already running. Wait for it to finish.".into()
+            } else {
+                format!("could not reserve setup: {e}")
+            }
+        })
+}
+
+pub fn install_worker() -> Result<(), String> {
+    let _guard = setup_guard()?;
     let dir = program_dir();
     let dest = dir.join("nixmount.exe");
     let this = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -174,7 +242,12 @@ pub fn install() -> Result<(), String> {
         let _ = service::register(&dest);
         return Err(e);
     }
-    ensure_winfsp(&dir)?;
+    if let Err(e) = ensure_winfsp(&dir) {
+        if winfsp::driver_present() {
+            let _ = service::register(&dest);
+        }
+        return Err(e);
+    }
     service::register(&dest)?;
     create_shortcut(&dest);
     register_uninstaller(&dest, &dir)
@@ -197,6 +270,7 @@ fn replace_program(from: &Path, to: &Path) -> Result<(), String> {
 /// Removes everything `install` added, including WinFsp if NixMount was what installed it.
 /// If another program brought WinFsp, it stays.
 pub fn uninstall() -> Result<(), String> {
+    let _guard = setup_guard()?;
     let dir = program_dir();
     service::unregister()?;
     let _ = std::fs::remove_file(start_menu_link());

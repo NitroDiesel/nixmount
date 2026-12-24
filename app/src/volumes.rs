@@ -89,7 +89,7 @@ type Devices = Vec<Arc<dyn BlockDev>>;
 fn devices(target: &Target, write: bool) -> Result<Devices> {
     match target {
         Target::Image { path, partition } => {
-            let file: Arc<dyn BlockDev> = Arc::new(FileDev::open(path, write)?);
+            let file: Arc<dyn BlockDev> = Arc::new(FileDev::stable(path, write)?);
             Ok(vec![image_slice(file, *partition)?])
         }
         Target::Partition { disk, part } => Ok(vec![Arc::new(RawDev::open(*disk, *part, write)?)]),

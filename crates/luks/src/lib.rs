@@ -6,6 +6,7 @@
 mod crypto;
 mod header;
 
+use crypto::{leaving_nothing, DEEP, SHALLOW};
 use fscore::{BlockDev, FsError, Result};
 pub use header::Header;
 use std::sync::{Arc, Mutex};
@@ -57,7 +58,7 @@ impl Header {
         // A keyslot that can't be tried, say for want of memory, doesn't stop the others.
         let mut untried = None;
         for slot in &self.slots {
-            match self.try_slot(dev, slot, passphrase) {
+            match leaving_nothing::<DEEP, _>(|| self.try_slot(dev, slot, passphrase)) {
                 Ok(Some(key)) => return Ok(key),
                 Ok(None) => {}
                 Err(e) => untried = untried.or(Some(e)),
@@ -89,13 +90,16 @@ impl Header {
     /// Presents the decrypted volume. The key is checked first: a wrong one would turn
     /// every write into garbage.
     pub fn open(&self, dev: Arc<dyn BlockDev>, key: &Key) -> Result<CryptDev> {
-        if !self.digests.iter().any(|d| key_matches(d, key.as_bytes())) {
-            return Err(FsError::Unsupported("the key doesn't belong to this volume".into()));
-        }
         let s = &self.segment;
+        let cipher = leaving_nothing::<DEEP, _>(|| {
+            if !self.digests.iter().any(|d| key_matches(d, key.as_bytes())) {
+                return Err(FsError::Unsupported("the key doesn't belong to this volume".into()));
+            }
+            s.spec.cipher(key.as_bytes())
+        })?;
         Ok(CryptDev {
             inner: dev,
-            cipher: s.spec.cipher(key.as_bytes())?,
+            cipher,
             offset: s.offset,
             len: s.len,
             sector: s.sector,
@@ -126,15 +130,17 @@ pub struct CryptDev {
 impl CryptDev {
     /// dm-crypt numbers sectors in 512-byte units whatever the encryption sector size.
     fn crypt(&self, at: u64, buf: &mut [u8], encrypt: bool) {
-        for (i, s) in buf.chunks_mut(self.sector as usize).enumerate() {
-            // Wrapping, as dm-crypt does: the tweak comes from the header and can be anything.
-            let n = ((at + i as u64 * self.sector) / 512).wrapping_add(self.iv_tweak);
-            if encrypt {
-                self.cipher.encrypt(n, s);
-            } else {
-                self.cipher.decrypt(n, s);
+        leaving_nothing::<SHALLOW, _>(|| {
+            for (i, s) in buf.chunks_mut(self.sector as usize).enumerate() {
+                // Wrapping, as dm-crypt does: the tweak comes from the header and can be anything.
+                let n = ((at + i as u64 * self.sector) / 512).wrapping_add(self.iv_tweak);
+                if encrypt {
+                    self.cipher.encrypt(n, s);
+                } else {
+                    self.cipher.decrypt(n, s);
+                }
             }
-        }
+        });
     }
 
     fn check(&self, off: u64, n: usize) -> Result<()> {

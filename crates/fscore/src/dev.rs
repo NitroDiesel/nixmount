@@ -27,17 +27,57 @@ pub struct FileDev {
 }
 
 impl FileDev {
+    /// Exclusive new scratch image for integration tests. Never open a preexisting
+    /// object and never resolve the pathname again for writing or cleanup.
+    #[cfg(all(windows, feature = "testkit"))]
+    pub fn scratch_image(path: &Path, len: u64) -> Result<Self> {
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        Self::create_exclusive(path, len, FILE_FLAG_DELETE_ON_CLOSE)
+    }
+
+    /// Keep a disposable test generation for read-only verification after
+    /// reboot. Like scratch_image, never acquire an existing file for writes.
+    #[cfg(all(windows, feature = "testkit"))]
+    pub fn new_lab_image(path: &Path, len: u64) -> Result<Self> {
+        Self::create_exclusive(path, len, 0)
+    }
+
+    #[cfg(all(windows, feature = "testkit"))]
+    fn create_exclusive(path: &Path, len: u64, flags: u32) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = OpenOptions::new().create_new(true).read(true).write(true)
+            .share_mode(0).custom_flags(flags).open(path)?;
+        file.set_len(len)?;
+        Ok(Self { file, len, writable: true })
+    }
+
     /// Opening for writing shuts out every other writer, as locking a partition does: two
     /// programs writing one image would destroy it. Readers are still let in.
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
+        Self::open_impl(path, writable, false)
+    }
+
+    /// A filesystem view must not outlive its generation. On Windows deny other
+    /// writers even for a reader, and request exclusive access when importing.
+    pub fn stable(path: &Path, writable: bool) -> Result<Self> {
+        Self::open_impl(path, writable, true)
+    }
+
+    /// An image somebody else opened, for example with the rights of another user. The path is
+    /// never looked up again. The caller decides what it shares.
+    pub fn from_file(file: File, writable: bool) -> Result<Self> {
+        Ok(FileDev { len: file.metadata()?.len(), file, writable })
+    }
+
+    fn open_impl(path: &Path, writable: bool, stable: bool) -> Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true).write(writable);
         #[cfg(windows)]
-        if writable {
+        if writable || stable {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_SHARE_READ: u32 = 1;
             const ERROR_SHARING_VIOLATION: i32 = 32;
-            options.share_mode(FILE_SHARE_READ);
+            options.share_mode(if writable && stable { 0 } else { FILE_SHARE_READ });
             return match options.open(path) {
                 Ok(file) => Ok(FileDev { len: file.metadata()?.len(), file, writable }),
                 Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
@@ -47,6 +87,11 @@ impl FileDev {
             };
         }
         let file = options.open(path)?;
+        #[cfg(unix)]
+        if stable {
+            let lock = if writable { file.try_lock() } else { file.try_lock_shared() };
+            lock.map_err(std::io::Error::from)?;
+        }
         let len = file.metadata()?.len();
         Ok(FileDev { file, len, writable })
     }
@@ -71,6 +116,7 @@ fn pwrite(f: &File, mut off: u64, mut buf: &[u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = f.seek_write(buf, off)?;
+        if n == 0 { return Err(std::io::ErrorKind::WriteZero.into()); }
         off += n as u64;
         buf = &buf[n..];
     }
@@ -94,6 +140,9 @@ impl BlockDev for FileDev {
     fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
         if !self.writable {
             return Err(FsError::ReadOnly);
+        }
+        if off.checked_add(data.len() as u64).is_none_or(|end| end > self.len) {
+            return Err(FsError::Corrupt("write past end of image".into()));
         }
         Ok(pwrite(&self.file, off, data)?)
     }
@@ -163,7 +212,8 @@ impl SliceDev {
         if end.is_none_or(|e| e > self.len) {
             return Err(FsError::Corrupt(format!("access at {off:#x} is outside the partition")));
         }
-        Ok(self.start + off)
+        self.start.checked_add(off).filter(|at| at.checked_add(n as u64).is_some_and(|end| end <= self.inner.len()))
+            .ok_or_else(|| FsError::Corrupt("partition outside device".into()))
     }
 }
 
@@ -203,7 +253,14 @@ mod tests {
         reader.read_at(0, &mut b).unwrap();
         assert_eq!(&b, b"x");
         drop((writer, reader));
-        FileDev::open(&path, true).unwrap();
+        let view = FileDev::stable(&path, false).unwrap();
+        assert!(FileDev::stable(&path, true).is_err());
+        drop(view);
+        let exclusive = FileDev::stable(&path, true).unwrap();
+        assert!(FileDev::stable(&path, false).is_err());
+        assert!(exclusive.write_at(4096, b"x").is_err());
+        drop(exclusive);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
         std::fs::remove_file(&path).unwrap();
     }
 }

@@ -105,7 +105,16 @@ pub struct ScrubState {
     pub total: u64,
     pub scanned_bytes: u64,
     pub repaired: u64,
+    #[serde(default)]
+    pub error_count: u64,
     pub errors: Vec<String>,
+}
+
+impl ScrubState {
+    pub fn total_errors(&self) -> u64 {
+        // Older services only sent the list.
+        self.error_count.max(self.errors.len() as u64)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

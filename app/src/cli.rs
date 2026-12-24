@@ -403,12 +403,20 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
         "automount" => {
             let write = take_flag(&mut args, "--rw");
             let (mode, target) = (args.first().cloned().ok_or(USAGE)?, args.get(1).cloned().ok_or(USAGE)?);
-            if volumes::luks_header(&parse_target(&target)).is_some() {
-                return Err(crate::service::NO_AUTO_ENCRYPTED.into());
-            }
-            let uuid = open_for_reading(&target)?.info().uuid;
+            let device = parse_target(&target);
+            // A writable mount owns the image exclusively. Use its live identity.
+            let live = match call(&Request::Scan)? {
+                Response::Volumes(v) => v.into_iter().find(|v| v.target == device && v.error.is_none()),
+                _ => None,
+            };
+            let uuid = match live {
+                Some(v) if v.encrypted => return Err(crate::service::NO_AUTO_ENCRYPTED.into()),
+                Some(v) if !v.uuid.is_empty() => v.uuid,
+                _ if volumes::luks_header(&device).is_some() => return Err(crate::service::NO_AUTO_ENCRYPTED.into()),
+                _ => open_for_reading(&target)?.info().uuid,
+            };
             let mount = (mode == "on").then(|| MountRequest {
-                target: parse_target(&target),
+                target: device,
                 mount_point: args.get(2).cloned().unwrap_or_default(),
                 write,
                 hide_dotfiles: true,
@@ -428,7 +436,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let Response::Scrub(s) = call(&Request::ScrubProgress)? else { break };
                 if !s.running {
-                    println!("Scanned {}, {} repaired, {} errors.", human(s.scanned_bytes), s.repaired, s.errors.len());
+                    println!("Scanned {}, {} repaired, {} errors.", human(s.scanned_bytes), s.repaired, s.total_errors());
                     s.errors.iter().for_each(|e| println!("  {e}"));
                     break;
                 }
