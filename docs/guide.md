@@ -89,8 +89,19 @@ cancel them. On the command line, use `nixmount list` and `nixmount unmount`.
 ## Encrypted volumes
 
 Volumes encrypted with LUKS, which Linux installers use for full-disk encryption, show a lock in
-the list. Select one, type the passphrase you use when Linux starts, and select **Unlock**. It
-then opens in the browser. They don't get a drive letter. **Lock** or close the window to forget the key.
+the list. Select one, type the passphrase you use when Linux starts, and select **Unlock**. You can
+then browse it, or mount it like any other volume. **Lock** or close the window to forget the key. A
+volume that has a drive letter keeps it, and stays open until you unmount it.
+
+**The disk stays encrypted, but a mounted volume is open.** Every program you run can read its files,
+and change them if you allowed writing. NixMount keeps no copy on this PC, but programs can, such as
+the previews that Explorer makes. What is in memory can also end up in Windows' page file or
+hibernation file. So unmount the volume when you are done, and
+encrypt the Windows disk too if that matters to you. See
+[what is protected and what isn't](security.md#encrypted-volumes).
+
+A drive letter takes Windows 11 24H2 or later. On older Windows you can browse encrypted volumes and
+export files.
 
 Unlocking takes a few seconds: LUKS makes each passphrase guess deliberately slow. Select
 **Cancel** or press Escape to stop waiting and do something else. The
@@ -127,11 +138,12 @@ NixMount looks for that, and mounts the volume read-only and says why if
   If it was NixMount on this PC that was cut off, for example by unplugging the disk, you can
   mount the volume here again and go on.
 - a swap partition or swap file on any disk of the PC holds a hibernated Linux. Then every
-  Linux volume is read-only.
+  Linux volume is read-only. A swap file on an encrypted volume is only found when you mount that one,
+  and makes only that one read-only.
 - the disk is write-protected or belongs to a Linux RAID, the volume spans several disks or
   is damaged, or it uses a [feature that NixMount can't write](compatibility.md).
 
-**NixMount can't see everything.** A Linux that hibernated into encrypted or LVM swap space stays
+**NixMount can't see everything.** A Linux that hibernated into an encrypted swap partition or one on LVM stays
 hidden. An ext4 volume still shows that it is in use then, but Btrfs doesn't record that. So nothing
 shows that a Btrfs disk was pulled out of a running or sleeping Linux either.
 

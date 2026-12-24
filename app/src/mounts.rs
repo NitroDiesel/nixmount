@@ -62,7 +62,8 @@ pub const NEEDS_ADMIN: &str = "administrator rights are needed for that";
 const STOPPING: &str = "the service is stopping";
 /// How many drives somebody without administrator rights can have.
 const MAX_DRIVES: usize = 8;
-const NO_ENCRYPTED: &str = "Use Browse or export for encrypted volumes. NixMount doesn't give them a drive letter.";
+const NO_ENCRYPTED: &str = "Encrypted volumes only get a drive letter on Windows 11 24H2 or later. In a read-only view, Windows would keep \
+    decrypted copies of the files you open on this PC's disk. Browse files or export instead";
 
 /// Said about a drive that was mounted with somebody else's administrator rights.
 const ELSEWHERE: &str = "Only programs that run as the administrator who mounted this have the letter. Whoever is signed in to the desktop doesn't see it";
@@ -337,13 +338,16 @@ impl Drop for Starting<'_> {
 
 impl Starting<'_> {
     /// Opens the image or disk, an image as whoever asked for it. A disk that shouldn't be written
-    /// to is only opened for reading, and the reasons come with it.
-    fn open(&self, by: By, write: bool) -> Result<(Devices, Vec<String>), String> {
+    /// to is only opened for reading, and the reasons come with it. `key` decrypts what is there.
+    fn open(&self, by: By, write: bool, key: Option<&luks::Key>) -> Result<(Devices, Vec<String>), String> {
         let target = &self.place.target;
         let Target::Image { path, partition } = target else {
             return self.attempt.run(None, || {
-                let (devs, refused) = if write { volumes::devices_to_write(target, None) } else { volumes::devices(target, false).map(|d| (d, vec![])) }
-                    .map_err(volumes::reason)?;
+                let (devs, refused) = if write {
+                    volumes::devices_to_write(target, key)
+                } else {
+                    volumes::devices(target, false).and_then(|d| volumes::decrypt(d, key)).map(|d| (d, vec![]))
+                }.map_err(volumes::reason)?;
                 let (devs, watched) = volumes::watch(devs).map_err(volumes::reason)?;
                 let _ = self.watched.set(watched);
                 Ok((devs, refused))
@@ -356,7 +360,9 @@ impl Starting<'_> {
         let file: Arc<dyn BlockDev> = Arc::new(FileDev::from_file(file, write).map_err(|e| e.to_string())?);
         let file = self.attempt.guard(file);
         let _ = self.file.set(file.clone());
-        self.attempt.run(None, || volumes::image_devices(file, *partition).map_err(|e| e.to_string())).map(|d| (d, vec![]))
+        self.attempt.run(None, || {
+            volumes::image_devices(file, *partition).and_then(|d| volumes::decrypt(d, key)).map(|d| (d, vec![])).map_err(volumes::reason)
+        })
     }
 
     /// What to say when the drive ends by itself.
@@ -374,10 +380,9 @@ impl Starting<'_> {
         &self,
         devs: Devices,
         opts: MountOpts,
-        key: Option<&luks::Key>,
         uuid: Option<&str>,
     ) -> Result<(Arc<dyn Filesystem>, Devices), String> {
-        let opened = self.attempt.run(None, || volumes::open_devices(devs, opts, key, uuid).map_err(|e| e.to_string()))?;
+        let opened = self.attempt.run(None, || volumes::open_devices(devs, opts, None, uuid).map_err(|e| e.to_string()))?;
         self.attempt.settle();
         if self.attempt.cancelled() {
             let closed = opened.0.unmount();
@@ -585,7 +590,7 @@ impl Mounts {
             return Err(NEEDS_ADMIN.into());
         }
         if self.drives.supported && who.is_person() {
-            return self.mount_drive(r, key.is_some(), who);
+            return self.mount_drive(r, key, who);
         }
         if r.write || !who.admin {
             return Err(if self.drives.supported { "only somebody who is signed in to this PC can have a drive".into() } else { drive::TOO_OLD.into() });
@@ -598,8 +603,9 @@ impl Mounts {
         self.project(r, None, By::Rule(owner))
     }
 
-    fn mount_drive(self: &Arc<Self>, mut r: MountRequest, encrypted: bool, who: &Caller) -> Result<MountStatus, String> {
-        if encrypted { return Err(NO_ENCRYPTED.into()); }
+    /// Mounts `r` as a drive. Unlike a projection, that leaves no copies of files on this PC's
+    /// disk, so an encrypted volume can be one.
+    fn mount_drive(self: &Arc<Self>, mut r: MountRequest, key: Option<luks::Key>, who: &Caller) -> Result<MountStatus, String> {
         if r.codepage != 0 || r.uid.is_some() || r.gid.is_some() {
             return Err("Native mounts do not support legacy codepages or owner overrides".into());
         }
@@ -607,13 +613,13 @@ impl Mounts {
         let mut refused = spread(&mut r);
         let start = self.begin(&r, By::Caller(who), true)?;
         let letter = start.place.point.chars().next().ok_or("no drive letter")?;
-        let (devs, more) = start.open(By::Caller(who), r.write)?;
+        let (devs, more) = start.open(By::Caller(who), r.write, key.as_ref())?;
         refused.extend(more);
-        if start.attempt.run(None, || Ok(volumes::luks_on(&devs).is_some()))? {
-            return Err(NO_ENCRYPTED.into());
-        }
+        let encrypted = key.is_some();
+        // Whatever still needs it has its own by now.
+        drop(key);
         let opts = MountOpts { write: r.write && refused.is_empty(), cache_bytes: 0 };
-        let (fs, devs) = start.read(devs, opts, None, r.expected_uuid.as_deref())?;
+        let (fs, devs) = start.read(devs, opts, r.expected_uuid.as_deref())?;
         let info = fs.info();
         if let Some(mount) = info.unclosed.as_ref().filter(|_| !info.read_only && start.watched.get().is_some()) {
             // Without this note it takes Linux to go on after the disk was unplugged, and no more.
@@ -626,7 +632,7 @@ impl Mounts {
         };
         let drive = Drive::start(&self.drives, who, fs.clone(), &info, letter, start.why(), on_end)?;
         let note = who.on_foreign_desktop().then_some(ELSEWHERE);
-        let view = View { logons: drive.logons(), note, refused, ..start.view(fs, drive.counts()) };
+        let view = View { encrypted, logons: drive.logons(), note, refused, ..start.view(fs, drive.counts()) };
         let status = status_of(&view);
         start.finish(Entry { view: view.clone(), devs, host: Host::Drive(drive) })?;
         // Lost before it was in the list, where nobody could find it.
@@ -642,10 +648,10 @@ impl Mounts {
         let mut refused = spread(&mut r);
         r.check_host(key.is_some())?;
         let start = self.begin(&r, by, false)?;
-        let (devs, more) = start.open(by, r.write)?;
+        let (devs, more) = start.open(by, r.write, key.as_ref())?;
         refused.extend(more);
         let opts = MountOpts { write: r.write && refused.is_empty(), cache_bytes: 0 };
-        let (fs, devs) = start.read(devs, opts, key.as_ref(), r.expected_uuid.as_deref())?;
+        let (fs, devs) = start.read(devs, opts, r.expected_uuid.as_deref())?;
         start.recheck(&r, by, &fs)?;
         let mount = start_host(&fs, &start.place.point, r.host_options())?;
         let view = View { encrypted: key.is_some(), refused, ..start.view(fs, mount.stats.clone()) };
@@ -1077,7 +1083,7 @@ mod tests {
         let mounts = Mounts::default();
         let hang = |by: &Caller| {
             let start = mounts.begin(&r, By::Caller(by), true)?;
-            start.open(By::Caller(by), false).map(drop)
+            start.open(By::Caller(by), false, None).map(drop)
         };
         let wait = |n| while mounts.pending().list.len() != n { std::thread::sleep(Duration::from_millis(5)) };
         std::thread::scope(|s| {
@@ -1166,7 +1172,7 @@ mod tests {
         loop {
             let start = mounts.begin(&r, By::Caller(&who), true).ok().unwrap();
             let trip = Arc::new(Trip { dev: fscore::MemDev::new(image.clone()), left: after.into(), attempt: start.attempt.clone() });
-            let opened = start.read(vec![start.attempt.guard(trip.clone())], opts, None, None);
+            let opened = start.read(vec![start.attempt.guard(trip.clone())], opts, None);
             if !start.attempt.cancelled() {
                 opened.ok().unwrap().0.unmount().unwrap();
                 break;
@@ -1185,7 +1191,7 @@ mod tests {
         let mut image = vec![];
         let packed = include_bytes!("../../tests/fixtures/ext4-default.img.gz");
         flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut image).unwrap();
-        start.read(vec![Arc::new(fscore::MemDev::new(image))], MountOpts { write: true, cache_bytes: 0 }, None, None).ok().unwrap()
+        start.read(vec![Arc::new(fscore::MemDev::new(image))], MountOpts { write: true, cache_bytes: 0 }, None).ok().unwrap()
     }
 
     /// The reasons for not writing to a disk are told along with those of the engine.
@@ -1263,6 +1269,38 @@ mod tests {
         }
     }
 
+    /// The key opens the volume and then stays with it. The passphrase never gets here.
+    #[test]
+    fn an_encrypted_image_is_opened_with_its_key() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("nixmount-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::path::PathBuf::from(dir.canonicalize().unwrap().to_str().unwrap().trim_start_matches(r"\\?\")).join("luks.img");
+        let mut image = vec![];
+        flate2::read::GzDecoder::new(&include_bytes!("../../tests/fixtures/luks2-btrfs.img.gz")[..]).read_to_end(&mut image).unwrap();
+        std::fs::write(&path, image).unwrap();
+        let target = Target::Image { path, partition: None };
+        let key = volumes::unlock(&target, b"nixmount").unwrap();
+        let who = crate::caller::tests::me();
+        let mounts = Mounts::default();
+        let r = request(target.clone(), true);
+        let begin = || mounts.begin(&r, By::Caller(&who), true).ok().unwrap();
+        let wrong = luks::Key::from_bytes(vec![1; 64]);
+        assert_eq!(begin().open(By::Caller(&who), true, None).err().unwrap(), volumes::LOCKED);
+        assert!(begin().open(By::Caller(&who), true, Some(&wrong)).err().unwrap().contains("doesn't belong"));
+        let start = begin();
+        let (devs, refused) = start.open(By::Caller(&who), true, Some(&key)).unwrap();
+        drop(key);
+        let (fs, devs) = start.read(devs, MountOpts { write: true, cache_bytes: 0 }, None).ok().unwrap();
+        assert!(refused.is_empty() && fs.lookup(fs.root(), b"hello.txt").is_ok());
+        let view = View { encrypted: true, ..start.view(fs, Default::default()) };
+        start.finish(Entry { view, devs, host: Host::Nothing }).unwrap();
+        let seen = mounts.describe(&target, &who).unwrap();
+        assert!(seen.encrypted && !seen.locked && seen.kind == "btrfs" && seen.ro_reasons.is_empty());
+        mounts.unmount_all().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Nobody else can open an image that is mounted, so what is in it has to come from the service.
     #[test]
     fn a_mounted_image_is_described_for_whoever_may_see_it() {
@@ -1310,8 +1348,8 @@ mod tests {
 
         let r = request(part(None), false);
         let start = mounts.begin(&r, By::Caller(&who), false).ok().unwrap();
-        let (devs, _) = start.open(By::Caller(&who), false).unwrap();
-        let (fs, devs) = start.read(devs, MountOpts { write: false, cache_bytes: 0 }, None, None).ok().unwrap();
+        let (devs, _) = start.open(By::Caller(&who), false, None).unwrap();
+        let (fs, devs) = start.read(devs, MountOpts { write: false, cache_bytes: 0 }, None).ok().unwrap();
         let view = start.view(fs, Default::default());
         start.finish(Entry { view, devs, host: Host::Nothing }).unwrap();
         assert!(volumes::open(&part(None), MountOpts::default(), None).is_err_and(|e| e.to_string().contains("in use")));

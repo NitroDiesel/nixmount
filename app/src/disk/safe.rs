@@ -8,7 +8,7 @@ pub const PROTECTED: &str = "The disk is write-protected";
 pub const HIBERNATED: &str = "Linux is hibernated on this PC, and may be using this volume. Start Linux and shut it down fully first";
 const UNCLOSED: &str = "Linux didn't close this volume. It is hibernated or still using it, or it crashed. \
     Start Linux and shut it down fully first. If this stays, run e2fsck on it there";
-const RAID: &str = "It is one disk of a Linux RAID, and writing to it alone would damage the RAID";
+pub const RAID: &str = "It is one disk of a Linux RAID, and writing to it alone would damage the RAID";
 const AMBIGUOUS: &str = "It has the marks of two filesystems, so it isn't certain what is on it";
 
 /// Why nothing should be written to `dev`, going by what is on it. `info` is what the engine says,

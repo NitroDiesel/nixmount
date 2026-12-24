@@ -62,11 +62,12 @@ administrator rights unless a disk was mounted.
 | What | Result |
 |---|---|
 | Command Prompt, PowerShell, Explorer copy and move, replacing files as editors do, mapped files, running a program | Read back the same after mounting again. `e2fsck`, `btrfs check` and the Linux kernel found the same contents and no errors |
-| Volumes that mustn't be written: not closed by Linux, hibernated Linux, RAID, damaged, several disks, write-protected | Read-only drive that says why. LUKS, offline disks, partitions in use and wrong partition tables were refused |
+| Volumes that mustn't be written: not closed by Linux, hibernated Linux, RAID, damaged, several disks, write-protected | Read-only drive that says why, also inside LUKS. Offline disks, partitions in use and wrong partition tables were refused |
+| LUKS volumes from cryptsetup with ext4 and Btrfs, as an image and as partitions, unlocked in the window and on the command line | Read and written as above, also after the disk was pulled out, and checked by Linux. A wrong passphrase was refused. A test text written there was readable neither on that disk nor on the system disk, and the key was gone from the service after unmounting |
 | Another person, the same person's other sign-in, SYSTEM | Couldn't reach the drive. A person without administrator rights couldn't take the ports, also after the service was killed |
 | Programs of the same person with fewer rights | App containers can't reach a drive. Low integrity doesn't stop a program from writing to one, [as with any network drive](security.md#limits-to-be-aware-of) |
 | Disk pulled out while writing | The letter went at once. All 1,050 or so files that had been flushed were intact, on Windows and after recovery by Linux |
-| Windows hibernating with a drive mounted | Writing went on afterwards. If Linux had written to the disk meanwhile, the letter went away and nothing more was written |
+| Windows hibernating with a drive mounted | Writing went on afterwards. If Linux had written to the disk meanwhile, the letter went away and nothing more was written. The same with LUKS |
 | Shutting down with Fast Startup | The drive was unmounted with the sign-out. What Linux then wrote stayed as it was |
 | Signing out with open files | Unmounted within seconds, and what was flushed was there |
 | Service stopped or killed with open files | Programs got an error after 5 to 7 seconds. Flushed files were there |

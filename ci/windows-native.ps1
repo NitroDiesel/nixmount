@@ -90,5 +90,38 @@ try {
         if ($LASTEXITCODE) { throw 'Verification failed' }
         Copy-Item -LiteralPath $path -Destination $verified
     }
+    # Encrypted, made by cryptsetup. The passphrase is piped in, as a script would.
+    $path = "$out\luks2-btrfs.img"
+    $stream = [IO.File]::OpenRead('tests/fixtures/luks2-btrfs.img.gz')
+    $gz = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Decompress)
+    $file = [IO.File]::Create($path)
+    try { $gz.CopyTo($file) } finally { $file.Dispose(); $gz.Dispose(); $stream.Dispose() }
+    function Invoke-Unlocked([string]$passphrase, [int]$expected) {
+        $ErrorActionPreference = 'Continue'
+        $passphrase | & $exe @args 2>&1 | Out-Host
+        if ($LASTEXITCODE -ne $expected) { throw "Expected $expected from $args, got $LASTEXITCODE" }
+    }
+    Assert-Refused automount on $path
+    if ($drives) {
+        Invoke-Unlocked 'not the passphrase' 1 mount $path $letter --rw
+        if (Test-Path 'R:\') { throw 'Mounted with a wrong passphrase' }
+        Invoke-Unlocked 'nixmount' 0 mount $path $letter --rw
+        try {
+            if ((Get-Content 'R:\hello.txt') -ne 'hello from linux') { throw 'Reading through encryption failed' }
+            [IO.File]::WriteAllText('R:\secret.txt', 'written through LUKS')
+            Copy-Item -LiteralPath $exe -Destination 'R:\copy.exe'
+        } finally { Invoke-NativeMount unmount $letter }
+        $raw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+        if ($raw.Contains('written through LUKS') -or $raw.Contains('hello from linux')) { throw 'Something reached the image unencrypted' }
+        Remove-Variable raw
+        Invoke-Unlocked 'nixmount' 0 mount $path $letter
+        try {
+            if ((Get-Content 'R:\secret.txt') -ne 'written through LUKS') { throw 'The note is wrong' }
+            if ((Get-FileHash 'R:\copy.exe').Hash -ne (Get-FileHash $exe).Hash) { throw 'The copy is wrong' }
+        } finally { Invoke-NativeMount unmount $letter }
+    } else {
+        # A view would leave decrypted files on the system disk.
+        Invoke-Unlocked 'nixmount' 1 mount $path $letter
+    }
     if (Get-ChildItem "$env:ProgramFiles\NixMount" -Filter 'view-*') { throw 'Projection cache left behind' }
 } finally { Invoke-NativeMount uninstall }

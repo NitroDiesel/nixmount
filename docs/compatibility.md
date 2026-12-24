@@ -4,8 +4,8 @@ The rule behind these tables: a volume is writable only if every feature it uses
 supported. Otherwise it mounts read-only and says why. NixMount never ignores a feature to get
 write access.
 
-These tables describe the Rust engines. Drive letters omit symlinks and special files, and exclude LUKS.
-Writing through one needs Windows 11 24H2 or later. A volume on several disks is read-only there. A
+These tables describe the Rust engines. Drive letters omit symlinks and special files.
+Writing through one, and any letter for a LUKS volume, needs Windows 11 24H2 or later. A volume on several disks is read-only there. A
 partition can be read-only for [other reasons](guide.md#before-you-write-to-a-disk).
 
 ## ext2, ext3, ext4

@@ -43,8 +43,8 @@ Encrypted (LUKS) volumes ask for their passphrase in a window, or take the first
 
 const HOST_HELP: &str = "\
 On Windows 11 24H2 or later, volumes get a drive letter for the account that mounts them, which can be
-writable. Automatic mounts and older Windows get a read-only view. Encrypted volumes can be browsed and
-exported. To write on older Windows, use NixMount 0.2.4.";
+writable. Automatic mounts and older Windows get a read-only view. Encrypted volumes don't get one, so
+there they can only be browsed and exported. To write on older Windows, use NixMount 0.2.4.";
 
 fn parse_target(s: &str) -> Target {
     let on_disk = |s: &str| s.split_once(':').and_then(|(d, p)| Some((d.parse().ok()?, p.parse().ok()?)));
@@ -446,8 +446,12 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
             };
             // The service knows whether this Windows can have a drive that is written to.
             if fg { req.check_host(false)?; }
-            if volumes::luks_header(&req.target).is_some() { MountRequest { write: false, ..req.clone() }.check_host(true)?; }
-            let key = if crate::host::SUPPORTS_ENCRYPTED { key_for(&req.target, &name)? } else { None };
+            let encrypted = volumes::luks_header(&req.target).is_some();
+            // Nobody should type a passphrase for nothing.
+            if encrypted && (fg || !matches!(call(&Request::Status { seen: 0 })?, Response::Status { drives: true, .. })) {
+                req.check_host(true)?;
+            }
+            let key = if encrypted { key_for(&req.target, &name)? } else { None };
             if fg {
                 return foreground(req, key);
             }

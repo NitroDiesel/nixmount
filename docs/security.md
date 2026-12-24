@@ -62,7 +62,8 @@ The service runs as SYSTEM, so its boundaries matter:
   place](#drives). An upgrade that is under way at that
   moment stops it again.
 - **What they can ask.** The service looks at the sender of every request. Without administrator
-  rights they can mount an unencrypted image file, and see, verify and unmount their own drives.
+  rights they can mount an image file, and see, verify and unmount their own drives. For an encrypted
+  one they need its passphrase too.
   They can also ask what is in the image of such a drive, in any partition of it. Everything else,
   such as disks, automatic mounts and snapshots, is refused. A letter or an image that belongs to
   somebody else's drive gets the same answer as one that isn't mounted.
@@ -193,15 +194,33 @@ made away from those programs.
 
 ## Encrypted volumes
 
-- The passphrase stays in the window or command that unlocks. It never reaches the service, is
+- **The passphrase stays in the window or command that unlocks.** It never reaches the service, is
   never saved, and NixMount wipes its copies once the key is derived.
-- Encrypted volumes don't get a drive letter. Exporting a file creates
-  a plaintext copy at the selected destination.
+- **The service has the key while the volume is mounted.** It only gets it once the window or command has
+  made sure that the service is at the other end, and wipes it when the volume is unmounted. The window
+  keeps a copy until you lock the volume or close it. NixMount never saves the key, so an
+  encrypted volume can't mount automatically.
+- **What is on the disk stays encrypted.** Everything is encrypted before it is written, as Linux does it. Whoever
+  gets hold of the disk, also one that was pulled out while mounted, needs the passphrase.
+- **A mounted volume is open.** Like any other drive, its files can be read by every program of the person who
+  mounted it, and changed if writing was allowed. That includes programs with
+  [low integrity](#limits-to-be-aware-of). Locking the screen doesn't unmount it.
+- **Copies can still end up on this PC.** Neither NixMount nor Windows' network client writes files to the
+  system disk. But programs keep copies, previews, temporary files and lists of what was opened. And Windows can
+  write any memory to its page file, and all of it when it hibernates, with parts of files and the
+  key. NixMount doesn't prevent that. If it matters, encrypt the Windows disk too, and
+  unmount before hibernating. Exporting a file creates a plaintext copy where you put it.
+- **On its way between Windows and the service, data is signed but not encrypted.** It never leaves this PC.
+  Watching it there takes administrator rights, or a capture tool that an administrator has opened to everybody.
+- **There are no read-only views of encrypted volumes,** because Windows would keep every opened file
+  decrypted in a cache that everybody who is signed in can read.
+- For a partition that was mounted for writing, the settings have the UUID of the filesystem inside and when that
+  was, as they do for others.
 - A key is checked against the volume's own digest before use, so a wrong one can't turn writes
   into garbage.
 - Header values from a hostile disk are bounded: every offset is checked against the device, and
   key derivation asking for more than 4 GiB of memory, or for far more work than a real volume
-  does, is refused instead of attempted.
+  does, is refused instead of attempted. Checking a key, which the service does, has a lower limit.
 - A passphrase typed for the command line goes into a window of NixMount's own, never the
   console it was started from, where the shell would read it too.
 
@@ -268,7 +287,8 @@ again. Windows doesn't restart the service by itself there.
 - `NixMount-Setup.exe` isn't code-signed, so Windows can't vouch for it. Check it against the
   published SHA-256 hash, or build it from source.
 - A hibernated Linux is found by what it leaves in a swap partition or swap file. One whose swap space is
-  encrypted or on LVM isn't found. An ext4 volume that it had mounted is still refused, but Btrfs doesn't record
+  an encrypted partition or on LVM isn't found, and one in a swap file on an encrypted volume only when that
+  volume is mounted. An ext4 volume that it had mounted is still refused, but Btrfs doesn't record
   that it is in use.
 - An automatic image that somebody holds open when the service starts isn't mounted. The
   service tries again when a disk is connected or when it starts again.

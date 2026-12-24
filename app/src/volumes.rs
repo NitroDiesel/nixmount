@@ -139,10 +139,10 @@ pub fn devices(target: &Target, write: bool) -> Result<Devices> {
 /// comes with the reasons. An image file is opened as it is: the engine's own checks do there.
 ///
 /// A partition is looked at along with everything else that is on the disks of this PC, and once
-/// more when nobody else can touch it any longer. What an encrypted one holds takes its key.
+/// more when nobody else can touch it any longer. An encrypted one takes its key, and comes decrypted.
 pub fn devices_to_write(target: &Target, key: Option<&luks::Key>) -> Result<(Devices, Vec<String>)> {
     if matches!(target, Target::Image { .. }) {
-        return Ok((devices(target, true)?, vec![]));
+        return Ok((decrypt(devices(target, true)?, key)?, vec![]));
     }
     let mut all = scan_disks();
     let Some(at) = all.iter().position(|v| v.target == *target) else {
@@ -155,17 +155,49 @@ pub fn devices_to_write(target: &Target, key: Option<&luks::Key>) -> Result<(Dev
         return Err(FsError::Unsupported("there is no Linux volume there, or Windows uses it itself".into()));
     };
     let listed = all.swap_remove(at);
-    if listed.encrypted && key.is_none() || !listed.ro_reasons.is_empty() {
-        return Ok((devices(target, false)?, listed.ro_reasons));
+    if !listed.ro_reasons.is_empty() {
+        return Ok((decrypt(devices(target, false)?, key)?, listed.ro_reasons));
     }
-    let devs = devices(target, true)?;
-    let reasons = objections(&devs, &open_devices(devs.clone(), PEEK, key, None)?.0.info(), &saved_mounts());
+    let raw = devices(target, true)?;
+    let devs = decrypt(raw.clone(), key)?;
+    let reasons = what_speaks_against(&raw, &devs, &saved_mounts())?;
     if reasons.is_empty() {
         return Ok((devs, reasons));
     }
     // The lock has to go first.
-    drop(devs);
-    Ok((devices(target, false)?, reasons))
+    drop((raw, devs));
+    Ok((decrypt(devices(target, false)?, key)?, reasons))
+}
+
+/// Everything that speaks against writing to the volume on `raw`, which is `devs` once decrypted.
+/// A scan of the disks can't look into an encrypted one, so this also does what it would have.
+fn what_speaks_against(raw: &Devices, devs: &Devices, saved: &Config) -> Result<Vec<String>> {
+    let (fs, _) = open_devices(devs.clone(), PEEK, None, None)?;
+    let info = fs.info();
+    let mut all = objections(devs, &info, saved);
+    if luks_on(raw).is_some() {
+        if safe::hibernated_in_file(&*fs) {
+            all.insert(0, safe::HIBERNATED.into());
+        }
+        if raw.iter().any(|d| part::raid_member(d.as_ref())) {
+            all.push(safe::RAID.into());
+        }
+    }
+    Ok(all)
+}
+
+/// Decrypts the LUKS volumes among `devs` with `key`, which is an error without one.
+pub fn decrypt(mut devs: Devices, key: Option<&luks::Key>) -> Result<Devices> {
+    for d in &mut devs {
+        if part::probe(d.as_ref()) == FsKind::Luks {
+            let key = key.ok_or_else(|| FsError::Unsupported(LOCKED.into()))?;
+            let header = luks::read_header(d.as_ref())?;
+            *d = Arc::new(header.open(d.clone(), key)?);
+        } else if key.is_some() {
+            return Err(FsError::Invalid("expected an encrypted volume"));
+        }
+    }
+    Ok(devs)
 }
 
 /// Whether a partition is one of those that `whole` is on.
@@ -175,6 +207,7 @@ fn part_of(target: &Target, whole: &Target) -> bool {
 }
 
 /// Partitions that notice when something else has written to them, and those once more to ask.
+/// They go by the filesystem, so an encrypted one has to be decrypted before.
 pub fn watch(devs: Devices) -> Result<(Devices, Vec<Arc<Watched>>)> {
     let watched = devs.into_iter().map(|d| Watched::new(d).map(Arc::new)).collect::<Result<Vec<_>>>()?;
     Ok((watched.iter().map(|w| w.clone() as _).collect(), watched))
@@ -188,7 +221,7 @@ pub fn open_to_write(target: &Target, key: Option<&luks::Key>, expected_uuid: &s
     }
     let opts = MountOpts { write: true, cache_bytes: 0 };
     let devs = if matches!(target, Target::Image { .. }) { devs } else { watch(devs)?.0 };
-    open_devices(devs, opts, key, Some(expected_uuid)).map(|(fs, _)| fs)
+    open_devices(devs, opts, None, Some(expected_uuid)).map(|(fs, _)| fs)
 }
 
 /// Everything that speaks against writing to a volume on a disk that is open, apart from what is
@@ -249,20 +282,12 @@ pub fn image_devices(file: Arc<dyn BlockDev>, partition: Option<u32>) -> Result<
 
 /// As [`open_with_devices`], for devices that are open already.
 pub fn open_devices(
-    mut devs: Devices,
+    devs: Devices,
     opts: MountOpts,
     key: Option<&luks::Key>,
     expected_uuid: Option<&str>,
 ) -> Result<(Arc<dyn Filesystem>, Devices)> {
-    for d in &mut devs {
-        if part::probe(d.as_ref()) == FsKind::Luks {
-            let key = key.ok_or_else(|| FsError::Unsupported(LOCKED.into()))?;
-            let header = luks::read_header(d.as_ref())?;
-            *d = Arc::new(header.open(d.clone(), key)?);
-        } else if key.is_some() {
-            return Err(FsError::Invalid("expected an encrypted volume"));
-        }
-    }
+    let devs = decrypt(devs, key)?;
     let Some(first) = devs.first() else { return Err(FsError::Invalid("no devices")) };
     // Resolve identity on the very handles about to be used. Writable ext4
     // initialization can replay a journal before the host even starts.
@@ -319,9 +344,16 @@ pub fn reason(e: FsError) -> String {
 
 /// What an unlocked volume holds, for the list.
 pub fn describe_unlocked(v: &Volume, key: &luks::Key) -> Result<Volume> {
-    let fs = open(&v.target, PEEK, Some(key))?;
+    let raw = devices(&v.target, false)?;
+    let (fs, devs) = open_devices(raw.clone(), PEEK, Some(key), None)?;
     let mut out = v.clone();
     fill_from(&mut out, &fs.info());
+    if !matches!(v.target, Target::Image { .. }) {
+        // What the scan found on the disks around it still stands.
+        let more = what_speaks_against(&raw, &devs, &saved_mounts())?;
+        out.ro_reasons = v.ro_reasons.clone();
+        out.ro_reasons.extend(more.into_iter().filter(|r| !v.ro_reasons.contains(r)));
+    }
     out.error = None;
     out.locked = false;
     Ok(out)
@@ -461,4 +493,76 @@ pub fn describe_mounted(target: &Target, info: &VolumeInfo, encrypted: bool) -> 
     v.encrypted = encrypted;
     fill_from(&mut v, info);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fscore::{MemDev, NewNode, Owner};
+    use std::io::Read;
+
+    const OWNER: Owner = Owner { mode: 0o644, uid: 0, gid: 0 };
+    const WRITE: MountOpts = MountOpts { write: true, cache_bytes: 0 };
+
+    /// A volume that cryptsetup made, with its key.
+    fn encrypted() -> (Arc<MemDev>, luks::Key) {
+        let mut b = vec![];
+        flate2::read::GzDecoder::new(&include_bytes!("../../tests/fixtures/luks2-btrfs.img.gz")[..]).read_to_end(&mut b).unwrap();
+        let dev = Arc::new(MemDev::new(b));
+        let key = luks::read_header(dev.as_ref()).unwrap().unlock(dev.as_ref(), b"nixmount").unwrap();
+        (dev, key)
+    }
+
+    /// Nothing about an encrypted volume shows before it is unlocked, so it all has to show then.
+    #[test]
+    fn what_speaks_against_writing_is_found_inside_encryption() {
+        let (dev, key) = encrypted();
+        let raw: Devices = vec![dev.clone()];
+        let said = |raw: &Devices| what_speaks_against(raw, &decrypt(raw.clone(), Some(&key)).unwrap(), &Config::default()).unwrap();
+        assert!(said(&raw).is_empty());
+
+        let fs = open_devices(raw.clone(), WRITE, Some(&key), None).unwrap().0;
+        let swap = fs.create(fs.root(), b"swapfile", NewNode::File, OWNER).unwrap();
+        let mut page = vec![0; 4096];
+        page[4086..].copy_from_slice(b"S1SUSPEND\0");
+        fs.write(swap, 0, &page).unwrap();
+        fs.unmount().unwrap();
+        assert_eq!(said(&raw), [safe::HIBERNATED]);
+
+        let mut half = encrypted().0.snapshot();
+        let at = (half.len() / 512 - 16) & !7;
+        half[at * 512..][..4].copy_from_slice(&0xA92B4EFCu32.to_le_bytes());
+        assert_eq!(said(&vec![Arc::new(MemDev::new(half))]), [safe::RAID]);
+    }
+
+    /// Linux may have used the disk while Windows slept. Only the decrypted volume tells.
+    #[test]
+    fn a_change_from_elsewhere_is_noticed_inside_encryption() {
+        let (dev, key) = encrypted();
+        let open = || decrypt(vec![dev.clone()], Some(&key)).unwrap();
+        let (ours, watched) = watch(open()).unwrap();
+        let mut superblock = vec![0; 4096];
+        ours[0].read_at(0x1_0000, &mut superblock).unwrap();
+        ours[0].write_at(0x1_0000, &superblock).unwrap();
+        assert!(!watched[0].changed());
+
+        let linux = open_devices(open(), WRITE, None, None).unwrap().0;
+        linux.create(linux.root(), b"new", NewNode::File, OWNER).unwrap();
+        linux.unmount().unwrap();
+        let before = dev.snapshot();
+        assert!(ours[0].write_at(0x1_0000, &superblock).is_err() && watched[0].changed());
+        assert!(ours[0].write_at(0x20_0000, &[1; 512]).is_err());
+        assert!(dev.snapshot() == before);
+    }
+
+    #[test]
+    fn a_key_only_opens_its_own_volume() {
+        let (dev, key) = encrypted();
+        let raw: Devices = vec![dev];
+        assert!(decrypt(raw.clone(), None).err().unwrap().to_string().contains(LOCKED));
+        assert!(decrypt(raw.clone(), Some(&luks::Key::from_bytes(vec![7; 64]))).is_err());
+        // Not one that isn't encrypted either: somebody meant another volume.
+        let plain = decrypt(raw, Some(&key)).unwrap();
+        assert!(decrypt(plain.clone(), Some(&key)).is_err() && decrypt(plain, None).is_ok());
+    }
 }

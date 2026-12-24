@@ -154,7 +154,10 @@ passphrase with the keyslot's own Argon2 or PBKDF2 settings, decrypts the keyslo
 anti-forensic stripes, and checks the result against the header's digest. AES comes from the
 RustCrypto crates, using AES-NI where the CPU has it.
 
-The interface or command line unlocks the volume. Encrypted drive letters are disabled.
+The interface or command line unlocks the volume, and the service only gets the key. It decrypts before
+anything else looks at the volume. So the checks before writing, and the one that notices when Linux
+wrote to the disk meanwhile, go by the filesystem inside. Only drives can be encrypted, because a view would
+leave decrypted files in its cache.
 
 ## Interface
 

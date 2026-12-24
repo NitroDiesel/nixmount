@@ -242,7 +242,7 @@ fn for_everyone(r: &Request) -> bool {
     match r {
         Request::Status { .. } | Request::Scan | Request::Describe { .. } | Request::Scrub { .. } | Request::ScrubProgress { .. } => true,
         Request::Unmount { force, .. } => !force,
-        Request::Mount { mount, key } => key.is_none() && matches!(mount.target, volumes::Target::Image { .. }),
+        Request::Mount { mount, .. } => matches!(mount.target, volumes::Target::Image { .. }),
         Request::Sync
         | Request::Snapshot { .. }
         | Request::CreateSubvolume { .. }
@@ -769,13 +769,14 @@ mod permission_tests {
     fn only_requests_about_a_persons_own_images_are_for_everyone() {
         let image = || volumes::Target::Image { path: r"C:\a.img".into(), partition: None };
         let point = || String::from("X:");
-        assert!(for_everyone(&mount(image(), false)));
+        // Whoever has the image and its passphrase needs no more rights than for any other image.
+        assert!(for_everyone(&mount(image(), false)) && for_everyone(&mount(image(), true)));
         assert!(for_everyone(&Request::Status { seen: 0 }) && for_everyone(&Request::Scan));
         assert!(for_everyone(&Request::Describe { target: image() }));
         assert!(for_everyone(&Request::Unmount { point: point(), force: false }));
         for r in [
-            mount(image(), true),
             mount(volumes::Target::Partition { disk: 0, part: 1 }, false),
+            mount(volumes::Target::Partition { disk: 0, part: 1 }, true),
             mount(volumes::Target::Group { members: vec![(0, 1)] }, false),
             Request::Unmount { point: point(), force: true },
             Request::Sync,

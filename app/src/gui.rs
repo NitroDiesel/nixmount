@@ -394,7 +394,7 @@ struct App {
     host_available: bool,
     /// Letters that aren't drives are projections: Windows shows what is on the volume and keeps a
     /// copy of every file opened on this PC's disk. Nothing done there reaches the volume, and
-    /// encrypted volumes don't get a letter. See [`App::projects`].
+    /// encrypted volumes don't get one. See [`App::projects`].
     projected: bool,
     /// Whether this Windows can have drives.
     drives: bool,
@@ -531,9 +531,11 @@ fn write_warning(v: &Volume, auto: bool) -> (String, String) {
         (format!("Allow writing to {name}?"), "Changes go straight to the volume.", "")
     };
     let text = format!(
-        "{what}\n\nIf {}, or the volume is in use anywhere else, writing can destroy data. Shut Linux down fully \
+        "{what}\n\nIf {}, or the volume is in use anywhere else, writing can destroy data. {}Shut Linux down fully \
          first{every}, and keep a backup of anything you can't lose.",
-        if is_image(v) { "a virtual machine using this image is running or suspended" } else { "Linux is hibernated or asleep" }
+        if is_image(v) { "a virtual machine using this image is running or suspended" } else { "Linux is hibernated or asleep" },
+        // Whoever encrypts one usually encrypts the swap space too, and nothing shows there.
+        if v.encrypted && !is_image(v) { "NixMount can't always see that when Linux is encrypted. " } else { "" }
     );
     (title, text)
 }
@@ -778,7 +780,7 @@ impl App {
 
     /// Whether `v` can have a drive letter in this build.
     fn letterable(&self, v: &Volume) -> bool {
-        v.mountable && !(self.projected && v.encrypted)
+        v.mountable && !(self.projects(v) && v.encrypted)
     }
 
     /// Whether the letter `v` has, or would get, is only a projection.
@@ -801,6 +803,15 @@ impl App {
             if let Some(c) = self.choices.get_mut(i) {
                 c.write &= can && (c.saved || !used);
             }
+        }
+    }
+
+    /// Notes how full mounted volumes are that were unlocked here. A scan won't tell afterwards.
+    fn keep_usage(&mut self) {
+        for m in &self.mounts {
+            let used = Some(m.total_bytes.saturating_sub(m.free_bytes));
+            let open = self.unlocked.iter_mut().map(|u| &mut u.open);
+            open.chain(self.volumes.iter_mut().filter(|v| v.encrypted && !v.locked)).filter(|v| v.target == m.target).for_each(|v| v.used = used);
         }
     }
 
@@ -1515,6 +1526,7 @@ impl App {
                 self.mounts = mounts;
                 self.pending = pending;
                 self.show_pending();
+                self.keep_usage();
                 self.autos = autos;
                 for (v, c) in self.volumes.iter().zip(&mut self.choices) {
                     c.saved &= self.autos.contains(&v.uuid);
@@ -2351,12 +2363,15 @@ impl App {
                 // Why this one volume couldn't be written to matters only where others can.
                 reasons.clear();
             }
-            let note = if v.encrypted && self.drives {
-                Some("Encrypted volumes don't get a drive letter yet. Browse files and export the ones you need.")
-            } else if v.encrypted {
+            let note = if v.encrypted && !self.drives {
                 Some(
-                    "Encrypted volumes don't get a drive letter, because Windows would keep decrypted copies of the \
-                     files you open on this PC's disk. Browse files and export the ones you need.",
+                    "Encrypted volumes only get a drive letter on Windows 11 24H2 or later. Here, Windows would keep \
+                     decrypted copies of the files you open on this PC's disk. Browse files and export the ones you need.",
+                )
+            } else if v.encrypted && usable {
+                Some(
+                    "What is on the disk stays encrypted. While it has a drive letter, any program you run can read and \
+                     change its files, and may keep copies elsewhere. Only you get the letter, not others who are signed in.",
                 )
             } else if usable && self.drives {
                 Some("Explorer shows it under network locations, but it never leaves this PC. Only you get the letter, not others who are signed in.")
@@ -2539,8 +2554,8 @@ impl App {
         let px = |me: &App, v: f32| me.canvas.px(v);
         let (radius, pad, head, row) = (px(self, 8.0), px(self, 16.0), px(self, 44.0), px(self, 26.0));
         let inner = r.w - pad * 2;
-        let text = "Type the passphrase you use when Linux starts. The volume stays unlocked until you lock it or \
-                    close NixMount, and the passphrase is never saved.";
+        let text = "Type the passphrase you use when Linux starts. The volume stays unlocked in this window until you \
+                    lock it or close NixMount, and a drive letter stays until you unmount it. The passphrase is never saved.";
         let text_h = self.canvas.wrapped_height(text, Font::Body, inner);
         let field_h = px(self, 36.0);
         let card = Rect::new(r.x, y, r.w, head + text_h + px(self, 14.0) + field_h + pad);
@@ -3307,7 +3322,7 @@ fn staged(dark: bool, scene: &str, width: i32, height: i32, scale: f32) -> App {
     }
     a.host_available = !matches!(scene, "setup" | "feature");
     a.host.elevated = !images && scene != "no-images";
-    a.drives = matches!(scene, "image" | "image-mounted" | "gone" | "no-images" | "opening" | "disk" | "disk-mounted");
+    a.drives = matches!(scene, "image" | "image-mounted" | "gone" | "no-images" | "opening" | "disk" | "disk-mounted" | "locked" | "unlocking" | "unlocked");
     a.service = match scene {
         "setup" => Service::Missing,
         "stopped" => Service::Stopped,
@@ -3759,8 +3774,28 @@ mod tests {
     }
 
     #[test]
-    fn projected_encrypted_volumes_are_browsed_and_never_mounted() {
+    fn encrypted_volumes_get_a_drive_and_never_a_view() {
+        // A key goes along with the request, and only there.
         let mut a = projected("unlocked");
+        let key = luks::Key::from_bytes(vec![7; 64]);
+        let v = a.volumes[0].clone();
+        a.unlocked.push(Unlocked { key, locked: Volume { locked: true, ..v.clone() }, open: v });
+        let log = connect(&mut a, |_| Response::Ok);
+        a.paint();
+        assert!(offers(&a, Act::Mount) && offers(&a, Act::ToggleWrite) && offers(&a, Act::PickLetter) && offers(&a, Act::Lock) && !offers(&a, Act::ToggleAuto));
+        a.act(Act::ToggleAuto);
+        assert!(log.lock().unwrap().is_empty());
+        a.act(Act::Mount);
+        finish(&mut a);
+        assert_eq!(log.lock().unwrap()[0]["Mount"]["key"], serde_json::json!(vec![7; 64]));
+        // How full it is by now is still known after it was unmounted.
+        let status = MountStatus { total_bytes: 100, free_bytes: 30, ..MountStatus::pending(a.volumes[0].target.clone(), "L:".into()) };
+        a.receive(Msg::Status { mounts: vec![MountStatus { pending: false, ..status }], autos: vec![], host_available: true, drives: true, notices: vec![] });
+        assert!(a.volumes[0].used == Some(70) && a.unlocked[0].open.used == Some(70));
+
+        // Without drives there would only be a view, which leaves decrypted copies on this PC.
+        let mut a = projected("unlocked");
+        a.drives = false;
         let log = connect(&mut a, |_| Response::Ok);
         a.paint();
         assert!(offers(&a, Act::Browse) && !offers(&a, Act::Mount) && !offers(&a, Act::ToggleAuto) && !offers(&a, Act::PickLetter));

@@ -1,6 +1,6 @@
 # NixMount
 
-Read Linux files on Windows, browse LUKS volumes and copy files in or out. NixMount
+Read Linux files on Windows, unlock LUKS volumes and copy files in or out. NixMount
 implements ext2/3/4, Btrfs and LUKS in Rust. [Ext4Fsd] and [WinBtrfs] are references.
 Neither driver is required.
 
@@ -30,8 +30,8 @@ installer was withdrawn; its source tag remains available.
 **The native build contains no WinFsp driver or installer.** Only the read-only views need
 something else, the optional
 [Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system),
-which caches opened files on the system drive. Encrypted volumes don't get a letter. You can
-browse them in the window. See the [guide](docs/guide.md) for the restrictions.
+which caches opened files on the system drive. That is why encrypted volumes only get a drive letter
+on Windows 11 24H2 or later, and never a view. See the [guide](docs/guide.md) for the restrictions.
 
 ### Development build for Windows x64
 Use a recent stable Rust toolchain and the Windows SDK to build the desktop program.
