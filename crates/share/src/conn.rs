@@ -124,6 +124,7 @@ struct Job {
     share: Option<Arc<Share>>,
     /// For the frame.
     _pass: Pass,
+    _drive_room: Option<Part>,
 }
 
 /// How much data the answer to a request can carry beside [`EXTRA`].
@@ -396,8 +397,17 @@ impl Conn {
                     drop(flight);
                     let login = lock(&self.logins).get(&first.session).cloned();
                     let share = login.and_then(|l| lock(&l.trees).get(&first.tree)?.share.clone());
+                    let mut room = share.as_ref().map(|s| s.requests.part());
+                    let full = room.as_mut().is_some_and(|r| !r.hold(frame.len()));
+                    let job = Job { frame, parts, share, _pass: pass, _drive_room: room };
+                    if full {
+                        // Waiting here would block every other drive on this connection.
+                        // Return signed errors for the whole frame without touching the disk.
+                        self.serve(job, &mut vec![], true).ok()?;
+                        continue;
+                    }
                     let mut queue = lock(&self.queue);
-                    queue.jobs.push_back(Job { frame, parts, share, _pass: pass });
+                    queue.jobs.push_back(job);
                     let short = queue.jobs.iter().filter(|j| queue.ready(j)).count() > queue.idle;
                     drop(queue);
                     self.more.notify_one();
@@ -587,7 +597,7 @@ impl Conn {
             let share = job.share.clone();
             // A bug in here must not take the service with it, and may not leave the client
             // waiting either.
-            let served = catch_unwind(AssertUnwindSafe(|| self.serve(job, &mut out)));
+            let served = catch_unwind(AssertUnwindSafe(|| self.serve(job, &mut out, false)));
             if !matches!(served, Ok(Ok(()))) {
                 self.hang_up();
             }
@@ -599,19 +609,25 @@ impl Conn {
     }
 
     /// Answers a frame. An error ends the connection.
-    fn serve(self: &Arc<Self>, job: Job, out: &mut Vec<u8>) -> Result<(), Malformed> {
-        let Job { mut frame, parts, share, _pass } = job;
-        let drive = share.as_ref().map(|s| &s.answers);
-        let cost = cost(&parts);
-        // What is left from the last answer isn't counted while this one waits.
-        if out.capacity() > cost.max(MAX_SPARE) {
-            *out = vec![];
-        }
-        let pass = self.answers.try_enter(cost, drive).or_else(|| {
-            *out = vec![];
-            self.answers.enter(cost, drive, || self.gone())
-        });
-        let Some(_pass) = pass else { return Ok(()) };
+    fn serve(self: &Arc<Self>, job: Job, out: &mut Vec<u8>, refuse: bool) -> Result<(), Malformed> {
+        let Job { mut frame, parts, share, _pass, _drive_room } = job;
+        // The reader can have only one refusal in flight, at most MAX_CHAIN
+        // fixed-size errors. Waiting for the answer gate here would block CANCEL.
+        let _answer = if refuse {
+            None
+        } else {
+            let drive = share.as_ref().map(|s| &s.answers);
+            let cost = cost(&parts);
+            if out.capacity() > cost.max(MAX_SPARE) {
+                *out = vec![];
+            }
+            let pass = self.answers.try_enter(cost, drive).or_else(|| {
+                *out = vec![];
+                self.answers.enter(cost, drive, || self.gone())
+            });
+            let Some(pass) = pass else { return Ok(()) };
+            Some(pass)
+        };
         let mut chain = Chain::default();
         let mut waiting = vec![];
         let mut answers: Vec<(usize, Option<Arc<Login>>)> = vec![];
@@ -630,12 +646,13 @@ impl Conn {
             if chain.login.as_ref().is_some_and(|l| h.flags & wire::SIGNED == 0 || !l.signer.check(message)) {
                 return Err(Malformed);
             }
-            if !answers.is_empty() && out.len() + carries(h) + EXTRA > MAX_ANSWER {
+            let space = if refuse { EXTRA } else { carries(h) + EXTRA };
+            if !answers.is_empty() && out.len() + space > MAX_ANSWER {
                 self.seal(out, &answers);
                 answers.clear();
                 out.truncate(4);
             }
-            out.reserve_exact(carries(h) + EXTRA);
+            out.reserve_exact(space);
             out.resize((out.len() - 4).next_multiple_of(8) + 4, 0);
             let start = out.len();
             let pended = Cell::new(None);
@@ -651,6 +668,7 @@ impl Conn {
             };
             put_head(out, &head);
             let status = match wire::command(h.command, message) {
+                _ if refuse => Err(INSUFFICIENT_RESOURCES),
                 Err(_) => Err(INVALID_PARAMETER),
                 Ok(None) => Err(NOT_SUPPORTED),
                 Ok(Some(c)) if c.weight() > usize::from(h.charge.max(1)) * 65536 => Err(INVALID_PARAMETER),

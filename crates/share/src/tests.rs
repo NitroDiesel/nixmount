@@ -866,6 +866,60 @@ fn a_drive_that_hangs_leaves_the_others_their_share() {
     drop(second);
 }
 
+#[test]
+fn queued_writes_leave_room_for_other_drives_on_the_same_connection() {
+    let (s, share) = server(true);
+    let mut c = client(&s);
+    let f = c.ask(5, &opening("slow", ALL, 7, 3, 0)).file();
+    let second = s.add("Second", share.logons.clone(), volume(true)).map_err(|_| ()).unwrap();
+    let slow = c.tree;
+    assert_eq!(c.connect("second"), SUCCESS);
+    let healthy = c.tree;
+    let g = c.ask(5, &opening("large", ALL, 7, 3, 0)).file();
+    for _ in 0..12 {
+        assert_eq!(c.ask(13, &[4, 0, 0, 0]).status, SUCCESS);
+    }
+    c.tree = slow;
+    // Hold every write at the volume until the other drive has answered.
+    let blocked = share.volume.write().unwrap();
+    let data = vec![3; 1 << 20];
+    let write = writing(f, 0, &data);
+    for _ in 0..9 {
+        assert!(c.post(9, &write));
+    }
+    // An active write holds an answer slot. Use up the rest before the refusal.
+    let answers = &s.door.budgets.answers;
+    let mut held = answers.part();
+    let end = Instant::now() + Duration::from_secs(5);
+    while answers.left() == 32 << 20 && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert!(answers.left() < 32 << 20);
+    while !held.hold(answers.left()) {
+        std::thread::yield_now();
+    }
+    let last = c.ask(9, &writing(f, 0, &vec![4; 1 << 20]));
+    drop(held);
+    assert_eq!(last.status, INSUFFICIENT_RESOURCES);
+    assert_ne!(last.flags & wire::SIGNED, 0);
+    assert!(share.requests.left() < data.len());
+    assert!(s.door.budgets.requests.left() >= 22 << 20);
+    c.tree = healthy;
+    assert_eq!(c.write(g, 0, &data), SUCCESS);
+    drop(blocked);
+    for _ in 0..9 {
+        assert_eq!(c.answer().unwrap().status, SUCCESS);
+    }
+    c.tree = slow;
+    assert_eq!(c.read(f, 0, 1).body()[16], 3);
+    let end = Instant::now() + Duration::from_secs(5);
+    while share.requests.left() != budget::MAX_PER_DRIVE && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(share.requests.left(), budget::MAX_PER_DRIVE);
+    drop(second);
+}
+
 /// Somebody connects, asks and leaves again and again, while the disk doesn't answer.
 #[test]
 fn connections_that_ended_keep_little_while_a_disk_hangs() {

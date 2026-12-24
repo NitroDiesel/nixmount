@@ -35,8 +35,8 @@ impl Default for Budgets {
     }
 }
 
-/// Bytes of answers for one drive, so that one whose disk hangs leaves some to the others.
-pub const MAX_ANSWERS: usize = 10 << 20;
+/// Separate limits for requests and answers on one drive.
+pub const MAX_PER_DRIVE: usize = 10 << 20;
 
 /// How long to wait for others to give something back, who don't tell.
 const LOOK: Duration = Duration::from_millis(50);
