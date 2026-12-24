@@ -65,7 +65,7 @@ These describe the next version.
 
 ## Contributors
 
-Built by NitroDiesel with Claude and Codex. See [CONTRIBUTORS](CONTRIBUTORS.md).
+Built by NitroDiesel with Claude, Codex and Devin. See [CONTRIBUTORS](CONTRIBUTORS.md).
 
 ## License
 
