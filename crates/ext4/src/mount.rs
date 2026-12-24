@@ -71,7 +71,7 @@ const MIN_GROUP: u32 = 256;
 /// The most changed metadata kept in memory until it is written, in bytes.
 const MAX_TRANSACTION: usize = 64 << 20;
 /// How many pieces of freed space are enough to commit before the next operation.
-const MANY_PENDING: usize = 1 << 20;
+const MANY_PENDING: usize = 1024;
 
 /// Reasons a known feature forces read-only, with the wording shown to the user.
 const RO_INCOMPAT: &[(u32, &str)] = &[
@@ -540,37 +540,36 @@ impl Fs {
     }
 
     fn commit_inner(&mut self) -> Result<()> {
-        let budget = self.commit_budget();
-        loop {
-            if self.dirty.is_empty() && self.pending_free.is_empty() && self.touched.is_empty() {
-                return Ok(());
-            }
-            self.apply_pending_frees(budget)?;
-            self.flush_group_descriptors()?;
-            let now = Time::now();
-            self.sb.put_u32(0x30, now.sec as u32);
-            self.sb.put_u8(0x274, (now.sec >> 32) as u8);
-            self.stamp_superblock();
-            let (blk, off) = self.sb_location();
-            let sb = self.sb.clone();
-            self.modify(blk)?[off..off + 1024].copy_from_slice(&sb);
-
-            let mut blocks: Vec<(u64, Arc<[u8]>)> = self.dirty.drain().collect();
-            blocks.sort_by_key(|b| b.0);
-            // File data must be durable before metadata that points at it.
-            self.dev.flush()?;
-            if self.journal.is_some() {
-                self.journal_commit(&blocks)?;
-            } else {
-                for (n, data) in &blocks {
-                    self.dev.write_at(n * self.g.bs as u64, data)?;
-                }
-                self.dev.flush()?;
-            }
-            for (n, b) in blocks {
-                self.cache.insert(n, b);
-            }
+        self.check_frees()?;
+        if self.dirty.is_empty() && self.pending_free.is_empty() && self.touched.is_empty() {
+            return Ok(());
         }
+        self.apply_pending_frees()?;
+        self.flush_group_descriptors()?;
+        let now = Time::now();
+        self.sb.put_u32(0x30, now.sec as u32);
+        self.sb.put_u8(0x274, (now.sec >> 32) as u8);
+        self.stamp_superblock();
+        let (blk, off) = self.sb_location();
+        let sb = self.sb.clone();
+        self.modify(blk)?[off..off + 1024].copy_from_slice(&sb);
+
+        let mut blocks: Vec<(u64, Arc<[u8]>)> = self.dirty.drain().collect();
+        blocks.sort_by_key(|b| b.0);
+        // File data must be durable before metadata that points at it.
+        self.dev.flush()?;
+        if self.journal.is_some() {
+            self.journal_commit(&blocks)?;
+        } else {
+            for (n, data) in &blocks {
+                self.dev.write_at(n * self.g.bs as u64, data)?;
+            }
+            self.dev.flush()?;
+        }
+        for (n, b) in blocks {
+            self.cache.insert(n, b);
+        }
+        Ok(())
     }
 
     /// How many blocks a transaction may have: what the journal can hold, and never more than
@@ -580,9 +579,17 @@ impl Fs {
         journal.min(MAX_TRANSACTION / self.g.bs)
     }
 
+    pub fn check_frees(&self) -> Result<()> {
+        if !self.frees_fit(self.commit_budget()) {
+            return Err(FsError::Unsupported("too many block groups to free in one transaction".into()));
+        }
+        Ok(())
+    }
+
     /// Commits early when the transaction is getting large.
     pub fn make_room(&mut self) -> Result<()> {
-        if self.dirty.len() > self.commit_budget() / 2 || self.pending_free.len() > MANY_PENDING {
+        let half = self.commit_budget() / 2;
+        if self.dirty.len() > half || self.pending_free.len() > MANY_PENDING || !self.frees_fit(half) {
             self.commit()?;
         }
         Ok(())

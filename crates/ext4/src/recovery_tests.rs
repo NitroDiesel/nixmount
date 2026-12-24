@@ -158,6 +158,9 @@ fn release_undo_is_bounded_by_dirty_blocks() -> Result<()> {
     f.free_blocks(100, 1000)?;
     assert_eq!(f.undo.as_ref().unwrap().blocks.len(), 1);
     assert!(!f.dirty.contains_key(&120));
+    // Even one group needs a bitmap, a descriptor table and the superblock.
+    assert!(!f.frees_fit(2));
+    assert!(f.frees_fit(f.dirty.len() + f.touched.len() + 3));
     f.rollback_op();
     assert_eq!(f.dirty[&120][0], 3);
     assert!(f.pending_free.is_empty());

@@ -392,7 +392,10 @@ impl Ext4 {
         fs.require_write()?;
         fs.make_room()?;
         fs.begin_op();
-        match f(&mut fs) {
+        match f(&mut fs).and_then(|value| {
+            fs.check_frees()?;
+            Ok(value)
+        }) {
             Ok(v) => {
                 // The next data I/O bypasses the metadata cache. Finish any journaled
                 // truncate tail before releasing this exclusive lock.

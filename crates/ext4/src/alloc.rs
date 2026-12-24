@@ -354,22 +354,37 @@ impl Fs {
         Ok(())
     }
 
-    /// Clears bitmap bits queued by [`Self::free_blocks`], and leaves the rest for another
-    /// transaction once this one has `budget` blocks. That counts groups and not pieces: a
-    /// single piece can touch the bitmap of a hundred groups.
-    pub fn apply_pending_frees(&mut self, budget: usize) -> Result<()> {
+    /// The mappings and every bitmap they release must reach the same commit.
+    /// Count groups rather than extents, including the descriptor tables and superblock.
+    pub fn frees_fit(&self, budget: usize) -> bool {
+        if self.pending_free.is_empty() {
+            return true;
+        }
         let per = self.g.gd_per_block();
-        // Descriptor blocks join the transaction later on, and so does the superblock.
         let mut tables: BTreeSet<u32> = self.touched.iter().map(|g| g / per).collect();
+        let mut groups = BTreeSet::new();
+        for &(start, len) in &self.pending_free {
+            if len == 0 {
+                continue;
+            }
+            for g in self.g.group_of(start)..=self.g.group_of(start + u64::from(len) - 1) {
+                tables.insert(g / per);
+                if !self.dirty.contains_key(&self.block_bitmap_loc(g)) {
+                    groups.insert(g);
+                }
+                if self.dirty.len() + tables.len() + groups.len() + 1 > budget {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Clears all queued bits before writing any of the transaction to disk.
+    pub fn apply_pending_frees(&mut self) -> Result<()> {
         while let Some((mut start, mut len)) = self.pending_free.pop() {
             while len > 0 {
                 let g = self.g.group_of(start);
-                tables.insert(g / per);
-                // The first group always fits, or nothing would ever be freed.
-                if !self.dirty.is_empty() && self.dirty.len() + tables.len() + 2 > budget {
-                    self.pending_free.push((start, len));
-                    return Ok(());
-                }
                 let off = (start - self.g.group_start(g)) as usize;
                 let n = len.min(self.g.group_blocks(g) - off as u32);
                 self.verify_block_bitmap(g)?;

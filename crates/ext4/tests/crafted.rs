@@ -252,12 +252,23 @@ fn freeing_space_cannot_use_up_the_memory() {
             } else {
                 inode(&d, 12, 0o100600, 1, size, EXTENTS, &map);
             }
-            let fs = open(d, true).1.unwrap();
-            assert!(!fs.info().read_only, "{:?}", fs.info().ro_reasons);
-            if !deleted {
-                fs.set_attr(Ino { tree: 0, id: 12 }, &SetAttr { size: Some(0), ..Default::default() }).unwrap();
+            let (disk, result) = open(d, true);
+            if deleted {
+                assert!(matches!(result, Err(FsError::Unsupported(ref msg)) if msg.contains("block groups")));
+                // The orphan must still be present on the next recovery attempt.
+                let mut head = [0; 4];
+                disk.read_at(1024 + 0xE8, &mut head).unwrap();
+                assert_eq!(u32::from_le_bytes(head), 12);
+            } else {
+                let fs = result.unwrap();
+                let ino = Ino { tree: 0, id: 12 };
+                let resize = SetAttr { size: Some(0), ..Default::default() };
+                assert!(matches!(fs.set_attr(ino, &resize), Err(FsError::Unsupported(ref msg)) if msg.contains("block groups")));
+                assert_eq!(fs.stat(ino).unwrap().size, size);
+                fs.unmount().unwrap();
+                let reopened = Ext4::open(disk, MountOpts::default()).unwrap();
+                assert_eq!(reopened.stat(ino).unwrap().size, size);
             }
-            fs.unmount().unwrap();
             assert_modest();
         }
     }
@@ -298,7 +309,9 @@ fn an_interrupted_cleanup_goes_on_at_the_next_mount() {
             d.put(BS + g * 32 + 8, &(TABLE as u32 + g as u32).to_le_bytes());
             d.put(bitmap(g), &[0xFF; 32]);
             let ino = g * 256 + 1;
-            inode(&d, ino, 0o100600, 0, 32768 * BS, EXTENTS, &node(0, 4, &long_extents(g as u32, 1)));
+            // Sixteen groups fit in one transaction. The list still needs many commits.
+            let extent = [(0, g * 32768, 4096)];
+            inode(&d, ino, 0o100600, 0, 4096 * BS, EXTENTS, &node(0, 4, &extent));
             let next = if g + 1 < GROUPS.end { ino as u32 + 256 } else { 0 };
             d.put(TABLE * BS + (ino - 1) * 256 + 0x14, &next.to_le_bytes());
         }
