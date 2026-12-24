@@ -40,6 +40,9 @@ pub struct Config {
     /// The first of the network ports that Windows keeps for NixMount.
     #[serde(default)]
     pub ports: Option<u16>,
+    /// The same of ports that it used before those, and that aren't given back yet.
+    #[serde(default)]
+    pub old_ports: Vec<u16>,
     /// The drive letters that are connected now.
     #[serde(default)]
     pub letters: Vec<Left>,
@@ -51,8 +54,10 @@ pub struct Left {
     /// The SID of whoever has it.
     pub user: String,
     pub letter: char,
-    /// The name that its volume has as a network folder.
-    pub share: String,
+    /// The port that it leads to. Not what is there: its name is the volume's, and that one may be
+    /// encrypted.
+    #[serde(default)]
+    pub port: u16,
 }
 
 /// How many of those are kept.

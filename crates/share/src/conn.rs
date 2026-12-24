@@ -2,12 +2,15 @@
 //!
 //! What a stranger can cost is bounded: one thread, one small message at a time and a time limit
 //! until it has logged in ([`Door`]). After the login, credits bound how many requests may be
-//! under way, and their size together is bounded as well.
+//! under way, and [`Budgets`] how much memory they and their answers take.
+//!
+//! [`Budgets`]: crate::budget::Budgets
 use crate::crypto::{derive, random, sha512, Signer};
 use crate::files::{Handle, FULL, READ_ONLY};
 use crate::login::{Exchange, Step, Who};
 use crate::wire::{self, Command, FileId, Header, Malformed, HEADER, MAX_IO};
-use crate::{budget::Part, lock, status::*, Door, Share, LOGIN_TIME};
+use crate::budget::{Gate, Part, Pass};
+use crate::{lock, status::*, Door, Share, LOGIN_TIME};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -25,10 +28,12 @@ const WORKERS: usize = 4;
 const MAX_WORKERS: usize = 32;
 /// Each covers 64 KiB of a request or its answer.
 const CREDITS: u64 = 512;
-/// Requests that have arrived and wait for a thread.
-const MAX_QUEUED: usize = 8 << 20;
+/// What an answer has beside the data that its request's credits cover.
+const EXTRA: usize = 1024;
+/// The answers to a chain go out as soon as another one could take them beyond this.
+const MAX_ANSWER: usize = MAX_IO + 64 * 1024;
 /// A thread with nothing to do keeps no more than this for its next answer.
-const MAX_SPARE: usize = 64 * 1024;
+const MAX_SPARE: usize = 72 * 1024;
 /// Requests that wait for something to happen, such as a change in a folder.
 const MAX_PENDING: usize = 1024;
 const MAX_LOGINS: usize = 32;
@@ -113,22 +118,28 @@ struct Attempt {
 struct Job {
     frame: Vec<u8>,
     parts: Vec<(Header, Range<usize>)>,
+    /// For the frame.
+    _pass: Pass,
 }
 
+/// How much data the answer to a request can carry.
+fn carries(h: &Header) -> usize {
+    (usize::from(h.charge.max(1)) * 65536).min(MAX_IO)
+}
+
+/// The memory that answering a frame takes at most.
+fn cost(parts: &[(Header, Range<usize>)]) -> usize {
+    let answers: usize = parts.iter().map(|(h, _)| carries(h) + EXTRA).sum();
+    // Before a listing is put into an answer, its entries take up to twice as much.
+    let lists = parts.iter().filter(|(h, _)| h.command == wire::LIST).map(|(h, _)| 2 * carries(h));
+    answers.min(MAX_ANSWER) + lists.max().unwrap_or(0)
+}
+
+#[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
-    size: usize,
-    room: Part,
     /// Threads that wait for a job.
     idle: usize,
-}
-
-impl Queue {
-    /// Sets room aside for another request.
-    fn fits(&mut self, n: usize) -> bool {
-        let size = self.size + n;
-        size <= MAX_QUEUED && self.room.hold(size)
-    }
 }
 
 #[derive(Default)]
@@ -174,7 +185,8 @@ pub struct Conn {
     gmac: AtomicBool,
     queue: Mutex<Queue>,
     more: Condvar,
-    room: Condvar,
+    requests: Arc<Gate>,
+    pub answers: Arc<Gate>,
     flight: Mutex<Flight>,
     over: AtomicBool,
     /// The server has ended it, whether its threads know that yet or not.
@@ -228,7 +240,7 @@ const PLAIN: [u8; 9] = [9, 0, 0, 0, 0, 0, 0, 0, 0];
 
 impl Conn {
     pub fn new(door: Arc<Door>, stream: TcpStream) -> Arc<Conn> {
-        let (queued, helpers) = (door.budgets.queued.part(), door.budgets.helpers.part());
+        let b = door.budgets.clone();
         Arc::new(Conn {
             door,
             stream,
@@ -237,14 +249,15 @@ impl Conn {
             logins: Mutex::default(),
             known: AtomicBool::new(false),
             gmac: AtomicBool::new(false),
-            queue: Mutex::new(Queue { jobs: VecDeque::new(), size: 0, room: queued, idle: 0 }),
+            queue: Mutex::default(),
             more: Condvar::new(),
-            room: Condvar::new(),
+            requests: Gate::new(&b.requests),
+            answers: Gate::new(&b.answers),
             flight: Mutex::default(),
             over: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             next: AtomicU64::new(1),
-            workers: Mutex::new((vec![], helpers)),
+            workers: Mutex::new((vec![], b.helpers.part())),
         })
     }
 
@@ -282,7 +295,7 @@ impl Conn {
     }
 
     /// None when the client is gone or sends something that is no message.
-    fn receive(&self) -> Option<Vec<u8>> {
+    fn receive(&self) -> Option<(Vec<u8>, Pass)> {
         let mut length = [0; 4];
         (&self.stream).read_exact(&mut length).ok()?;
         let n = u32::from_be_bytes(length) as usize;
@@ -290,9 +303,10 @@ impl Conn {
         if !(HEADER..=max).contains(&n) {
             return None;
         }
+        let pass = self.requests.enter(n);
         let mut frame = vec![0; n];
         (&self.stream).read_exact(&mut frame).ok()?;
-        Some(frame)
+        Some((frame, pass))
     }
 
     /// `frame` begins with four bytes for its length.
@@ -310,7 +324,7 @@ impl Conn {
         let mut attempts: Vec<Attempt> = vec![];
         let mut greeted = None;
         loop {
-            let mut frame = self.receive()?;
+            let (mut frame, pass) = self.receive()?;
             if greeted.is_none() && wire::is_old_hello(&frame) {
                 self.point_on()?;
                 continue;
@@ -348,12 +362,7 @@ impl Conn {
                     flight.active.extend(parts.iter().map(|(h, _)| (h.message, false)));
                     drop(flight);
                     let mut queue = lock(&self.queue);
-                    // One request always finds room, so that no connection waits for another one.
-                    while queue.size > 0 && !queue.fits(frame.len()) {
-                        queue = self.room.wait(queue).unwrap_or_else(|e| e.into_inner());
-                    }
-                    queue.size += frame.len();
-                    queue.jobs.push_back(Job { frame, parts });
+                    queue.jobs.push_back(Job { frame, parts, _pass: pass });
                     let short = queue.jobs.len() > queue.idle;
                     drop(queue);
                     self.more.notify_one();
@@ -530,10 +539,6 @@ impl Conn {
                     return;
                 }
                 if let Some(job) = queue.jobs.pop_front() {
-                    queue.size -= job.frame.len();
-                    let size = queue.size;
-                    queue.room.hold(size);
-                    self.room.notify_one();
                     break job;
                 }
                 if out.capacity() > MAX_SPARE {
@@ -555,7 +560,16 @@ impl Conn {
 
     /// Answers a frame. An error ends the connection.
     fn serve(self: &Arc<Self>, job: Job, out: &mut Vec<u8>) -> Result<(), Malformed> {
-        let Job { mut frame, parts } = job;
+        let Job { mut frame, parts, _pass } = job;
+        let cost = cost(&parts);
+        // What is left from the last answer isn't counted while this one waits.
+        if out.capacity() > cost.max(MAX_SPARE) {
+            *out = vec![];
+        }
+        let _pass = self.answers.try_enter(cost).unwrap_or_else(|| {
+            *out = vec![];
+            self.answers.enter(cost)
+        });
         let mut chain = Chain::default();
         let mut waiting = vec![];
         let mut answers: Vec<(usize, Option<Arc<Login>>)> = vec![];
@@ -574,6 +588,12 @@ impl Conn {
             if chain.login.as_ref().is_some_and(|l| h.flags & wire::SIGNED == 0 || !l.signer.check(message)) {
                 return Err(Malformed);
             }
+            if !answers.is_empty() && out.len() + carries(h) + EXTRA > MAX_ANSWER {
+                self.seal(out, &answers);
+                answers.clear();
+                out.truncate(4);
+            }
+            out.reserve_exact(carries(h) + EXTRA);
             out.resize((out.len() - 4).next_multiple_of(8) + 4, 0);
             let start = out.len();
             let pended = Cell::new(None);
@@ -613,6 +633,20 @@ impl Conn {
             }
             answers.push((start, signer));
         }
+        self.seal(out, &answers);
+        let mut flight = lock(&self.flight);
+        for (h, _) in &parts {
+            flight.active.remove(&h.message);
+        }
+        drop(flight);
+        for id in waiting {
+            self.announced(id);
+        }
+        Ok(())
+    }
+
+    /// Joins and signs answers, which begin at these places, and sends them.
+    fn seal(&self, out: &mut [u8], answers: &[(usize, Option<Arc<Login>>)]) {
         for (i, (start, login)) in answers.iter().enumerate() {
             let end = answers.get(i + 1).map_or(out.len(), |a| a.0);
             let b = &mut out[*start..end];
@@ -626,15 +660,6 @@ impl Conn {
             }
         }
         self.send(out);
-        let mut flight = lock(&self.flight);
-        for (h, _) in &parts {
-            flight.active.remove(&h.message);
-        }
-        drop(flight);
-        for id in waiting {
-            self.announced(id);
-        }
-        Ok(())
     }
 
     fn answer(self: &Arc<Self>, h: &Header, c: Command<'_>, chain: &mut Chain, pended: &Cell<Option<u64>>, out: &mut Vec<u8>) -> Result<u32, u32> {

@@ -13,6 +13,9 @@ pub(super) struct Scan {
     done: bool,
 }
 
+/// Entries that one answer has at most, however short their names are.
+const MAX_ENTRIES: usize = 8192;
+
 struct Entry {
     name: Vec<u16>,
     ino: Ino,
@@ -72,10 +75,11 @@ impl Session {
         let limit = if args.single {
             1
         } else {
-            out.len() / (name_at + 2) + 1
+            MAX_ENTRIES
         };
         let (entries, more) = if names::has_wildcards(&pattern) {
-            self.page(dir, ino, &scan, &names::fold(&pattern), limit)?
+            let size = |name: &[u16]| name_at + name.len() * 2;
+            self.page(dir, ino, &scan, &names::fold(&pattern), limit, out.len(), size)?
         } else if scan.done {
             (vec![], false)
         } else {
@@ -148,8 +152,10 @@ impl Session {
         })
     }
 
-    /// Up to `limit` matches from the current position, and whether there may
-    /// be more. Symbolic links and special files stay hidden.
+    /// Up to `limit` matches from the current position, but not many more than
+    /// fit in `room`, and whether there may be more. Symbolic links and special
+    /// files stay hidden.
+    #[allow(clippy::too_many_arguments)]
     fn page(
         &self,
         dir: &Open,
@@ -157,6 +163,8 @@ impl Session {
         scan: &Scan,
         pattern: &[u16],
         limit: usize,
+        room: usize,
+        size: impl Fn(&[u16]) -> usize,
     ) -> Result<(Vec<Entry>, bool)> {
         let mut entries = vec![];
         if scan.done {
@@ -177,6 +185,7 @@ impl Session {
             });
         }
         let mut more = false;
+        let mut used = 0;
         self.fs.read_dir(ino, scan.cookie, &mut |cookie, e| {
             if !matches!(e.kind, FileKind::File | FileKind::Dir) {
                 return true;
@@ -185,10 +194,11 @@ impl Session {
             if !names::matches(pattern, &name) {
                 return true;
             }
-            if entries.len() == limit {
+            if entries.len() == limit || used > room {
                 more = true;
                 return false;
             }
+            used += size(&name);
             entries.push(Entry {
                 name,
                 ino: e.ino,

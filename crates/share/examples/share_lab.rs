@@ -78,8 +78,55 @@ fn main() -> Res<()> {
             }
             Ok(())
         }
+        // What Windows says about a port that others hold in different ways.
+        Some("doors") => {
+            let port = port()?;
+            let us = [127, 0, 0, 1].into();
+            for (whose, address) in [("nobody", None), ("everything", Some([0, 0, 0, 0])), ("127.0.0.2", Some([127, 0, 0, 2]))] {
+                let _held = address.map(|a| hold(a.into(), port, Some(SO_EXCLUSIVEADDRUSE)).map(Held));
+                println!("{whose} held -> {:?}", _held.as_ref().map(|h| h.as_ref().map(drop)));
+                for a in [[127, 0, 0, 1], [127, 0, 0, 2], [127, 9, 8, 7]] {
+                    println!("  plain bind to {a:?} -> {:?}", hold(a.into(), port, None).map(Held).map(drop));
+                }
+                let ours = hold(us, port, Some(SO_EXCLUSIVEADDRUSE)).map(Held);
+                println!("  127.0.0.1 for us alone -> {:?}", ours.as_ref().map(drop));
+                for a in [[127, 0, 0, 2], [127, 9, 8, 7]] {
+                    println!("  then a plain bind to {a:?} -> {:?}", hold(a.into(), port, None).map(Held).map(drop));
+                }
+                println!("  then everything, exclusively -> {:?}", hold([0, 0, 0, 0].into(), port, Some(SO_EXCLUSIVEADDRUSE)).map(Held).map(drop));
+            }
+            Ok(())
+        }
         Some(image) => serve(image, &args, letter),
         None => Err("share_lab <image> [--write] [--console] [--anyone] --control PATH".into()),
+    }
+}
+
+struct Held(SOCKET);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        unsafe { closesocket(self.0) };
+    }
+}
+
+/// Binds without listening.
+fn hold(address: std::net::Ipv4Addr, port: u16, option: Option<i32>) -> std::io::Result<SOCKET> {
+    drop(std::net::TcpListener::bind("127.0.0.1:0")?);
+    let address = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from(address).to_be() } },
+        sin_zero: [0; 8],
+    };
+    unsafe {
+        let s = socket(AF_INET.into(), SOCK_STREAM, IPPROTO_TCP);
+        if option.is_none_or(|o| setsockopt(s, SOL_SOCKET, o, (&raw const ON).cast(), 4) == 0) && bind(s, (&raw const address).cast(), size_of::<SOCKADDR_IN>() as i32) == 0 {
+            return Ok(s);
+        }
+        let e = std::io::Error::from_raw_os_error(WSAGetLastError());
+        closesocket(s);
+        Err(e)
     }
 }
 

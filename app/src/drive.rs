@@ -63,20 +63,21 @@ impl Drives {
         Arc::strong_count(&self.open) > 1
     }
 
-    /// Takes away the letters that a service which was killed left behind. Runs once. What can't
-    /// be removed stays on the list, for the next time.
+    /// Takes away the letters that a service which was killed left behind, and then gives back
+    /// ports that only they needed. Runs once. What can't be removed stays on the list, for the
+    /// next time.
     pub fn clear(&self) {
         self.cleared.call_once(|| {
             let left = Config::load().map(|c| c.letters).unwrap_or_default();
-            if left.is_empty() {
-                return;
+            if !left.is_empty() {
+                let users: Vec<String> = left.iter().map(|l| l.user.clone()).collect();
+                let Ok(seats) = Seat::of(&users) else { return };
+                // Those of somebody who has signed out went with the sign-in.
+                let gone = |l: &Left| seats.iter().filter(|(user, s)| *user == l.user && !s.as_ref().is_some_and(|s| take_back(s, l, None))).count() == 0;
+                let gone: Vec<Left> = left.into_iter().filter(gone).collect();
+                let _ = Config::update(|c| c.letters.retain(|l| !gone.contains(l)));
             }
-            let users: Vec<String> = left.iter().map(|l| l.user.clone()).collect();
-            let Ok(seats) = Seat::of(&users) else { return };
-            // Those of somebody who has signed out went with the sign-in.
-            let gone = |l: &Left| seats.iter().filter(|(user, s)| *user == l.user && !s.as_ref().is_some_and(|s| take_back(s, l))).count() == 0;
-            let gone: Vec<Left> = left.into_iter().filter(gone).collect();
-            let _ = Config::update(|c| c.letters.retain(|l| !gone.contains(l)));
+            give_back(&lock(&self.servers));
         });
     }
 
@@ -89,15 +90,20 @@ impl Drives {
             let idle = all.iter().position(|(_, s)| s.shares() == 0 && Arc::strong_count(s) == 1);
             all.remove(idle.ok_or("too many people have drives open on this PC")?);
         }
-        let first = ports()?;
         // The same person gets the same port again, unless somebody else has it.
         let prefer = who.user.bytes().fold(0u16, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
         let failed = |e: io::Error| format!("the drive can't be served: {e}");
         let sid = who.binary_sid().map_err(failed)?;
-        let server = Server::start(sid, Port::Reserved { first, count: PORTS, prefer }, Peers::Windows).map_err(failed)?;
-        let server = Arc::new(server);
-        all.push((who.user.clone(), server.clone()));
-        Ok(server)
+        let start = |first| Server::start(sid.clone(), Port::Reserved { first, count: PORTS, prefer }, Peers::Windows);
+        let server = match start(ports()?) {
+            // Somebody made them look like kept ones.
+            Err(e) if e.kind() == nixmount_share::NOT_KEPT => start(new_ports()?),
+            r => r,
+        };
+        let server = server.map(Arc::new).map_err(failed);
+        all.extend(server.iter().map(|s| (who.user.clone(), s.clone())));
+        give_back(&all);
+        server
     }
 }
 
@@ -108,11 +114,33 @@ fn ports() -> Result<u16, String> {
     if let Some(first) = Config::load()?.ports.filter(|p| nixmount_share::reserved(*p, PORTS)) {
         return Ok(first);
     }
+    new_ports()
+}
+
+/// Has Windows keep other ports than before. Those of before stay on a list, see [`give_back`].
+fn new_ports() -> Result<u16, String> {
     let first = nixmount_share::reserve(PORTS).map_err(|e| format!("Windows couldn't keep network ports for NixMount: {e}"))?;
-    Config::update(|c| c.ports = Some(first)).inspect_err(|_| {
+    Config::update(|c| c.old_ports.extend(c.ports.replace(first))).inspect_err(|_| {
         let _ = nixmount_share::release(first, PORTS);
     })?;
     Ok(first)
+}
+
+/// Gives back ports of before that nothing needs any more. A letter that still leads to one does:
+/// then anybody could answer in place of the service. So does a server, which may get letters.
+fn give_back(servers: &[(String, Arc<Server>)]) {
+    let Ok(config) = Config::load() else { return };
+    let served: Vec<u16> = servers.iter().map(|(_, s)| s.port()).collect();
+    let free = |first: &u16| !needed(*first, &config.letters, &served) && nixmount_share::release(*first, PORTS).is_ok();
+    let free: Vec<u16> = config.old_ports.iter().copied().filter(free).collect();
+    if !free.is_empty() {
+        let _ = Config::update(|c| c.old_ports.retain(|p| !free.contains(p)));
+    }
+}
+
+/// Whether a letter or a server uses one of the ports from `first` on.
+fn needed(first: u16, letters: &[Left], served: &[u16]) -> bool {
+    letters.iter().map(|l| l.port).chain(served.iter().copied()).any(|p| (first..first + PORTS).contains(&p))
 }
 
 fn letters_left() -> bool {
@@ -132,13 +160,10 @@ pub fn clear_for_removal() {
     }
 }
 
-/// Gives the ports back, when NixMount is removed. Not while a letter still leads there: then
-/// anybody could answer in place of the service.
+/// Gives all ports back, when NixMount is removed. But not those that a letter still leads to.
 pub fn release_ports() {
-    let Ok(config) = Config::load() else { return };
-    if let Some(first) = config.ports.filter(|_| config.letters.is_empty()) {
-        let _ = nixmount_share::release(first, PORTS);
-    }
+    let _ = Config::update(|c| c.old_ports.extend(c.ports.take()));
+    give_back(&[]);
 }
 
 /// The volume's name as that of a share, which Explorer shows. Windows rules out some.
@@ -152,20 +177,33 @@ fn share_name(label: &str) -> String {
     }
 }
 
-/// Whether a letter is still that share in a sign-in. Its owner can have disconnected it, and may
-/// use it for something else by now. None if Windows doesn't say.
-fn leads_to(seat: &Seat, l: &Left) -> Option<bool> {
-    let end = format!(r"\{}\{}", map::HOST, l.share).to_lowercase();
-    let now = seat.act(|| targets(&format!("{}:", l.letter))).and_then(|t| t).ok()?;
-    Some(now.first().is_some_and(|t| t.to_lowercase().ends_with(&end)))
+/// Whether a letter still leads to the service in a sign-in, and to this share if one is given. Its
+/// owner can have disconnected it, and may use it for something else by now, even for a share with
+/// the same name. So the port decides, which nobody else can have. None if Windows doesn't say.
+fn leads_to(seat: &Seat, l: &Left, share: Option<&str>) -> Option<bool> {
+    let look = || {
+        let what = targets(&format!("{}:", l.letter))?;
+        if !what.first().is_some_and(|t| t.to_lowercase().starts_with(r"\device\lanmanredirector\")) {
+            return Ok(None);
+        }
+        map::target(l.letter)
+    };
+    let now = seat.act(look).and_then(|t| t).ok()?;
+    Some(now.is_some_and(|(path, port)| is_ours(&path, port, l, share)))
+}
+
+/// Whether this share, as Windows names it, and its port are ours.
+fn is_ours(path: &str, port: u16, l: &Left, share: Option<&str>) -> bool {
+    let name = path.strip_prefix(&format!(r"\\{}\", map::HOST));
+    port == l.port && name.is_some_and(|n| share.is_none_or(|s| s.to_lowercase() == n.to_lowercase()))
 }
 
 /// Removes a letter whatever is open there, if it is still ours. True once it isn't.
-fn take_back(seat: &Seat, l: &Left) -> bool {
-    if leads_to(seat, l) == Some(true) {
+fn take_back(seat: &Seat, l: &Left, share: Option<&str>) -> bool {
+    if leads_to(seat, l, share) == Some(true) {
         let _ = seat.act(|| map::remove(l.letter, true));
     }
-    leads_to(seat, l) == Some(false)
+    leads_to(seat, l, share) == Some(false)
 }
 
 /// What a failure to connect means for people.
@@ -176,6 +214,11 @@ fn unreachable(e: &io::Error) -> String {
         ERROR_NO_NET_OR_BAD_PATH | ERROR_NO_NETWORK | ERROR_BAD_PROVIDER | ERROR_BAD_NET_NAME => {
             format!("Windows' own support for network drives doesn't answer. Its Workstation service may be turned off: {e}")
         }
+        ERROR_SERVER_TRANSPORT_CONFLICT => format!(
+            "Windows is connected to a shared folder at \\\\{0} already, and can't reach NixMount there meanwhile. \
+            Disconnect it, or connect it as \\\\localhost instead",
+            map::HOST
+        ),
         _ => format!("Windows couldn't connect the drive letter: {e}"),
     }
 }
@@ -236,7 +279,7 @@ impl Control {
         // The desktop's last: there people would see it go and come back.
         for seat in self.seats.iter().rev() {
             loop {
-                match leads_to(seat, &self.left) {
+                match self.leads_here(seat) {
                     Some(true) => {}
                     // Disconnected already. Whatever has this letter now is none of our business.
                     Some(false) => break,
@@ -280,6 +323,10 @@ impl Control {
         Ok(true)
     }
 
+    fn leads_here(&self, seat: &Seat) -> Option<bool> {
+        leads_to(seat, &self.left, Some(self.share.name()))
+    }
+
     /// Gives the letter back to these sign-ins.
     fn restore(&self, seats: &[&Seat]) {
         for seat in seats {
@@ -291,7 +338,7 @@ impl Control {
     fn let_go(&self) -> bool {
         let _moving = lock(&self.moving);
         let going = self.ended.load(Ordering::Acquire) || self.released.load(Ordering::Acquire);
-        !going && leads_to(&self.seats[0], &self.left) == Some(false)
+        !going && self.leads_here(&self.seats[0]) == Some(false)
     }
 
     /// Commits now and then, and notices when that doesn't work any more.
@@ -344,7 +391,7 @@ impl Drive {
             }
         };
         let (tell, told) = mpsc::channel();
-        let left = Left { user: who.user.clone(), letter, share: share.name().into() };
+        let left = Left { user: who.user.clone(), letter, port: server.port() };
         let mut control = Control {
             server,
             share,
@@ -451,7 +498,7 @@ impl Control {
             let _moving = lock(&self.moving);
             self.ended.store(true, Ordering::Release);
             // All of them, also after one that can't be removed.
-            self.seats.iter().rev().filter(|s| !take_back(s, &self.left)).count() == 0
+            self.seats.iter().rev().filter(|s| !take_back(s, &self.left, Some(self.share.name()))).count() == 0
         };
         if gone {
             let _ = Config::update(|c| c.letters.retain(|l| *l != self.left));
@@ -513,8 +560,8 @@ mod tests {
         let volume = Volume { session, label: String::new(), kind: "ext4".into(), serial: 1 };
         let share = server.add("NixMount test", vec![], volume).map_err(|_| ()).unwrap();
         let control = Control {
+            left: Left { user: who.user.clone(), letter, port: server.port() },
             server,
-            left: Left { user: who.user.clone(), letter, share: share.name().into() },
             share,
             seats: who.seats().unwrap(),
             moving: Mutex::default(),
@@ -530,12 +577,29 @@ mod tests {
     fn a_letter_that_leads_elsewhere_by_now_is_left_alone() {
         let l = Letter::new(free);
         let (control, _) = drive(l.letter);
-        assert_eq!(leads_to(&control.seats[0], &control.left), Some(false));
+        assert_eq!(control.leads_here(&control.seats[0]), Some(false));
         assert!(control.let_go(), "its owner has disconnected it");
         assert_eq!(control.release(Duration::ZERO), Ok(true));
-        assert!(take_back(&control.seats[0], &control.left));
+        assert!(take_back(&control.seats[0], &control.left, None));
         assert!(me().has_letter(l.letter));
         control.close_volume().unwrap();
+    }
+
+    #[test]
+    fn the_port_tells_our_share_from_one_with_the_same_name() {
+        let l = Left { user: String::new(), letter: 'Z', port: 20543 };
+        assert!(is_ours(r"\\127.0.0.1\Linux", 20543, &l, Some("linux")) && is_ours(r"\\127.0.0.1\Linux", 20543, &l, None));
+        // One that Windows itself shares, another drive, and other servers.
+        assert!(!is_ours(r"\\127.0.0.1\Linux", 445, &l, Some("Linux")) && !is_ours(r"\\127.0.0.1\Linux", 445, &l, None));
+        assert!(!is_ours(r"\\127.0.0.1\Linux 2", 20543, &l, Some("Linux")));
+        assert!(!is_ours(r"\\127.0.0.12\Linux", 20543, &l, None) && !is_ours(r"\\server\Linux", 20543, &l, None));
+    }
+
+    #[test]
+    fn ports_are_kept_while_a_letter_or_a_server_needs_them() {
+        let l = |port| Left { user: String::new(), letter: 'Z', port };
+        assert!(needed(20000, &[l(20007)], &[]) && needed(20000, &[], &[20000]));
+        assert!(!needed(20000, &[l(20008), l(19999), l(0)], &[30000]));
     }
 
     /// Files that are still open are closed first, and that already changes the volume.
@@ -570,6 +634,7 @@ mod tests {
         let say = |code| unreachable(&io::Error::from_raw_os_error(code as i32));
         assert!(say(ERROR_NETWORK_UNREACHABLE).contains("network adapter"));
         assert!(say(ERROR_NO_NET_OR_BAD_PATH).contains("Workstation"));
+        assert!(say(ERROR_SERVER_TRANSPORT_CONFLICT).contains(r"at \\127.0.0.1 already, and can't reach NixMount there meanwhile. Disconnect"));
         assert!(say(ERROR_ACCESS_DENIED).contains("couldn't connect"));
     }
 }

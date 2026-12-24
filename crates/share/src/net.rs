@@ -8,7 +8,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR, WAIT_FAILED};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND, NO_ERROR, WAIT_FAILED};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::Networking::WinSock::*;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
@@ -37,7 +37,8 @@ pub fn reserve(count: u16) -> io::Result<u16> {
         let mut token = 0;
         // SAFETY: passes the address of a local variable.
         match unsafe { CreatePersistentTcpPortReservation(first.to_be(), count, &mut token) } {
-            NO_ERROR if (first..first + count).all(refused) => return Ok(first),
+            // Nobody can have had these ports before, so each of them has to pass.
+            NO_ERROR if (first..first + count).all(|port| listen_alone(port, token).is_ok()) => return Ok(first),
             NO_ERROR => {
                 last = io::Error::other("other programs can still use ports that Windows has reserved");
                 let _ = release(first, count);
@@ -51,18 +52,36 @@ pub fn reserve(count: u16) -> io::Result<u16> {
     Err(last)
 }
 
-/// Whether exactly these ports are kept, and Windows really refuses them to others. It also finds
-/// ranges that it only leaves out when it picks a port itself. Anybody can listen in those.
+/// Whether exactly these ports are kept, and Windows seems to refuse them to others. It also finds
+/// ranges that it only leaves out when it picks a port itself. Anybody can listen in those. A
+/// program can make such a range look like a kept one, so [`listen`] tests its port again.
 pub fn reserved(first: u16, count: u16) -> bool {
-    token(first, count).is_ok() && (first..first + count).all(refused)
+    token(first, count).is_ok() && (first..first + count).all(|port| refused(Ipv4Addr::LOCALHOST, port))
 }
 
 /// Whether Windows refuses this port to a program that doesn't show a reservation for it. Even one
-/// that runs as SYSTEM, so what this finds holds for everybody. A port that is merely in use gets
-/// another error.
-fn refused(port: u16) -> bool {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err_and(|e| e.raw_os_error() == Some(WSAEACCES))
+/// that runs as SYSTEM, so what this finds holds for everybody. A port that somebody has at this
+/// address gets another error. But one that somebody has at all addresses, for themselves alone,
+/// gets this one too.
+fn refused(address: Ipv4Addr, port: u16) -> bool {
+    TcpListener::bind((address, port)).is_err_and(|e| e.raw_os_error() == Some(WSAEACCES))
 }
+
+/// Listens on a port that Windows keeps, and makes sure that it does. Once this has the port at one
+/// address, nobody can have it at all of them. So if Windows refuses it at another address of this
+/// PC, that is because of the reservation.
+fn listen_alone(port: u16, token: u64) -> io::Result<TcpListener> {
+    let listener = match listen_on(port, Some(token)) {
+        // Somebody has it at all addresses, which they couldn't if it was kept.
+        Err(e) if e.raw_os_error() == Some(WSAEACCES) => None,
+        r => Some(r?),
+    };
+    let kept = refused(Ipv4Addr::new(127, 0, 0, 2), port);
+    listener.filter(|_| kept).ok_or_else(|| io::Error::new(NOT_KEPT, "other programs could take the server's port"))
+}
+
+/// What [`listen`] fails with if Windows doesn't keep the ports from others after all.
+pub const NOT_KEPT: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
 
 fn token(first: u16, count: u16) -> io::Result<u64> {
     let mut token = 0;
@@ -73,11 +92,11 @@ fn token(first: u16, count: u16) -> io::Result<u64> {
     }
 }
 
-/// Gives back what [`reserve`] kept.
+/// Gives back what [`reserve`] kept, if it is still kept.
 pub fn release(first: u16, count: u16) -> io::Result<()> {
     // SAFETY: takes plain numbers.
     match unsafe { DeletePersistentTcpPortReservation(first.to_be(), count) } {
-        NO_ERROR => Ok(()),
+        NO_ERROR | ERROR_NOT_FOUND => Ok(()),
         e => Err(io::Error::from_raw_os_error(e as i32)),
     }
 }
@@ -99,19 +118,15 @@ pub fn listen(port: Port) -> io::Result<TcpListener> {
         Port::Any => listen_on(0, None),
         Port::Reserved { first, count, prefer } => {
             let token = token(first, count)?;
-            let mut none = Err(io::ErrorKind::InvalidInput.into());
+            let mut why = io::Error::from(io::ErrorKind::InvalidInput);
             for port in (0..count).map(|n| first + (prefer % count + n) % count) {
-                // Both together show that the port is kept, and that nobody had it before.
-                if !refused(port) {
-                    none = Err(io::Error::other("other programs could take the server's port"));
-                    continue;
-                }
-                none = listen_on(port, Some(token));
-                if none.is_ok() {
-                    break;
+                match listen_alone(port, token) {
+                    Ok(listener) => return Ok(listener),
+                    Err(_) if why.kind() == NOT_KEPT => {}
+                    Err(e) => why = e,
                 }
             }
-            none
+            Err(why)
         }
     }
 }
@@ -187,9 +202,13 @@ pub fn listener(on: u16) -> Option<u32> {
     }
 }
 
-/// The process at the other end of a connection from this PC.
+/// The process at the other end of a connection from 127.0.0.1. None for one from anywhere else.
 pub fn owner(peer: SocketAddr, ours: u16) -> Option<u32> {
-    // A program can use the same port of its own towards another address, such as 127.0.0.2.
+    // All of 127.x.x.x is this PC. A program can have the same port as Windows' client, either at
+    // another of these addresses or towards another one.
+    if peer.ip() != Ipv4Addr::LOCALHOST {
+        return None;
+    }
     let home = u32::from(Ipv4Addr::LOCALHOST).to_be();
     let ends = |r: &MIB_TCPROW_OWNER_PID| (r.dwLocalAddr, port(r.dwLocalPort), r.dwRemoteAddr, port(r.dwRemotePort));
     table(TCP_TABLE_OWNER_PID_CONNECTIONS).into_iter().find(|r| ends(r) == (home, peer.port(), home, ours)).map(|r| r.dwOwningPid)
@@ -274,6 +293,29 @@ impl Entrance {
             // Without a thread for it, the connection just ends.
             let _ = std::thread::Builder::new().name("share".into()).spawn(move || conn.run());
         }
+    }
+}
+
+/// Connects to a port of 127.0.0.1 from an address and port of choice.
+#[cfg(test)]
+pub fn connect_from(address: &str, from: u16, to: u16) -> io::Result<TcpStream> {
+    let at = |a: Ipv4Addr, port: u16| SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from(a).to_be() } },
+        sin_zero: [0; 8],
+    };
+    let (here, there) = (at(address.parse().unwrap(), from), at(Ipv4Addr::LOCALHOST, to));
+    let size = size_of::<SOCKADDR_IN>() as i32;
+    // SAFETY: the addresses are passed with their size, and the stream owns the socket.
+    unsafe {
+        let s = WSASocketW(AF_INET.into(), SOCK_STREAM, IPPROTO_TCP, null(), 0, WSA_FLAG_OVERLAPPED);
+        assert_ne!(s, INVALID_SOCKET);
+        let stream = TcpStream::from_raw_socket(s as u64);
+        if bind(s, (&raw const here).cast(), size) != 0 || connect(s, (&raw const there).cast(), size) != 0 {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        Ok(stream)
     }
 }
 

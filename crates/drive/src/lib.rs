@@ -3,13 +3,16 @@
 //! binding accepts write frames. The driver checks each handle's access rights.
 //! Everything about names, sharing and pending deletions is decided here.
 #![deny(unsafe_code)]
+pub mod budget;
 pub mod direct;
+mod folded;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod host;
 mod list;
 pub mod names;
 mod transport;
+use budget::{Part, Room};
 use fscore::{FileKind, Filesystem, FsError, Ino, NewNode, Owner, SetAttr, Time};
 use nixmount_protocol::{
     reply::{
@@ -29,11 +32,8 @@ use std::{
 pub use transport::Refusal;
 
 const MAX_HANDLES: usize = 65536;
-/// UTF-16 units in the paths of all of them.
-const MAX_PATHS: usize = 16 << 20;
-/// Directory entries remembered for case-insensitive lookups. A larger folder is gone through for
-/// each lookup instead.
-const MAX_FOLDED: usize = 500_000;
+/// Bytes for each UTF-16 unit in their paths. Whoever watches a folder keeps its path once more.
+const PATH: usize = 4;
 /// Data accepted but not yet part of a complete write.
 const MAX_STAGED: usize = 256 * 1024 * 1024;
 const SEPARATOR: u16 = b'\\' as u16;
@@ -117,11 +117,12 @@ fn sharing(rights: u32) -> u8 {
         | u8::from(rights & DELETE != 0) << 2
 }
 
-#[derive(Default)]
 struct State {
     handles: HashMap<u64, Open>,
     /// How long their paths are together.
     paths: usize,
+    /// For those, and for one that is being opened.
+    room: Part,
     /// Live handles of each inode.
     live: HashMap<Ino, Vec<u64>>,
     /// Links to remove with the last live handle opened by each, and the inode
@@ -133,6 +134,16 @@ struct State {
 }
 
 impl State {
+    /// Sets room aside for paths of this length together. Follow it with [`State::settle`].
+    fn fits(&mut self, paths: usize) -> bool {
+        self.room.hold(paths * PATH)
+    }
+
+    /// Gives back what the paths don't need.
+    fn settle(&mut self) {
+        self.room.hold(self.paths * PATH);
+    }
+
     fn get(&self, handle: u64) -> Result<(&Open, Ino)> {
         let Some(open) = self.handles.get(&handle) else {
             return refuse(Status::Invalid);
@@ -142,15 +153,6 @@ impl State {
             None => refuse(Status::Missing),
         }
     }
-}
-
-/// Directory names by folded key. Filled from one scan, then kept current by
-/// this session, the only writer.
-#[derive(Default)]
-struct Folded {
-    names: HashMap<Vec<u16>, Vec<Vec<u8>>>,
-    /// How many there were in that scan.
-    count: usize,
 }
 
 struct StagedWrite {
@@ -167,7 +169,7 @@ pub struct Session {
     /// Shared by data and metadata requests, exclusive for anything that
     /// opens, closes or moves a name.
     state: RwLock<State>,
-    folded: Mutex<HashMap<Ino, Folded>>,
+    folded: Mutex<folded::Folded>,
     staged: Mutex<HashMap<u64, StagedWrite>>,
     /// Orders appends with every other change of a file's size.
     writes: Mutex<()>,
@@ -237,7 +239,15 @@ impl Session {
     pub fn new(fs: impl Into<Arc<dyn Filesystem>>, id: NonZeroU64, allow_write: bool) -> Self {
         let fs = fs.into();
         let root = fs.root();
-        let mut state = State::default();
+        let room = Room::default();
+        let mut state = State {
+            handles: HashMap::new(),
+            paths: 0,
+            room: room.paths.part(),
+            live: HashMap::new(),
+            pending: HashMap::new(),
+            nodes: HashMap::new(),
+        };
         state.handles.insert(
             ROOT,
             Open {
@@ -257,7 +267,7 @@ impl Session {
             fs,
             id,
             state: RwLock::new(state),
-            folded: Mutex::default(),
+            folded: Mutex::new(folded::Folded::new(room.names.part())),
             staged: Mutex::default(),
             writes: Mutex::default(),
             last_id: AtomicU64::new(ROOT),
@@ -266,6 +276,15 @@ impl Session {
             changes: AtomicU64::new(0),
             waited: Mutex::default(),
         }
+    }
+
+    /// Takes memory from this instead of from a limit of its own.
+    pub fn draw_from(&mut self, room: &Room) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        state.room = room.paths.part();
+        state.settle();
+        *self.folded.get_mut().unwrap_or_else(|e| e.into_inner()) =
+            folded::Folded::new(room.names.part());
     }
 
     pub fn writable(&self) -> bool {
@@ -558,6 +577,7 @@ impl Session {
                 if r.op == Op::Close {
                     let old = state.handles.remove(&r.handle);
                     state.paths -= old.as_ref().map_or(0, |f| f.path.len());
+                    state.settle();
                     let ino = old.and_then(|f| f.ino);
                     if let Some((ino, (_, handles))) =
                         ino.and_then(|i| Some((i, state.nodes.get_mut(&i)?)))
@@ -595,74 +615,28 @@ impl Session {
             Err(FsError::NotFound | FsError::NameTooLong) => {}
             Err(e) => return Err(e.into()),
         }
-        let wanted = names::fold(name);
-        let mut cache = lock(&self.folded);
-        if !cache.contains_key(&dir) {
-            let mut all = Folded::default();
-            let mut same = vec![];
-            self.fs.read_dir(dir, 0, &mut |_, e| {
-                let key = names::fold(&names::to_windows(&e.name));
-                all.count += 1;
-                if key == wanted && same.len() < 2 {
-                    same.push(e.name.clone());
-                }
-                if all.count <= MAX_FOLDED {
-                    all.names.entry(key).or_default().push(e.name);
-                } else if !all.names.is_empty() {
-                    all.names = HashMap::new();
-                }
-                true
-            })?;
-            if all.count > MAX_FOLDED {
-                return self.only(dir, &same);
-            }
-            // An empty folder takes up space as well.
-            if cache.values().map(|f| f.count + 1).sum::<usize>() + all.count > MAX_FOLDED {
-                cache.clear();
-            }
-            cache.insert(dir, all);
-        }
-        let found = cache.get(&dir).and_then(|all| all.names.get(&wanted));
-        self.only(dir, found.map_or(&[], Vec::as_slice))
-    }
-
-    /// The one name that a Windows name can mean, if there is one.
-    fn only(&self, dir: Ino, names: &[Vec<u8>]) -> Result<Option<(Vec<u8>, Ino)>> {
-        match names {
+        let found = lock(&self.folded).find(&*self.fs, dir, name)?;
+        match &found[..] {
             [] => Ok(None),
             [one] => Ok(Some((one.clone(), self.fs.lookup(dir, one)?))),
             _ => refuse(Status::Exists),
         }
     }
 
-    fn name_added(&self, dir: Ino, name: &[u8]) {
-        if let Some(all) = lock(&self.folded).get_mut(&dir) {
-            let key = names::fold(&names::to_windows(name));
-            all.names.entry(key).or_default().push(name.to_vec());
-        }
-    }
-
-    fn name_removed(&self, dir: Ino, name: &[u8]) {
-        if let Some(all) = lock(&self.folded).get_mut(&dir) {
-            let key = names::fold(&names::to_windows(name));
-            if let Some(same) = all.names.get_mut(&key) {
-                same.retain(|n| n != name);
-                if same.is_empty() {
-                    all.names.remove(&key);
-                }
-            }
-        }
-    }
-
     fn open(&self, state: &mut State, r: &Request<'_>) -> Result<(u64, u8, u64, FileInfo)> {
-        let args = OpenArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
-        let (base, mut dir) = state.get(r.handle)?;
-        // A path is never longer than the name it was opened with, which is in bytes here.
-        if state.handles.len() >= MAX_HANDLES
-            || state.paths + base.path.len() + r.data.len() > MAX_PATHS
-        {
+        // A path is never longer than the name it was opened with and a separator.
+        let path = state.get(r.handle)?.0.path.len() + r.data.len() / 2 + 1;
+        if state.handles.len() >= MAX_HANDLES || !state.fits(state.paths + path) {
             return refuse(Status::NoSpace);
         }
+        let opened = self.open_path(state, r);
+        state.settle();
+        opened
+    }
+
+    fn open_path(&self, state: &mut State, r: &Request<'_>) -> Result<(u64, u8, u64, FileInfo)> {
+        let args = OpenArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
+        let (base, mut dir) = state.get(r.handle)?;
         let mut path = units(r.data);
         if path.first() == Some(&SEPARATOR) {
             path.remove(0);
@@ -772,7 +746,7 @@ impl Session {
             mode,
         };
         let ino = with_freed(|| self.fs.create(dir, name, node.clone(), owner))?;
-        self.name_added(dir, name);
+        lock(&self.folded).added(dir, name);
         Ok(ino)
     }
 
@@ -897,11 +871,11 @@ impl Session {
         self.changed();
         if st.kind == FileKind::Dir {
             self.fs.rmdir(parent, &name)?;
-            lock(&self.folded).remove(&ino);
+            lock(&self.folded).forget(ino);
         } else {
             self.fs.unlink(parent, &name)?;
         }
-        self.name_removed(parent, &name);
+        lock(&self.folded).removed(parent, &name);
         if st.kind == FileKind::Dir || st.nlink == 1 {
             for other in state.handles.values_mut().filter(|f| f.ino == Some(ino)) {
                 other.ino = None;
@@ -984,16 +958,22 @@ impl Session {
             .filter(|f| same(f))
             .fold((0, 0), |(n, all), f| (n + 1, all + f.path.len()));
         let paths = state.paths - before + count * path.len();
-        if paths > MAX_PATHS && paths > state.paths {
+        if !state.fits(paths.max(state.paths)) {
             return refuse(Status::NoSpace);
         }
         self.changed();
-        self.fs.rename(from, &old, to, &new, replace)?;
-        state.paths = paths;
-        self.name_removed(from, &old);
-        if !replace {
-            self.name_added(to, &new);
+        let renamed = self.fs.rename(from, &old, to, &new, replace);
+        if renamed.is_ok() {
+            state.paths = paths;
         }
+        state.settle();
+        renamed?;
+        let mut cache = lock(&self.folded);
+        cache.removed(from, &old);
+        if !replace {
+            cache.added(to, &new);
+        }
+        drop(cache);
         for f in state.handles.values_mut().filter(|f| same(f)) {
             f.parent = to;
             f.name = new.clone();

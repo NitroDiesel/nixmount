@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use login::Who;
-pub use net::{listen, listener, release, reserve, reserved, Peers, Port};
+pub use net::{listen, listener, release, reserve, reserved, Peers, Port, NOT_KEPT};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -247,11 +247,12 @@ impl Server {
 
     /// Serves a volume as `\\127.0.0.1\name` to these logon sessions. The volume comes back if
     /// there is already a share with this name.
-    pub fn add(&self, name: &str, logons: Vec<u64>, volume: Volume) -> Result<Arc<Share>, Box<Volume>> {
+    pub fn add(&self, name: &str, logons: Vec<u64>, mut volume: Volume) -> Result<Arc<Share>, Box<Volume>> {
         let mut shares = lock(&self.door.shares);
         if shares.iter().any(|s| s.name.to_lowercase() == name.to_lowercase()) {
             return Err(Box::new(volume));
         }
+        volume.session.draw_from(&self.door.budgets.room);
         let share = Arc::new(Share {
             name: name.into(),
             logons,

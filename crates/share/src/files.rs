@@ -18,8 +18,9 @@ pub const FULL: u32 = 0x001f_01ff;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const SEPARATOR: u16 = b'\\' as u16;
 
-/// What an open file or folder takes in memory, beside its path.
-const EACH: usize = 1024;
+/// What an open file or folder takes in memory, beside its path. That includes what a folder is
+/// searched for.
+const EACH: usize = 2048;
 
 const OPTION_DIRECTORY: u32 = 1;
 const OPTION_WRITE_THROUGH: u32 = 2;
@@ -124,12 +125,12 @@ impl Handle {
         let flags = flags.iter().filter(|(option, _)| c.options & option != 0).fold(0, |all, (_, flag)| all | flag);
         let mut args = OpenArgs { rights: specific(c.access), attributes: c.attributes as u16, share: c.share as u8 & 7, disposition, flags };
         let any = c.access & MAXIMUM_ALLOWED != 0;
-        // The path is kept as text for as long as this is open, and once more if it is watched.
-        // The one on disk can only differ from it in case.
-        let mut room = share.budgets.files.part();
-        if !room.hold(EACH + c.name.len() * 6) {
+        // The volume counts the path, but would say that the disk is full.
+        let mut room = share.budgets.room.paths.part();
+        if !room.hold(EACH + (c.name.len() + 1) * 4) {
             return Err(INSUFFICIENT_RESOURCES);
         }
+        room.hold(EACH);
         if (args.rights == 0 && !any) || (args.flags & DELETE_ON_CLOSE != 0 && args.rights & DELETE == 0 && !any) {
             return Err(ACCESS_DENIED);
         }
@@ -242,10 +243,11 @@ impl Handle {
         }
     }
 
-    /// Ends the handle. Safe to call more than once: only the first call does anything.
-    pub fn close(&self) -> Result<(), u32> {
+    /// Ends the handle, and says whether that deleted what it was for. Safe to call more than once:
+    /// only the first call does anything.
+    pub fn close(&self) -> Result<bool, u32> {
         if self.closed.swap(true, SeqCst) {
-            return Ok(());
+            return Ok(false);
         }
         if self.busy() {
             self.share.busy.fetch_sub(1, SeqCst);
@@ -260,10 +262,10 @@ impl Handle {
             Ok(r) => r.map_err(status)?,
             Err(_) => None,
         };
-        if let Some(path) = gone {
-            self.share.watches.report(notify::REMOVED, &path, self.kind());
+        if let Some(path) = &gone {
+            self.share.watches.report(notify::REMOVED, path, self.kind());
         }
-        Ok(())
+        Ok(gone.is_some())
     }
 
     /// Takes back a request that waits for this file or folder.
@@ -280,7 +282,8 @@ impl Handle {
             true => self.share.with(|v| Ok((v.session.direct().info(self.id).ok(), v.session.writable()))).unwrap_or_default(),
             false => (None, false),
         };
-        self.close()?;
+        // Nothing about what is gone now, or the client might go on believing that it exists.
+        let info = if self.close()? { (None, false) } else { info };
         put(out, &[60, 0, info.0.is_some() as u8, 0, 0, 0, 0, 0]);
         match info {
             (Some(i), writable) => put(out, &network_open(&i, writable)[..52]),

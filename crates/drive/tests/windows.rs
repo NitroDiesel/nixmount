@@ -5,6 +5,7 @@ mod common;
 mod crafted;
 use common::*;
 use fscore::{Filesystem, NewNode, Owner};
+use nixmount_drive::budget::{Budget, Room};
 use nixmount_drive::{names, Session};
 use nixmount_protocol::{
     reply::{Expected, Status, CREATED, DOES_NOT_EXIST, EXISTS, FRAME, MAX_WRITE, OPENED},
@@ -99,13 +100,48 @@ fn every_linux_name_is_listed_once_and_opens_exactly_that_file() {
     }
 }
 
+/// Exactly, and all of it comes back.
+#[test]
+fn paths_count_against_a_limit_that_is_shared() {
+    for kind in KINDS {
+        let fs = mount(kind, image(kind), true);
+        seed(&*fs, "Work", &[b"a", b"b"]);
+        let mut w = Worker::new(fs);
+        let room = Room {
+            names: Budget::new(0),
+            paths: Budget::new(400),
+        };
+        w.session.draw_from(&room);
+        let open: Vec<_> = (0..10).map(|_| w.open(ROOT, "Work\\a")).collect();
+        assert_eq!(room.paths.left(), 400 - 10 * 4 * 7);
+        // One path after it has been renamed, for each time that it is open.
+        w.call(Op::Move, open[0], 0, &wide("abcde"), Status::NoSpace);
+        assert_eq!(room.paths.left(), 400 - 10 * 4 * 7);
+        w.call(Op::Move, open[0], 0, &wide("abc"), Status::Ok);
+        assert_eq!(room.paths.left(), 400 - 10 * 4 * 9);
+        assert_eq!(w.path(open[9]), "\\Work\\abc");
+        assert_eq!(
+            w.try_open(ROOT, &wide("Work\\b too long"), OPEN_ALL).unwrap_err(),
+            Status::NoSpace
+        );
+        open.into_iter().for_each(|h| w.close(h));
+        assert_eq!(room.paths.left(), 400);
+        w.session.detach().unwrap();
+    }
+}
+
 #[test]
 fn a_name_matches_in_any_case_until_that_would_be_ambiguous() {
-    for kind in KINDS {
+    // Whether there is memory to remember names or not.
+    for (kind, bytes) in KINDS.iter().flat_map(|k| [(*k, 0), (*k, 700), (*k, 1 << 20)]) {
         let dev = image(kind);
         let fs = mount(kind, dev.clone(), true);
         seed(&*fs, "Work", &[b"Readme.TXT", "Éa".as_bytes()]);
         let mut w = Worker::new(fs);
+        w.session.draw_from(&Room {
+            names: Budget::new(bytes),
+            paths: Budget::new(1 << 20),
+        });
         let h = w.open(ROOT, "\\wORK\\README.txt");
         assert_eq!(w.path(h), "\\Work\\Readme.TXT");
         let create = OpenArgs {

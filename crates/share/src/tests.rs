@@ -534,7 +534,7 @@ fn news_nobody_collects_has_a_limit_for_the_person() {
 fn locks_and_open_files_have_a_limit_for_the_person() {
     let (s, share) = server(true);
     let second = s.add("Second", share.logons.clone(), volume(true)).map_err(|_| ()).unwrap();
-    let (locks, files) = (s.door.budgets.locks.left(), s.door.budgets.files.left());
+    let (locks, files) = (s.door.budgets.locks.left(), s.door.budgets.room.paths.left());
     let mut c = client(&s);
     let ranges = |file, from: u64| (0..64).map(|i| (from + i * 2, 1, 2 | 16)).collect::<Vec<_>>().chunks(64).map(|r| locking(file, r)).next().unwrap();
     let mut held = 0;
@@ -566,7 +566,96 @@ fn locks_and_open_files_have_a_limit_for_the_person() {
     while share.handles() + second.handles() > 0 && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!((s.door.budgets.locks.left(), s.door.budgets.files.left()), (locks, files));
+    assert_eq!((s.door.budgets.locks.left(), s.door.budgets.room.paths.left()), (locks, files));
+}
+
+/// Sixteen reads in one frame, each as large as it may be.
+fn many_reads(c: &mut Client, file: [u8; 16]) -> Vec<u8> {
+    let mut chain = vec![];
+    for i in 0..16 {
+        let mut m = c.packed(8, &reading(file, 0, 1 << 20));
+        m.resize(m.len().next_multiple_of(8), 0);
+        if i < 15 {
+            let n = m.len() as u32;
+            m[20..24].copy_from_slice(&n.to_le_bytes());
+        }
+        c.sign(&mut m);
+        chain.extend(m);
+    }
+    chain
+}
+
+/// Whoever asks for much and never takes the answers costs what the person may use, and holds up
+/// nobody else.
+#[test]
+fn answers_nobody_collects_have_a_limit_for_the_person() {
+    let (s, _share) = server(true);
+    let budgets = &s.door.budgets;
+    let (requests, answers) = (budgets.requests.left(), budgets.answers.left());
+    let data: Vec<u8> = (0..1u32 << 18).flat_map(|n| n.to_le_bytes()).collect();
+    let mut c = client(&s);
+    let f = c.ask(5, &opening("large", ALL, 7, 3, 0)).file();
+    assert_eq!(c.write(f, 0, &data), SUCCESS);
+    let mut greedy: Vec<_> = (0..20)
+        .map(|_| {
+            let mut g = client(&s);
+            let f = g.ask(5, &opening("large", 1, 7, 1, 0)).file();
+            // Until it has all the credits there are.
+            for _ in 0..12 {
+                assert_eq!(g.ask(13, &[4, 0, 0, 0]).status, SUCCESS);
+            }
+            for _ in 0..2 {
+                let chain = many_reads(&mut g, f);
+                assert!(g.raw(&chain));
+            }
+            g
+        })
+        .collect();
+    let inside = || {
+        let conns: Vec<_> = lock(&s.door.conns).iter().filter_map(|(c, _)| c.upgrade()).collect();
+        conns.iter().map(|c| c.answers.inside()).collect::<Vec<_>>()
+    };
+    let one = wire::MAX_IO + 64 * 1024;
+    let end = Instant::now() + Duration::from_secs(20);
+    while budgets.answers.left() >= one && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(budgets.answers.left() < one, "{:?}", inside());
+    let all: usize = inside().iter().sum();
+    assert!(all <= answers + 20 * one, "{all}");
+    assert!(inside().contains(&one), "somebody has to wait");
+    // Neither the others on this drive nor those who are new notice.
+    let a = c.read(f, 4096, 4096);
+    assert!(a.status == SUCCESS && a.body()[16..] == data[4096..8192]);
+    assert_eq!(client(&s).ask(13, &[4, 0, 0, 0]).status, SUCCESS);
+    // The answers come once somebody takes them, in more than one piece.
+    for g in &mut greedy {
+        let (mut got, mut frames) = (0, 0);
+        while got < 32 {
+            let f = g.frame().unwrap();
+            assert!(f.len() <= one, "{}", f.len());
+            frames += 1;
+            let mut at = 0;
+            loop {
+                let next = wire::u32_at(&f, at + 20).unwrap() as usize;
+                let part = &f[at..if next == 0 { f.len() } else { at + next }];
+                assert_eq!(wire::u32_at(part, 8).unwrap(), SUCCESS);
+                assert!(part[80..][..data.len()] == data);
+                got += 1;
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+        }
+        assert_eq!((got, frames), (32, 32));
+    }
+    drop(greedy);
+    let end = Instant::now() + Duration::from_secs(20);
+    while (budgets.requests.left(), budgets.answers.left()) != (requests, answers) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!((budgets.requests.left(), budgets.answers.left()), (requests, answers));
 }
 
 /// Logins that are begun and never finished, on a connection that others use too.
@@ -736,6 +825,20 @@ fn files_are_closed_when_the_client_goes_away() {
     assert_eq!(c.ask(5, &opening("temp", 1, 7, 1, 0)).status, OBJECT_NAME_NOT_FOUND, "delete on close");
 }
 
+#[test]
+fn closing_says_nothing_about_a_file_that_it_deletes() {
+    let (s, _share) = server(true);
+    let mut c = client(&s);
+    let mut close = |options| {
+        let f = c.ask(5, &opening("temp", ALL, 7, 3, options)).file();
+        let a = c.ask(6, &[&[24, 0, 1, 0, 0, 0, 0, 0][..], &f].concat());
+        assert_eq!(a.status, SUCCESS);
+        (a.body()[2], a.body()[8..60].iter().any(|b| *b != 0))
+    };
+    assert_eq!(close(0), (1, true));
+    assert_eq!(close(0x1000), (0, false));
+}
+
 /// Waits for the server to end this connection without another word.
 fn hung_up(mut c: Client) -> bool {
     matches!(c.s.read(&mut [0]), Ok(0) | Err(_))
@@ -850,6 +953,22 @@ fn a_connection_to_another_address_is_not_taken_for_ours() {
     assert_eq!(net::owner(from, port), None);
     let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     assert_eq!(net::owner(c.local_addr().unwrap(), port), Some(std::process::id()));
+}
+
+/// And another address of this PC can have the same port. Whoever is there isn't Windows' client.
+#[test]
+fn a_connection_from_another_address_is_not_taken_for_ours() {
+    let ours = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = ours.local_addr().unwrap().port();
+    let first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let from = first.local_addr().unwrap().port();
+    let Ok(_second) = net::connect_from("127.0.0.2", from, port) else { panic!("somebody has 127.0.0.2:{from}") };
+    for _ in 0..2 {
+        let (_, peer) = ours.accept().unwrap();
+        assert_eq!(peer.port(), from);
+        let known = (peer.ip() == std::net::Ipv4Addr::LOCALHOST).then(std::process::id);
+        assert_eq!(net::owner(peer, port), known, "{peer}");
+    }
 }
 
 #[test]
