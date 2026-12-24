@@ -30,6 +30,8 @@ const STILL_WRITING: &str = "the disk is taking too long to finish writing";
 const PORTS: u16 = 8;
 /// How long Windows gets to connect. It can need a moment after a server went away.
 const MAP_LIMIT: Duration = Duration::from_secs(15);
+/// Windows is connected to the same address at another port.
+const ERROR_OTHER_PORT: u32 = 0xc05d_000b;
 /// Windows also counts folders as open, and Explorer keeps some for as long as it shows a drive.
 /// If no file was open and nothing was read or written for this long, they needn't stop anybody.
 const QUIET: Duration = Duration::from_secs(1);
@@ -138,9 +140,10 @@ fn give_back(servers: &[(String, Arc<Server>)]) {
     }
 }
 
-/// Whether a letter or a server uses one of the ports from `first` on.
+/// Whether a letter or a server uses one of the ports from `first` on. A letter whose port nobody
+/// knows may.
 fn needed(first: u16, letters: &[Left], served: &[u16]) -> bool {
-    letters.iter().map(|l| l.port).chain(served.iter().copied()).any(|p| (first..first + PORTS).contains(&p))
+    letters.iter().map(|l| l.port).chain(served.iter().copied()).any(|p| p == 0 || (first..first + PORTS).contains(&p))
 }
 
 fn letters_left() -> bool {
@@ -179,7 +182,8 @@ fn share_name(label: &str) -> String {
 
 /// Whether a letter still leads to the service in a sign-in, and to this share if one is given. Its
 /// owner can have disconnected it, and may use it for something else by now, even for a share with
-/// the same name. So the port decides, which nobody else can have. None if Windows doesn't say.
+/// the same name. So the port decides, which nobody else can have. None if Windows doesn't say, or if
+/// the port isn't known.
 fn leads_to(seat: &Seat, l: &Left, share: Option<&str>) -> Option<bool> {
     let look = || {
         let what = targets(&format!("{}:", l.letter))?;
@@ -189,13 +193,17 @@ fn leads_to(seat: &Seat, l: &Left, share: Option<&str>) -> Option<bool> {
         map::target(l.letter)
     };
     let now = seat.act(look).and_then(|t| t).ok()?;
-    Some(now.is_some_and(|(path, port)| is_ours(&path, port, l, share)))
+    now.map_or(Some(false), |(path, port)| is_ours(&path, port, l, share))
 }
 
-/// Whether this share, as Windows names it, and its port are ours.
-fn is_ours(path: &str, port: u16, l: &Left, share: Option<&str>) -> bool {
+/// Whether this share, as Windows names it, and its port are ours. Without knowing which port that
+/// was, only the one that Windows uses for its own shares is certainly another.
+fn is_ours(path: &str, port: u16, l: &Left, share: Option<&str>) -> Option<bool> {
     let name = path.strip_prefix(&format!(r"\\{}\", map::HOST));
-    port == l.port && name.is_some_and(|n| share.is_none_or(|s| s.to_lowercase() == n.to_lowercase()))
+    if !name.is_some_and(|n| share.is_none_or(|s| s.to_lowercase() == n.to_lowercase())) {
+        return Some(false);
+    }
+    (l.port != 0 || port == 445).then_some(port == l.port)
 }
 
 /// Removes a letter whatever is open there, if it is still ours. True once it isn't.
@@ -214,7 +222,7 @@ fn unreachable(e: &io::Error) -> String {
         ERROR_NO_NET_OR_BAD_PATH | ERROR_NO_NETWORK | ERROR_BAD_PROVIDER | ERROR_BAD_NET_NAME => {
             format!("Windows' own support for network drives doesn't answer. Its Workstation service may be turned off: {e}")
         }
-        ERROR_SERVER_TRANSPORT_CONFLICT => format!(
+        ERROR_SERVER_TRANSPORT_CONFLICT | ERROR_OTHER_PORT => format!(
             "Windows is connected to a shared folder at \\\\{0} already, and can't reach NixMount there meanwhile. \
             Disconnect it, or connect it as \\\\localhost instead",
             map::HOST
@@ -232,7 +240,16 @@ fn connect(seat: &Seat, letter: char, share: &str, port: u16) -> io::Result<()> 
             return Err(io::Error::other("another program answers in place of NixMount"));
         }
         let Err(e) = seat.act(|| map::add(letter, share, port)).and_then(|r| r) else { return Ok(()) };
-        let again = matches!(e.raw_os_error().unwrap_or_default() as u32, ERROR_BAD_NETPATH | ERROR_NETNAME_DELETED | ERROR_UNEXP_NET_ERR | ERROR_SEM_TIMEOUT);
+        // The client holds on to a server's port for some seconds after the last letter there went.
+        let again = matches!(
+            e.raw_os_error().unwrap_or_default() as u32,
+            ERROR_BAD_NETPATH
+                | ERROR_NETNAME_DELETED
+                | ERROR_UNEXP_NET_ERR
+                | ERROR_SEM_TIMEOUT
+                | ERROR_SERVER_TRANSPORT_CONFLICT
+                | ERROR_OTHER_PORT
+        );
         if !again || Instant::now() > end {
             return Err(e);
         }
@@ -588,18 +605,31 @@ mod tests {
     #[test]
     fn the_port_tells_our_share_from_one_with_the_same_name() {
         let l = Left { user: String::new(), letter: 'Z', port: 20543 };
-        assert!(is_ours(r"\\127.0.0.1\Linux", 20543, &l, Some("linux")) && is_ours(r"\\127.0.0.1\Linux", 20543, &l, None));
-        // One that Windows itself shares, another drive, and other servers.
-        assert!(!is_ours(r"\\127.0.0.1\Linux", 445, &l, Some("Linux")) && !is_ours(r"\\127.0.0.1\Linux", 445, &l, None));
-        assert!(!is_ours(r"\\127.0.0.1\Linux 2", 20543, &l, Some("Linux")));
-        assert!(!is_ours(r"\\127.0.0.12\Linux", 20543, &l, None) && !is_ours(r"\\server\Linux", 20543, &l, None));
+        for (path, port, share, ours) in [
+            (r"\\127.0.0.1\Linux", 20543, Some("linux"), true),
+            (r"\\127.0.0.1\Linux", 20543, None, true),
+            // One that Windows itself shares, another drive, and other servers.
+            (r"\\127.0.0.1\Linux", 445, Some("Linux"), false),
+            (r"\\127.0.0.1\Linux", 445, None, false),
+            (r"\\127.0.0.1\Linux 2", 20543, Some("Linux"), false),
+            (r"\\127.0.0.12\Linux", 20543, None, false),
+            (r"\\server\Linux", 20543, None, false),
+        ] {
+            assert_eq!(is_ours(path, port, &l, share), Some(ours), "{path} {port}");
+        }
+        // An earlier build didn't write down the port.
+        let old = Left { port: 0, ..l };
+        assert_eq!(is_ours(r"\\127.0.0.1\Linux", 20543, &old, None), None);
+        assert_eq!(is_ours(r"\\127.0.0.1\Linux", 445, &old, None), Some(false));
+        assert_eq!(is_ours(r"\\server\Linux", 20543, &old, None), Some(false));
     }
 
     #[test]
     fn ports_are_kept_while_a_letter_or_a_server_needs_them() {
         let l = |port| Left { user: String::new(), letter: 'Z', port };
         assert!(needed(20000, &[l(20007)], &[]) && needed(20000, &[], &[20000]));
-        assert!(!needed(20000, &[l(20008), l(19999), l(0)], &[30000]));
+        assert!(!needed(20000, &[l(20008), l(19999)], &[30000]));
+        assert!(needed(20000, &[l(30000), l(0)], &[]), "nobody knows where that one leads");
     }
 
     /// Files that are still open are closed first, and that already changes the volume.
@@ -634,7 +664,9 @@ mod tests {
         let say = |code| unreachable(&io::Error::from_raw_os_error(code as i32));
         assert!(say(ERROR_NETWORK_UNREACHABLE).contains("network adapter"));
         assert!(say(ERROR_NO_NET_OR_BAD_PATH).contains("Workstation"));
-        assert!(say(ERROR_SERVER_TRANSPORT_CONFLICT).contains(r"at \\127.0.0.1 already, and can't reach NixMount there meanwhile. Disconnect"));
+        for conflict in [ERROR_SERVER_TRANSPORT_CONFLICT, ERROR_OTHER_PORT] {
+            assert!(say(conflict).contains(r"at \\127.0.0.1 already, and can't reach NixMount there meanwhile. Disconnect"));
+        }
         assert!(say(ERROR_ACCESS_DENIED).contains("couldn't connect"));
     }
 }

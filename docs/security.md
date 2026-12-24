@@ -147,7 +147,11 @@ needs a port, which every program on the PC can reach, so these are the rules fo
   can't be removed stays on its list for the next start. Removing NixMount does the same and
   then gives the ports back. If it ever had to change to other ports, it gives back the earlier ones as
   soon as it can. Ports that a letter still leads to stay kept in both cases, since anybody could
-  answer there otherwise.
+  answer there otherwise. If such a letter is still there when NixMount is removed, Windows keeps
+  those ports for good, because the list goes with NixMount.
+- **It only knows the letters it made.** Somebody can connect another one to the service's port by hand, with
+  `net use`. The service doesn't have it on its list, so nothing removes that letter after a crash
+  or keeps the ports because of it. Whoever does that should disconnect it themselves.
 - **Only its own letters are removed.** A person can disconnect a letter in Windows and use it for something
   else. So the service looks where the letter leads in each sign-in before it takes it away. The port has
   to be its own too, so a shared folder of the same name isn't mistaken for a drive. For letters that a
@@ -179,9 +183,12 @@ needs a port, which every program on the PC can reach, so these are the rules fo
   - 64 MiB for the names in folders, which it keeps to find them in any case, and 32 MiB of that for one
     drive. Folders that don't fit are searched each time.
   - 8 MiB for news from watched folders. A program whose news doesn't fit is told to look at the folder again.
-  - 32 MiB for requests, and 32 MiB for answers until Windows has taken them. Each connection can always have
-    one of each beyond that, so that none has to wait for another. An answer takes about 1 MiB, or 3 MiB
-    while it lists a folder. Requests that are sent together get their answers in pieces of that size.
+  - 32 MiB for requests, and 32 MiB for answers until Windows has taken them. One drive gets 10 MiB of the
+    second, and 8 threads in each connection, so that one whose disk hangs leaves some to the others.
+  - 48 requests or answers beyond that, of about 1 MiB at most. They let a connection that has nothing under way
+    go on without waiting for others. Those of a connection that has ended count for as long as a disk keeps
+    them, so connecting again and again doesn't get anybody more. Requests that are sent together get
+    their answers in pieces of about 1 MiB.
 
   A connection can have 32 logins with 64 open shares each, 16,384 open files in each share, and 1,024 requests
   that wait for something to happen. A read or write is 1 MiB at most. These limits don't cover what the
@@ -214,7 +221,8 @@ made away from those programs.
 - **The passphrase stays in the window or command that unlocks.** It never reaches the service, is
   never saved, and NixMount wipes its copies once the key is derived.
 - **The service has the key while the volume is mounted.** It only gets it once the window or command has
-  made sure that the service is at the other end, and wipes it when the volume is unmounted. A verification that is still running then is stopped first, and none
+  made sure that the service is at the other end, and wipes it when the volume is unmounted. That includes
+  what unlocking and encrypting leave behind in memory. A verification that is still running then is stopped first, and none
   can begin any more. If the disk doesn't answer, the key stays until it does. The window
   keeps a copy until you lock the volume or close it. NixMount never saves the key, so an
   encrypted volume can't mount automatically.

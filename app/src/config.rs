@@ -55,7 +55,7 @@ pub struct Left {
     pub user: String,
     pub letter: char,
     /// The port that it leads to. Not what is there: its name is the volume's, and that one may be
-    /// encrypted.
+    /// encrypted. 0 if an earlier build wrote this, which didn't say.
     #[serde(default)]
     pub port: u16,
 }
