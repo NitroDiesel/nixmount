@@ -14,20 +14,16 @@ driver, to forward Windows file requests to it. The price is a process hop per r
 exchange a panic fails one request, the engines contain no `unsafe`, and they run unchanged on
 Linux, where they can be judged by real tools.
 
-WinFsp is the only way to get this that gives a real filesystem. A driver of NixMount's own would
-need attestation signing and bring back everything above. Serving a loopback WebDAV or SMB share
-has no real file semantics, and WebDAV caps files at about 4 GB. ProjFS and Cloud Files don't give
-a drive letter. So WinFsp's signed, unmodified installer ships inside the executable.
-
 ## Setup
 
-`nixmount.exe` is its own installer: `install.rs` handles install, upgrade and uninstall, with the
-WinFsp MSI embedded through `include_bytes!`. The MSI stays on disk in the executable and is only
-paged in during setup, so it costs no memory while running. A copy kept in the program folder
-marks that NixMount installed WinFsp, which is how uninstalling knows whether to remove it.
+The Windows executable carries the signed WinFsp 2.2 installer. Setup saves a copy in the
+program folder when it installs the driver. On upgrade from 0.2.4 it replaces WinFsp 2.1
+only if that copy is present and Windows Installer still lists the old product. It keeps
+the old uninstaller until the new installation succeeds. A separate installation of WinFsp
+stays under its owner's control.
 
-To update WinFsp, replace `app/res/winfsp-*.msi` with a new release, checking its signature, and
-change the path in `install.rs`.
+For a new WinFsp release, verify the MSI signature and published SHA-256. Update the embedded
+file and product codes in `app/src/install.rs`, the CI hash and the upgrade test.
 
 ## Layout
 

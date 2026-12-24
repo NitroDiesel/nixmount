@@ -66,8 +66,8 @@ jobs:
       - name: The bundled installer is the official, unmodified release
         shell: pwsh
         run: |
-          $hash = (Get-FileHash app/res/winfsp-2.1.25156.msi).Hash
-          if ($hash -ne "073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A") { throw "unexpected MSI: $hash" }
+          $hash = (Get-FileHash app/res/winfsp-2.2.26323.msi).Hash
+          if ($hash -ne "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19") { throw "unexpected MSI: $hash" }
       - uses: actions/upload-artifact@v4
         with:
           name: nixmount-windows-x64

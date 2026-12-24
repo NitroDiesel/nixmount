@@ -47,6 +47,9 @@ try {
     $before = Get-Content (@($settings, $oldSettings) | Where-Object { Test-Path $_ } | Select-Object -First 1) -Raw
 
     Run $New install
+    $bundled = (Get-FileHash 'app/res/winfsp-2.2.26323.msi').Hash
+    Check 'setup kept the new WinFsp uninstaller' ((Get-FileHash "$env:ProgramFiles/NixMount/winfsp.msi").Hash -eq $bundled)
+    Check 'Windows installed WinFsp 2.2' ((New-Object -ComObject WindowsInstaller.Installer).ProductState('{6C5B526B-1884-4388-B46B-5349A211BDD4}') -eq 5)
     Check "the installed version is now $version" ((Get-ItemProperty $arp).DisplayVersion -eq $version)
     Check "the program file says it is $version" ((Get-Item $New).VersionInfo.ProductVersion -eq $version)
     Check 'settings came through unchanged' ($before -eq (Get-Content $settings -Raw))

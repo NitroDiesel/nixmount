@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// The unmodified, Authenticode-signed installer from the WinFsp project. It stays in the
 /// executable's image and is only paged in during setup, so it costs no memory at run time.
-const WINFSP_MSI: &[u8] = include_bytes!("../res/winfsp-2.1.25156.msi");
+const WINFSP_MSI: &[u8] = include_bytes!("../res/winfsp-2.2.26323.msi");
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NixMount";
 
 /// True when this process holds a full administrator token.
@@ -63,27 +63,36 @@ fn start_menu_link() -> PathBuf {
     base.join(r"Microsoft\Windows\Start Menu\Programs\NixMount.lnk")
 }
 
-/// Runs WinFsp's installer if the driver isn't already there.
-///
-/// The MSI is written into the program folder, not a temporary one. It runs elevated, and in
-/// a folder an ordinary user can write to, it could be swapped between writing and running.
-/// A copy left behind also records that NixMount installed WinFsp, so uninstalling knows
-/// whether it is ours to remove.
+/// The MSI product codes of the two signed WinFsp releases bundled with NixMount.
+const PREVIOUS_DRIVER: &str = "{C79D9B29-3AF0-45B3-9DB9-226F3C2D2204}";
+const CURRENT_DRIVER: &str = "{6C5B526B-1884-4388-B46B-5349A211BDD4}";
+
+fn installed(product: &str) -> bool {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::{MsiQueryProductStateW, INSTALLSTATE_DEFAULT};
+    // SAFETY: wide returns a terminated product code valid for the call.
+    unsafe { MsiQueryProductStateW(wide(product).as_ptr()) == INSTALLSTATE_DEFAULT }
+}
+
+/// Only upgrade a driver we installed. Keep the old uninstaller until the new MSI succeeds.
 fn ensure_winfsp(dir: &Path) -> Result<(), String> {
-    if winfsp::driver_present() {
+    let msi = dir.join("winfsp.msi");
+    let pending = dir.join("winfsp-update.msi");
+    if pending.is_file() && installed(CURRENT_DRIVER) {
+        // Setup stopped after Windows Installer finished but before the rename.
+        return std::fs::rename(pending, msi).map_err(|e| e.to_string());
+    }
+    if winfsp::driver_present() && !(msi.is_file() && installed(PREVIOUS_DRIVER)) {
         return Ok(());
     }
-    let msi = dir.join("winfsp.msi");
-    std::fs::write(&msi, WINFSP_MSI).map_err(|e| format!("could not unpack the driver: {e}"))?;
-    match run_msi("/i", &msi)? {
-        // Success, and success with a restart pending.
-        Some(0 | 1641 | 3010) => Ok(()),
-        Some(1618) => Err("another installation is running, wait for it to finish and try again".into()),
-        code => {
-            let _ = std::fs::remove_file(&msi);
-            Err(format!("the WinFsp driver failed to install (code {code:?})"))
-        }
-    }
+    std::fs::write(&pending, WINFSP_MSI).map_err(|e| format!("could not unpack the driver: {e}"))?;
+    let result = match run_msi("/i", &pending) {
+        Ok(Some(0 | 1641 | 3010)) => return std::fs::rename(pending, msi).map_err(|e| e.to_string()),
+        Ok(Some(1618)) => "another installation is running, wait for it to finish and try again".into(),
+        Ok(code) => format!("the WinFsp driver failed to install (code {code:?})"),
+        Err(e) => e,
+    };
+    let _ = std::fs::remove_file(pending);
+    Err(result)
 }
 
 /// Runs Windows Installer quietly. Its Restart Manager would otherwise close whatever holds a
@@ -174,7 +183,12 @@ pub fn install() -> Result<(), String> {
         let _ = service::register(&dest);
         return Err(e);
     }
-    ensure_winfsp(&dir)?;
+    if let Err(e) = ensure_winfsp(&dir) {
+        if winfsp::driver_present() {
+            let _ = service::register(&dest);
+        }
+        return Err(e);
+    }
     service::register(&dest)?;
     create_shortcut(&dest);
     register_uninstaller(&dest, &dir)
