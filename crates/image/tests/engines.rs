@@ -232,6 +232,19 @@ fn verification_yields_to_a_writer() {
     }
 }
 
+// It would keep the volume, and an encrypted one's key, long after the unmount.
+#[test]
+fn verification_does_not_begin_after_the_unmount() {
+    for kind in ["btrfs", "ext4"] {
+        for write in [false, true] {
+            let f = open(kind, image(kind), write);
+            f.unmount().unwrap();
+            let mut begun = false;
+            assert!(f.scrub(&mut |_, _| begun = true).is_err() && !begun, "{kind}");
+        }
+    }
+}
+
 #[test]
 fn failure_to_mark_ext4_clean_is_sticky() {
     let d = image("ext4");

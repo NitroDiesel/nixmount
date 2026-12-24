@@ -288,7 +288,7 @@ pub fn resolve(fs: &dyn Filesystem, path: &str) -> Result<Ino> {
 /// A verification pass holds a consistent read view, including during mirror repair.
 /// Yield at a safe boundary if an operation needs exclusive access to the engine.
 #[derive(Default)]
-pub struct ScrubGate(std::sync::atomic::AtomicUsize);
+pub struct ScrubGate(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicBool);
 
 impl ScrubGate {
     pub fn write<'a, T>(&self, lock: &'a std::sync::RwLock<T>) -> Result<std::sync::RwLockWriteGuard<'a, T>> {
@@ -297,6 +297,20 @@ impl ScrubGate {
         let result = lock.write();
         self.0.fetch_sub(1, Relaxed);
         result.map_err(|_| FsError::Corrupt("engine stopped after an internal error".into()))
+    }
+
+    /// The volume is being unmounted. No verification begins from now on, because it would keep
+    /// the volume, and an encrypted one's key, for as long as it runs.
+    pub fn close(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a verification may begin. Ask once it has the lock that it needs.
+    pub fn begin(&self) -> Result<()> {
+        match self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(FsError::Invalid("the volume has been unmounted")),
+            false => Ok(()),
+        }
     }
 
     pub fn checkpoint(&self) -> Result<()> {

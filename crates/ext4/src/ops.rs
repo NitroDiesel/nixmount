@@ -550,11 +550,13 @@ impl Filesystem for Ext4 {
     }
 
     fn unmount(&self) -> Result<()> {
+        self.gate.close();
         self.write_lock()?.clean_unmount()
     }
 
     fn scrub(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<CheckReport> {
         let mut f = self.write_lock()?;
+        self.gate.begin()?;
         f.commit()?;
         RwLockWriteGuard::downgrade(f).scrub_all(progress, &self.gate)
     }

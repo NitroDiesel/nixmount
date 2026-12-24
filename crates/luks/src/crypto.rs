@@ -6,7 +6,7 @@ use aes::{Aes128, Aes192, Aes256};
 use fscore::{FsError, Result};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type Block = GenericArray<u8, aes::cipher::consts::U16>;
 
@@ -35,11 +35,15 @@ impl Hash {
         }
     }
 
-    fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
-        fn run<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
+    /// Wipes the result after use: it can be made of a key, or be one.
+    fn digest(self, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+        fn run<D: Digest>(parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
             let mut d = D::new();
             parts.iter().for_each(|p| d.update(p));
-            d.finalize().to_vec()
+            let mut sum = d.finalize();
+            let out = Zeroizing::new(sum.to_vec());
+            sum.as_mut_slice().zeroize();
+            out
         }
         match self {
             Hash::Sha1 => run::<Sha1>(parts),
@@ -57,7 +61,7 @@ impl Hash {
     }
 }
 
-pub fn sha256(data: &[u8]) -> Vec<u8> {
+pub fn sha256(data: &[u8]) -> Zeroizing<Vec<u8>> {
     Hash::Sha256.digest(&[data])
 }
 
@@ -89,7 +93,6 @@ pub fn argon2(id: bool, passphrase: &[u8], salt: &[u8], time: u32, memory_kib: u
     let argon = Argon2::new(alg, Version::V0x13, params);
     let r = pool.install(|| argon.hash_password_into_with_memory(passphrase, salt, out, &mut memory[..]));
     // The memory holds values derived from the passphrase.
-    use zeroize::Zeroize;
     memory.iter_mut().for_each(|b| b.zeroize());
     r.map_err(|e| FsError::Corrupt(format!("Argon2 failed: {e}")))
 }

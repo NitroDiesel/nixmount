@@ -639,6 +639,7 @@ impl Filesystem for Btrfs {
     }
 
     fn unmount(&self) -> Result<()> {
+        self.gate.close();
         let mut f = self.write_lock()?;
         f.commit()?;
         f.read_only = true;
@@ -647,6 +648,7 @@ impl Filesystem for Btrfs {
 
     fn scrub(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<CheckReport> {
         let mut f = self.write_lock()?;
+        self.gate.begin()?;
         f.commit()?;
         // No writer can slip in between the barrier and the first tree read.
         RwLockWriteGuard::downgrade(f).scrub_all(progress, &self.gate)

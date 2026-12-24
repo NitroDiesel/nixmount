@@ -77,7 +77,8 @@ const MAX_DIGEST: usize = 64;
 /// two per keyslot. This allows minutes, and stops a crafted header from asking for days.
 const MAX_WORK: u64 = 1 << 28;
 /// The part of it that checking a key may take. Linux's tools tune that to an eighth of a second,
-/// and it happens for each mount, where nobody waits for a passphrase.
+/// and it happens for each mount, where nobody waits for a passphrase. A digest that is longer than
+/// what its hash produces takes the iterations for each part.
 const MAX_CHECK: u64 = 1 << 24;
 /// LUKS2 stores its header twice; the copy sits at one of these offsets.
 const LUKS2_SIZES: [u64; 9] = [0x4000, 0x8000, 0x1_0000, 0x2_0000, 0x4_0000, 0x8_0000, 0x10_0000, 0x20_0000, 0x40_0000];
@@ -152,7 +153,7 @@ pub fn read(dev: &dyn BlockDev) -> Result<Header> {
 
 /// Refuses a header whose key derivation would cost more than any real volume's.
 fn check_work(h: &Header) -> Result<()> {
-    let check = h.digests.iter().fold(0u64, |n, d| n.saturating_add(d.iterations as u64));
+    let check = h.digests.iter().fold(0u64, |n, d| n.saturating_add(d.iterations as u64 * d.value.len().div_ceil(d.hash.size()) as u64));
     let mut pbkdf2 = check;
     let mut argon2 = 0u64;
     for s in &h.slots {
@@ -227,7 +228,7 @@ fn luks2_copy(dev: &dyn BlockDev, at: u64, magic: &[u8; 6]) -> Option<Bin> {
     dev.read_at(at, &mut all).ok()?;
     let stored = all[448..480].to_vec();
     all[448..512].fill(0);
-    if sha256(&all) != stored {
+    if *sha256(&all) != stored {
         return None;
     }
     let area = &all[4096..];
@@ -398,4 +399,27 @@ fn keyslot(id: &str, s: &Value, spec: &Spec, digest: usize) -> Result<Option<(Sl
         digest,
     };
     Ok(Some((slot, size)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checking_a_long_digest_costs_more() {
+        let header = |hash, len, iterations| Header {
+            version: 2,
+            uuid: String::new(),
+            label: String::new(),
+            key_size: 64,
+            segment: Segment { offset: 0, len: 512, sector: 512, iv_tweak: 0, spec: Spec::parse("aes-xts-plain64").unwrap() },
+            slots: vec![],
+            digests: vec![Digest { hash, iterations, salt: vec![0; 32], value: vec![0; len] }],
+        };
+        let most = MAX_CHECK as u32;
+        assert!(check_work(&header(Hash::Sha1, 20, most)).is_ok() && check_work(&header(Hash::Sha1, 20, most + 1)).is_err());
+        // Four parts of 20 bytes.
+        assert!(check_work(&header(Hash::Sha1, 64, most / 4)).is_ok() && check_work(&header(Hash::Sha1, 64, most / 4 + 1)).is_err());
+        assert!(check_work(&header(Hash::Sha512, 64, most)).is_ok());
+    }
 }
