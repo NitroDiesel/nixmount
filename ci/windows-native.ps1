@@ -8,8 +8,17 @@ $letter = 'R:'
 $drives = [Environment]::OSVersion.Version.Build -ge 26100
 if (Test-Path 'R:\') { throw 'Drive R is occupied' }
 if (Get-Service NixMount -ErrorAction SilentlyContinue) { throw 'NixMount is already installed' }
-$driver = "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll"
-if (Test-Path $driver) { throw 'Expected a runner without WinFsp' }
+function Assert-Independent {
+    if (Test-Path "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll") {
+        throw 'Native tests require a machine without WinFsp'
+    }
+    foreach ($name in 'WinFsp', 'WinFsp.Launcher', 'btrfs') {
+        if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\$name") {
+            throw "Native tests require a machine without the $name service"
+        }
+    }
+}
+Assert-Independent
 
 function Invoke-NativeMount {
     & $exe @args | Out-Host
@@ -32,7 +41,7 @@ try {
     $verified = (New-Item -ItemType Directory -Path 'target/verified-images').FullName
     (Get-FileHash $exe).Hash.ToLowerInvariant() | Set-Content -Encoding ascii -NoNewline "$verified/import.sha256"
     Invoke-NativeMount install
-    if (Test-Path $driver) { throw 'Unexpected driver installation' }
+    Assert-Independent
     if ((Get-Service NixMount).ServicesDependedOn.Name -contains 'WinFsp.Launcher') { throw 'Unexpected dependency' }
     foreach ($kind in 'ext4-default', 'btrfs-default') {
         $path = "$out\$kind.img"
@@ -124,4 +133,5 @@ try {
         Invoke-Unlocked 'nixmount' 1 mount $path $letter
     }
     if (Get-ChildItem "$env:ProgramFiles\NixMount" -Filter 'view-*') { throw 'Projection cache left behind' }
+    Assert-Independent
 } finally { Invoke-NativeMount uninstall }
