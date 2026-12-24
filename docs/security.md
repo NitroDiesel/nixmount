@@ -131,21 +131,27 @@ needs a port, which every program on the PC can reach, so these are the rules fo
 - **It never leaves this PC.** The service listens on `127.0.0.1` only, with one port for each
   person who has drives. No firewall rule is involved. A person's port stays open when nothing is
   shared there any more, until the service stops or a ninth person needs one.
-- **Only Windows itself is let in.** The client connects from the kernel. A connection whose other
-  end belongs to any program is closed before a byte of it is read.
+- **Only Windows itself is let in.** The client connects from the kernel, and from `127.0.0.1`. A
+  connection from any other address, or whose other end belongs to a program, is closed before a byte
+  of it is read.
 - **Nobody can stand in for the service.** Windows signs in to whatever answers at the port, so
   an impostor could collect logins and hand out false files. With the first drive, NixMount has Windows
   keep eight ports for administrators. Nobody else can listen there, also while the service is
-  stopped or has crashed. Windows has another kind of reserved range that doesn't stop anybody, so
-  NixMount tries each port without its reservation, and only uses it if Windows refuses that. The
-  service also takes its port exclusively, and before it connects a letter it checks that the process
-  listening there is its own.
+  stopped or has crashed. Windows has another kind of reserved range that doesn't stop anybody, and
+  a program can make one of those look kept by holding its ports. So the service first takes its port
+  at `127.0.0.1` for itself alone, and then tries it at `127.0.0.2` without the reservation. Only if
+  Windows refuses that is the port really kept, and otherwise the service looks for others. Before it
+  connects a letter it also checks that the process listening there is its own.
 - **Leftover letters go first.** When a service that crashed starts again, it removes the letters it left
   behind from every sign-in that still has a program running, whether that is at a desktop or not. One that
   can't be removed stays on its list for the next start. Removing NixMount does the same and
-  then gives the ports back, but not if a letter still leads there.
+  then gives the ports back. If it ever had to change to other ports, it gives back the earlier ones as
+  soon as it can. Ports that a letter still leads to stay kept in both cases, since anybody could
+  answer there otherwise.
 - **Only its own letters are removed.** A person can disconnect a letter in Windows and use it for something
-  else. So the service looks where the letter leads in each sign-in before it takes it away.
+  else. So the service looks where the letter leads in each sign-in before it takes it away. The port has
+  to be its own too, so a shared folder of the same name isn't mistaken for a drive. For letters that a
+  crash leaves behind, the settings have the account, the letter and the port, but not the volume's name.
 - **Windows decides who is calling.** Its own login package runs the exchange, and the service sees
   neither password nor hash. It gets the caller's token, with the account and the sign-in they are
   in. A share is only for the account and the sign-ins it was made for. SYSTEM, other administrators
@@ -166,12 +172,23 @@ needs a port, which every program on the PC can reach, so these are the rules fo
   the request to go on in SMB 3. At most 16 connections may be waiting to log in. The oldest makes room
   for a new one, and each has 30 seconds. A connection can have 8 unfinished logins at a time, with the same
   rules, so nobody can keep others out by never finishing.
-- **Nobody can use up the service's memory.** It holds everybody's drives. So there are limits for each
-  person, over all their drives and connections: 32 connections, 64 MiB for open files, 8 MiB for news from
-  watched folders, 32 MiB of waiting requests and 65,536 locks. A program whose news doesn't fit is told to look
-  at the folder again. A connection can have 32 logins with 64 open shares each and 16,384
-  open files in each of those, and a read or write is 1 MiB at most.
-  Everything the client needn't use is refused. The code is safe Rust except for calls
+- **What one person can make the service remember is limited.** It holds everybody's drives. These limits
+  are for each person, over all their drives and connections:
+  - 32 connections, and 65,536 locks.
+  - 64 MiB for open files and folders with their paths.
+  - 64 MiB for the names in folders, which it keeps to find them in any case, and 32 MiB of that for one
+    drive. Folders that don't fit are searched each time.
+  - 8 MiB for news from watched folders. A program whose news doesn't fit is told to look at the folder again.
+  - 32 MiB for requests, and 32 MiB for answers until Windows has taken them. Each connection can always have
+    one of each beyond that, so that none has to wait for another. An answer takes about 1 MiB, or 3 MiB
+    while it lists a folder. Requests that are sent together get their answers in pieces of that size.
+
+  A connection can have 32 logins with 64 open shares each, 16,384 open files in each share, and 1,024 requests
+  that wait for something to happen. A read or write is 1 MiB at most. These limits don't cover what the
+  filesystems themselves need: up to 32 MiB of cached metadata for each volume, changes that aren't
+  committed yet, and lists whose size depends on the volume, such as that of its free space. The number of
+  [drives](#the-service) limits that for people without administrator rights.
+- **What the client needn't use is refused.** The code is safe Rust except for calls
   into Windows, and is tested with cut-off, oversized and random messages.
 - **Windows keeps no copy.** The share forbids Offline Files, so nothing lands on the
   system disk. The client is never given the right to cache file contents, so each read asks the
@@ -197,7 +214,8 @@ made away from those programs.
 - **The passphrase stays in the window or command that unlocks.** It never reaches the service, is
   never saved, and NixMount wipes its copies once the key is derived.
 - **The service has the key while the volume is mounted.** It only gets it once the window or command has
-  made sure that the service is at the other end, and wipes it when the volume is unmounted. The window
+  made sure that the service is at the other end, and wipes it when the volume is unmounted. A verification that is still running then is stopped first, and none
+  can begin any more. If the disk doesn't answer, the key stays until it does. The window
   keeps a copy until you lock the volume or close it. NixMount never saves the key, so an
   encrypted volume can't mount automatically.
 - **What is on the disk stays encrypted.** Everything is encrypted before it is written, as Linux does it. Whoever

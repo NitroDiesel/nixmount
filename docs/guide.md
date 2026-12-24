@@ -43,7 +43,8 @@ A few things are different from a disk in this PC:
   those rights. If you mount an image without them, only your ordinary programs have it.
 - Another sign-in doesn't have it, such as somebody else's, a scheduled task that runs without
   you or a service.
-- `\\127.0.0.1\Photos` leads to the drive too, but only as long as it is mounted.
+- `\\127.0.0.1\Photos` leads to the drive too, but only as long as it is mounted. Windows can't reach
+  folders that this PC itself shares under that address meanwhile. Use `\\localhost` for those.
 
 **A view** needs the
 [Windows Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/enabling-windows-projected-file-system).
@@ -227,6 +228,9 @@ on Wi-Fi or another adapter in Windows' network settings. It needn't be connecte
 
 **"Windows' own support for network drives doesn't answer."** Start the service named
 Workstation, and check that **Client for Microsoft Networks** is on for an adapter.
+
+**"Windows is connected to a shared folder at \\127.0.0.1 already."** Windows only uses one port for
+each address at a time. Disconnect that folder, or connect it as `\\localhost` instead.
 
 **A program doesn't see the letter.** It may run as administrator while the drive was mounted
 without those rights, or as somebody else. See
