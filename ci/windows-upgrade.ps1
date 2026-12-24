@@ -60,8 +60,8 @@ try {
     Check 'a file written before the upgrade survived it' ((Get-Content 'J:\before-upgrade.txt') -eq 'written before the upgrade')
     Set-Content 'J:\after-upgrade.txt' 'written by the new version'
     Check 'the new version can write' ((Get-Content 'J:\after-upgrade.txt') -eq 'written by the new version')
-    Run $New unmount 'J:'
     Run $New automount off $image
+    Run $New unmount 'J:'
 } finally {
     $ErrorActionPreference = 'Continue'
     & $New uninstall 2>&1 | Out-Host

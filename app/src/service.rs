@@ -180,8 +180,7 @@ fn handle(r: Request) -> Response {
             // one shows only its header to a scan, while the mount knows what it holds.
             for v in s.mounts.volumes() {
                 match all.iter_mut().find(|x| x.target == v.target) {
-                    Some(x) if x.encrypted => *x = v,
-                    Some(_) => {}
+                    Some(x) => *x = v,
                     None => all.push(v),
                 }
             }
@@ -221,7 +220,10 @@ fn handle(r: Request) -> Response {
         Request::CreateSubvolume { point, name } => done(s.mounts.create_subvolume(&point, &name)),
         Request::DeleteSubvolume { point, name } => done(s.mounts.delete_subvolume(&point, &name)),
         Request::SetAutomount { uuid, mount } => {
-            if mount.as_ref().is_some_and(|m| volumes::luks_header(&m.target).is_some()) {
+            if mount.as_ref().is_some_and(|m| {
+                s.mounts.volumes().iter().any(|v| v.target == m.target && v.encrypted)
+                    || volumes::luks_header(&m.target).is_some()
+            }) {
                 return Response::Error(NO_AUTO_ENCRYPTED.into());
             }
             let mut c = Config::load();
