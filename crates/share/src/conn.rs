@@ -26,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// that one that hangs doesn't hold up the user's other drives.
 const WORKERS: usize = 4;
 const MAX_WORKERS: usize = 32;
+/// Of those, so many work on requests for one drive.
+const MAX_FOR_DRIVE: usize = 8;
 /// Each covers 64 KiB of a request or its answer.
 const CREDITS: u64 = 512;
 /// What an answer has beside the data that its request's credits cover.
@@ -118,21 +120,23 @@ struct Attempt {
 struct Job {
     frame: Vec<u8>,
     parts: Vec<(Header, Range<usize>)>,
+    /// The drive that the first of them is for. Windows doesn't mix them.
+    share: Option<Arc<Share>>,
     /// For the frame.
     _pass: Pass,
 }
 
-/// How much data the answer to a request can carry.
+/// How much data the answer to a request can carry beside [`EXTRA`].
 fn carries(h: &Header) -> usize {
-    (usize::from(h.charge.max(1)) * 65536).min(MAX_IO)
+    match h.command {
+        wire::READ | wire::LIST | wire::WATCH | wire::QUERY => (usize::from(h.charge.max(1)) * 65536).min(MAX_IO),
+        _ => 0,
+    }
 }
 
 /// The memory that answering a frame takes at most.
 fn cost(parts: &[(Header, Range<usize>)]) -> usize {
-    let answers: usize = parts.iter().map(|(h, _)| carries(h) + EXTRA).sum();
-    // Before a listing is put into an answer, its entries take up to twice as much.
-    let lists = parts.iter().filter(|(h, _)| h.command == wire::LIST).map(|(h, _)| 2 * carries(h));
-    answers.min(MAX_ANSWER) + lists.max().unwrap_or(0)
+    parts.iter().map(|(h, _)| carries(h) + EXTRA).sum::<usize>().min(MAX_ANSWER)
 }
 
 #[derive(Default)]
@@ -140,6 +144,34 @@ struct Queue {
     jobs: VecDeque<Job>,
     /// Threads that wait for a job.
     idle: usize,
+    /// Drives with jobs that are being worked on, and how many.
+    busy: Vec<(Arc<Share>, usize)>,
+}
+
+impl Queue {
+    /// Whether a job can begin. One whose drive has enough threads already has to wait, so that a
+    /// disk that hangs doesn't take all of them.
+    fn ready(&self, job: &Job) -> bool {
+        let full = |(s, n): &(Arc<Share>, usize)| *n >= MAX_FOR_DRIVE && job.share.as_ref().is_some_and(|j| Arc::ptr_eq(s, j));
+        !self.busy.iter().any(full)
+    }
+
+    fn begin(&mut self) -> Option<Job> {
+        let next = self.jobs.iter().position(|j| self.ready(j))?;
+        let job = self.jobs.remove(next)?;
+        if let Some(share) = &job.share {
+            match self.busy.iter_mut().find(|(s, _)| Arc::ptr_eq(s, share)) {
+                Some((_, n)) => *n += 1,
+                None => self.busy.push((share.clone(), 1)),
+            }
+        }
+        Some(job)
+    }
+
+    fn end(&mut self, share: &Arc<Share>) {
+        self.busy.iter_mut().filter(|(s, _)| Arc::ptr_eq(s, share)).for_each(|(_, n)| *n -= 1);
+        self.busy.retain(|(_, n)| *n > 0);
+    }
 }
 
 #[derive(Default)]
@@ -186,7 +218,7 @@ pub struct Conn {
     queue: Mutex<Queue>,
     more: Condvar,
     requests: Arc<Gate>,
-    pub answers: Arc<Gate>,
+    answers: Arc<Gate>,
     flight: Mutex<Flight>,
     over: AtomicBool,
     /// The server has ended it, whether its threads know that yet or not.
@@ -251,8 +283,8 @@ impl Conn {
             gmac: AtomicBool::new(false),
             queue: Mutex::default(),
             more: Condvar::new(),
-            requests: Gate::new(&b.requests),
-            answers: Gate::new(&b.answers),
+            requests: Gate::new(&b.requests, &b.extra),
+            answers: Gate::new(&b.answers, &b.extra),
             flight: Mutex::default(),
             over: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -280,7 +312,8 @@ impl Conn {
         let _ = catch_unwind(AssertUnwindSafe(|| self.talk()));
         self.hang_up();
         {
-            let _queue = lock(&self.queue);
+            let mut queue = lock(&self.queue);
+            queue.jobs.clear();
             self.over.store(true, SeqCst);
             self.more.notify_all();
         }
@@ -303,7 +336,7 @@ impl Conn {
         if !(HEADER..=max).contains(&n) {
             return None;
         }
-        let pass = self.requests.enter(n);
+        let pass = self.requests.enter(n, None, || self.gone())?;
         let mut frame = vec![0; n];
         (&self.stream).read_exact(&mut frame).ok()?;
         Some((frame, pass))
@@ -361,9 +394,11 @@ impl Conn {
                     let mut flight = lock(&self.flight);
                     flight.active.extend(parts.iter().map(|(h, _)| (h.message, false)));
                     drop(flight);
+                    let login = lock(&self.logins).get(&first.session).cloned();
+                    let share = login.and_then(|l| lock(&l.trees).get(&first.tree)?.share.clone());
                     let mut queue = lock(&self.queue);
-                    queue.jobs.push_back(Job { frame, parts, _pass: pass });
-                    let short = queue.jobs.len() > queue.idle;
+                    queue.jobs.push_back(Job { frame, parts, share, _pass: pass });
+                    let short = queue.jobs.iter().filter(|j| queue.ready(j)).count() > queue.idle;
                     drop(queue);
                     self.more.notify_one();
                     if short {
@@ -538,7 +573,7 @@ impl Conn {
                 if self.over.load(SeqCst) {
                     return;
                 }
-                if let Some(job) = queue.jobs.pop_front() {
+                if let Some(job) = queue.begin() {
                     break job;
                 }
                 if out.capacity() > MAX_SPARE {
@@ -549,27 +584,34 @@ impl Conn {
                 queue.idle -= 1;
             };
             drop(queue);
+            let share = job.share.clone();
             // A bug in here must not take the service with it, and may not leave the client
             // waiting either.
             let served = catch_unwind(AssertUnwindSafe(|| self.serve(job, &mut out)));
             if !matches!(served, Ok(Ok(()))) {
                 self.hang_up();
             }
+            // This thread goes on with one that had to wait for it.
+            if let Some(share) = share {
+                lock(&self.queue).end(&share);
+            }
         }
     }
 
     /// Answers a frame. An error ends the connection.
     fn serve(self: &Arc<Self>, job: Job, out: &mut Vec<u8>) -> Result<(), Malformed> {
-        let Job { mut frame, parts, _pass } = job;
+        let Job { mut frame, parts, share, _pass } = job;
+        let drive = share.as_ref().map(|s| &s.answers);
         let cost = cost(&parts);
         // What is left from the last answer isn't counted while this one waits.
         if out.capacity() > cost.max(MAX_SPARE) {
             *out = vec![];
         }
-        let _pass = self.answers.try_enter(cost).unwrap_or_else(|| {
+        let pass = self.answers.try_enter(cost, drive).or_else(|| {
             *out = vec![];
-            self.answers.enter(cost)
+            self.answers.enter(cost, drive, || self.gone())
         });
+        let Some(_pass) = pass else { return Ok(()) };
         let mut chain = Chain::default();
         let mut waiting = vec![];
         let mut answers: Vec<(usize, Option<Arc<Login>>)> = vec![];
@@ -601,7 +643,8 @@ impl Conn {
                 command: h.command,
                 status: 0,
                 credits: self.grant(h),
-                flags: if related { wire::RELATED } else { 0 },
+                // To the answer before it, which may be on its way already.
+                flags: if related && !answers.is_empty() { wire::RELATED } else { 0 },
                 message: h.message,
                 place: 0,
                 session: chain.login.as_ref().map_or(h.session, |l| l.id),

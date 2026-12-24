@@ -366,46 +366,88 @@ fn files_work_with_either_signature() {
     assert_eq!(share.handles(), 0);
 }
 
+/// Requests in one frame, each about what the one before it opened.
+fn chain(c: &mut Client, bodies: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut chain = vec![];
+    for (i, (command, body)) in bodies.iter().enumerate() {
+        let mut m = c.packed(*command, body);
+        if i > 0 {
+            m[16] |= 4;
+            m[36..48].fill(0xff);
+        }
+        if i + 1 < bodies.len() {
+            m.resize(m.len().next_multiple_of(8), 0);
+            let n = m.len() as u32;
+            m[20..24].copy_from_slice(&n.to_le_bytes());
+        }
+        c.sign(&mut m);
+        chain.extend(m);
+    }
+    chain
+}
+
+const LAST: [u8; 16] = [0xff; 16];
+
+/// The answers in the next frame, each of which has its own signature.
+fn answers(c: &mut Client) -> Vec<Vec<u8>> {
+    let f = c.frame().unwrap();
+    let (mut at, mut all) = (0, vec![]);
+    loop {
+        let next = wire::u32_at(&f, at + 20).unwrap() as usize;
+        let end = if next == 0 { f.len() } else { at + next };
+        let mut again = f[at..end].to_vec();
+        assert!(again[16] & 8 != 0);
+        c.signer.as_ref().unwrap().0.sign(&mut again);
+        assert!(again == f[at..end], "each part has its signature");
+        // That it goes with the one before it is only true if there is one.
+        assert!(!all.is_empty() || again[16] & 4 == 0);
+        all.push(again);
+        if next == 0 {
+            return all;
+        }
+        at = end;
+    }
+}
+
+fn status_of(answer: &[u8]) -> u32 {
+    wire::u32_at(answer, 8).unwrap()
+}
+
 #[test]
 fn a_chain_passes_its_file_on() {
     let (s, _share) = server(true);
     let mut c = client(&s);
-    for (name, opened) in [("hello.txt", true), ("missing.txt", false)] {
-        let mut chain = vec![];
-        let bodies = [(5, opening(name, 0x81, 7, 1, 0)), (16, [&[41, 0, 1, 5, 24, 0, 0, 0][..], &[0; 16], &[0xff; 16], &[0]].concat()), (6, [&[24, 0, 0, 0, 0, 0, 0, 0][..], &[0xff; 16]].concat())];
-        for (i, (command, body)) in bodies.iter().enumerate() {
-            let mut m = c.packed(*command, body);
-            if i > 0 {
-                m[16] |= 4;
-                m[36..48].fill(0xff);
-            }
-            if i < 2 {
-                m.resize(m.len().next_multiple_of(8), 0);
-                let n = m.len() as u32;
-                m[20..24].copy_from_slice(&n.to_le_bytes());
-            }
-            c.sign(&mut m);
-            chain.extend(m);
-        }
-        assert!(c.raw(&chain));
-        let f = c.frame().unwrap();
-        let mut at = 0;
-        let mut seen = vec![];
-        loop {
-            let next = wire::u32_at(&f, at + 20).unwrap() as usize;
-            let end = if next == 0 { f.len() } else { at + next };
-            let mut again = f[at..end].to_vec();
-            c.signer.as_ref().unwrap().0.sign(&mut again);
-            assert!(again == f[at..end], "each part has its signature");
-            seen.push(wire::u32_at(&f, at + 8).unwrap());
-            if next == 0 {
-                break;
-            }
-            at = end;
-        }
-        let wanted = if opened { SUCCESS } else { OBJECT_NAME_NOT_FOUND };
-        assert_eq!(seen, [wanted; 3]);
+    for (name, status) in [("hello.txt", SUCCESS), ("missing.txt", OBJECT_NAME_NOT_FOUND)] {
+        let bodies = [(5, opening(name, 0x81, 7, 1, 0)), (16, [&[41, 0, 1, 5, 24, 0, 0, 0][..], &[0; 16], &LAST, &[0]].concat()), (6, [&[24, 0, 0, 0, 0, 0, 0, 0][..], &LAST].concat())];
+        let m = chain(&mut c, &bodies);
+        assert!(c.raw(&m));
+        assert_eq!(answers(&mut c).iter().map(|a| status_of(a)).collect::<Vec<_>>(), [status; 3]);
     }
+}
+
+/// What doesn't fit into one answer comes in several, and the chain goes on through all of them.
+#[test]
+fn a_long_chain_is_answered_in_pieces() {
+    let (s, share) = server(true);
+    let mut c = client(&s);
+    let data: Vec<u8> = (0..1u32 << 18).flat_map(|n| n.to_le_bytes()).collect();
+    let f = c.ask(5, &opening("large", ALL, 7, 3, 0)).file();
+    assert_eq!((c.write(f, 0, &data), c.close(f)), (SUCCESS, SUCCESS));
+    let close = (6, [&[24, 0, 0, 0, 0, 0, 0, 0][..], &LAST].concat());
+    let read = (8, reading(LAST, 0, 1 << 20));
+    for (reads, pieces) in [(1, vec![3]), (3, vec![2, 1, 2])] {
+        let mut bodies = vec![(5, opening("large", 1, 7, 1, 0))];
+        bodies.extend(vec![read.clone(); reads]);
+        bodies.push(close.clone());
+        let m = chain(&mut c, &bodies);
+        assert!(c.raw(&m));
+        for n in pieces {
+            let all = answers(&mut c);
+            assert_eq!(all.iter().map(|a| status_of(a)).collect::<Vec<_>>(), vec![SUCCESS; n]);
+            assert!(all.iter().filter(|a| a[12] == 8).all(|a| a[80..80 + data.len()] == data));
+        }
+    }
+    assert_eq!(share.handles(), 0);
 }
 
 #[test]
@@ -589,9 +631,10 @@ fn many_reads(c: &mut Client, file: [u8; 16]) -> Vec<u8> {
 /// nobody else.
 #[test]
 fn answers_nobody_collects_have_a_limit_for_the_person() {
-    let (s, _share) = server(true);
+    let (s, share) = server(true);
     let budgets = &s.door.budgets;
-    let (requests, answers) = (budgets.requests.left(), budgets.answers.left());
+    let left = || (budgets.requests.left(), budgets.answers.left(), budgets.extra.left(), share.answers.left());
+    let all = left();
     let data: Vec<u8> = (0..1u32 << 18).flat_map(|n| n.to_le_bytes()).collect();
     let mut c = client(&s);
     let f = c.ask(5, &opening("large", ALL, 7, 3, 0)).file();
@@ -611,19 +654,13 @@ fn answers_nobody_collects_have_a_limit_for_the_person() {
             g
         })
         .collect();
-    let inside = || {
-        let conns: Vec<_> = lock(&s.door.conns).iter().filter_map(|(c, _)| c.upgrade()).collect();
-        conns.iter().map(|c| c.answers.inside()).collect::<Vec<_>>()
-    };
     let one = wire::MAX_IO + 64 * 1024;
     let end = Instant::now() + Duration::from_secs(20);
-    while budgets.answers.left() >= one && Instant::now() < end {
+    while (share.answers.left() >= one || budgets.extra.left() == all.2) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(budgets.answers.left() < one, "{:?}", inside());
-    let all: usize = inside().iter().sum();
-    assert!(all <= answers + 20 * one, "{all}");
-    assert!(inside().contains(&one), "somebody has to wait");
+    assert!(share.answers.left() < one && budgets.extra.left() < all.2, "{:?}", left());
+    assert!(budgets.answers.left() > all.1 / 2, "the rest is for other drives");
     // Neither the others on this drive nor those who are new notice.
     let a = c.read(f, 4096, 4096);
     assert!(a.status == SUCCESS && a.body()[16..] == data[4096..8192]);
@@ -652,10 +689,10 @@ fn answers_nobody_collects_have_a_limit_for_the_person() {
     }
     drop(greedy);
     let end = Instant::now() + Duration::from_secs(20);
-    while (budgets.requests.left(), budgets.answers.left()) != (requests, answers) && Instant::now() < end {
+    while left() != all && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!((budgets.requests.left(), budgets.answers.left()), (requests, answers));
+    assert_eq!(left(), all);
 }
 
 /// Logins that are begun and never finished, on a connection that others use too.
@@ -790,6 +827,85 @@ fn a_share_can_end_while_its_disk_hangs() {
         *lock(&how) = How::Fine;
         assert!(gone.join().unwrap().is_some());
     });
+}
+
+/// So many requests as one connection can have hang on one drive, of the kind that costs most. The
+/// other drive on the same connection is as quick as before.
+#[test]
+fn a_drive_that_hangs_leaves_the_others_their_share() {
+    let (s, share, mut c, f, how) = on_a_bad_disk();
+    let second = s.add("Second", share.logons.clone(), volume(true)).map_err(|_| ()).unwrap();
+    let slow = c.tree;
+    let folder = c.ask(5, &opening("", 1, 7, 1, 0)).file();
+    assert_eq!(c.connect("second"), SUCCESS);
+    let healthy = c.tree;
+    let data = vec![3; 1 << 20];
+    let g = c.ask(5, &opening("large", ALL, 7, 3, 0)).file();
+    assert_eq!(c.write(g, 0, &data), SUCCESS);
+    for _ in 0..12 {
+        assert_eq!(c.ask(13, &[4, 0, 0, 0]).status, SUCCESS);
+    }
+    *lock(&how) = How::Hangs;
+    c.tree = slow;
+    let listing = [&[33, 0, 37, 1, 0, 0, 0, 0][..], &folder, &[96, 0, 2, 0], &(1u32 << 20).to_le_bytes(), &utf16("*"), &[0]].concat();
+    for _ in 0..12 {
+        assert!(c.post(14, &listing) && c.post(8, &reading(f, 0, 300_000)));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    c.tree = healthy;
+    let start = Instant::now();
+    for _ in 0..20 {
+        assert!(c.read(g, 0, 1 << 20).all[80..] == data[..]);
+        assert_eq!(c.write(g, 0, &data), SUCCESS);
+    }
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    *lock(&how) = How::Fine;
+    for _ in 0..24 {
+        assert_eq!(c.answer().unwrap().status, SUCCESS);
+    }
+    drop(second);
+}
+
+/// Somebody connects, asks and leaves again and again, while the disk doesn't answer.
+#[test]
+fn connections_that_ended_keep_little_while_a_disk_hangs() {
+    let (s, share, _first, _, how) = on_a_bad_disk();
+    let second = s.add("Second", share.logons.clone(), volume(true)).map_err(|_| ()).unwrap();
+    let budgets = &s.door.budgets;
+    let left = || (budgets.requests.left(), budgets.answers.left(), budgets.extra.left(), share.answers.left());
+    let all = left();
+    let mut waiting: Vec<_> = (0..20)
+        .map(|_| {
+            let mut c = client(&s);
+            let f = c.ask(5, &opening("big", 1, 7, 1, 0)).file();
+            (c, f)
+        })
+        .collect();
+    *lock(&how) = How::Hangs;
+    for (c, f) in &mut waiting {
+        assert!(c.post(8, &reading(*f, 0, 1 << 20)));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    drop(waiting);
+    std::thread::sleep(Duration::from_millis(300));
+    let (_, answers, extra, drive) = left();
+    // Those of the drive came first, and what is beyond them is counted too.
+    assert!(drive < 2 << 20 && answers > 20 << 20, "{:?}", left());
+    assert!((all.2 - extra) + (all.3 - drive) / (1 << 20) >= 20, "{:?}", left());
+    let mut c = Client::new(s.port());
+    assert_eq!((c.login(true), c.connect("second")), (SUCCESS, SUCCESS));
+    let g = c.ask(5, &opening("hello.txt", 1, 7, 1, 0)).file();
+    let start = Instant::now();
+    assert_eq!(c.read(g, 0, 1 << 20).status, SUCCESS);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    *lock(&how) = How::Fine;
+    drop(c);
+    let end = Instant::now() + Duration::from_secs(20);
+    while left() != all && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(left(), all);
+    drop(second);
 }
 
 /// What the engine remembers can't be trusted after a crash, so the share is of no more use. The

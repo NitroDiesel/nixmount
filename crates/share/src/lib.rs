@@ -78,6 +78,8 @@ pub struct Share {
     crashed: AtomicBool,
     busy: AtomicUsize,
     budgets: Arc<Budgets>,
+    /// Bytes of answers that are about this drive.
+    answers: budget::Budget,
     locks: locks::Locks,
     watches: notify::Watches,
     pub counts: Arc<Counts>,
@@ -261,6 +263,7 @@ impl Server {
             crashed: AtomicBool::new(false),
             busy: AtomicUsize::new(0),
             budgets: self.door.budgets.clone(),
+            answers: budget::Budget::new(budget::MAX_ANSWERS),
             locks: locks::Locks::new(self.door.budgets.locks.clone()),
             watches: notify::Watches::new(self.door.budgets.news.clone()),
             counts: Arc::default(),

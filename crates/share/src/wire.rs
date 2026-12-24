@@ -16,7 +16,10 @@ const MAX_LOCKS: usize = 64;
 pub const NEGOTIATE: u16 = 0;
 pub const SESSION_SETUP: u16 = 1;
 pub const CANCEL: u16 = 12;
+pub const READ: u16 = 8;
 pub const LIST: u16 = 14;
+pub const WATCH: u16 = 15;
+pub const QUERY: u16 = 16;
 
 pub const FROM_SERVER: u32 = 1;
 pub const ASYNC: u32 = 2;
