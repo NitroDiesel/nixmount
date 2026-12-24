@@ -19,7 +19,8 @@ Linux, where they can be judged by real tools.
 The Windows executable carries the signed WinFsp 2.2 installer. Setup saves a copy in the
 program folder when it installs the driver. On upgrade from 0.2.4 it replaces WinFsp 2.1
 only if that copy is present and Windows Installer still lists the old product. It keeps
-the old uninstaller until the new installation succeeds. A separate installation of WinFsp
+the old installer until the new installation succeeds and uses it to restore 2.1 if setup
+fails. Separate MSI calls keep Restart Manager disabled in both steps. An independent WinFsp installation
 stays under its owner's control.
 
 For a new WinFsp release, verify the MSI signature and published SHA-256. Update the embedded

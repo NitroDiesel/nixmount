@@ -81,10 +81,22 @@ fn ensure_winfsp(dir: &Path) -> Result<(), String> {
         // Setup stopped after Windows Installer finished but before the rename.
         return std::fs::rename(pending, msi).map_err(|e| e.to_string());
     }
-    if winfsp::driver_present() && !(msi.is_file() && installed(PREVIOUS_DRIVER)) {
+    let upgrade = msi.is_file() && installed(PREVIOUS_DRIVER);
+    if winfsp::driver_present() && !upgrade {
         return Ok(());
     }
     std::fs::write(&pending, WINFSP_MSI).map_err(|e| format!("could not unpack the driver: {e}"))?;
+    // A nested MSI uninstall opens a separate Restart Manager session even
+    // when disabled on the parent. It can terminate the caller mid-upgrade.
+    if upgrade {
+        match run_msi("/x", &msi) {
+            Ok(Some(0 | 1641 | 3010)) => {}
+            other => {
+                let _ = std::fs::remove_file(&pending);
+                return Err(format!("could not remove the previous WinFsp driver: {other:?}"));
+            }
+        }
+    }
     let result = match run_msi("/i", &pending) {
         Ok(Some(0 | 1641 | 3010)) => return std::fs::rename(pending, msi).map_err(|e| e.to_string()),
         Ok(Some(1618)) => "another installation is running, wait for it to finish and try again".into(),
@@ -92,6 +104,12 @@ fn ensure_winfsp(dir: &Path) -> Result<(), String> {
         Err(e) => e,
     };
     let _ = std::fs::remove_file(pending);
+    if upgrade && !installed(CURRENT_DRIVER) && !installed(PREVIOUS_DRIVER) {
+        match run_msi("/i", &msi) {
+            Ok(Some(0 | 1641 | 3010)) => {}
+            other => return Err(format!("{result}. Could not restore WinFsp 2.1: {other:?}")),
+        }
+    }
     Err(result)
 }
 
