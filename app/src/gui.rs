@@ -565,9 +565,9 @@ impl App {
             Act::ToggleAuto => self.toggle_auto(),
             Act::Scrub => {
                 let Some(point) = self.mount_point() else { return };
-                let req = Request::Scrub { point };
+                let req = Request::Scrub { point: point.clone() };
                 self.request("Starting verification…", req, None);
-                self.scrub = Some(ScrubState { running: true, ..ScrubState::default() });
+                self.scrub = Some(ScrubState { running: true, point, ..ScrubState::default() });
                 // SAFETY: the window is alive.
                 unsafe { SetTimer(self.hwnd, TIMER_STATUS, 500, None) };
             }
@@ -768,6 +768,9 @@ impl App {
                     }
                 }
                 self.mounts = mounts;
+                if self.scrub.as_ref().is_some_and(|s| self.mount_point().as_ref() != Some(&s.point)) {
+                    self.scrub = None;
+                }
                 self.autos = autos;
                 self.winfsp = winfsp;
                 self.service = Service::Ready;
@@ -803,6 +806,7 @@ impl App {
                     .iter()
                     .map(|x| old.iter().find(|o| o.0 == x.target).map_or_else(Choice::default, |o| o.1.clone()))
                     .collect();
+                let previous = self.current().map(|v| v.target.clone());
                 self.volumes = v;
                 // Keys of volumes that went away go with them; the rest stay unlocked.
                 let present = |u: &Unlocked| self.volumes.iter().any(|x| x.target == u.open.target);
@@ -813,6 +817,9 @@ impl App {
                     }
                 }
                 self.selected = self.selected.min(self.volumes.len().saturating_sub(1));
+                if self.current().map(|v| &v.target) != previous.as_ref() {
+                    self.scrub = None;
+                }
             }
             Msg::Unlocked { job, result } => {
                 if job != self.unlock_job.load(Relaxed) {
@@ -842,7 +849,7 @@ impl App {
                 } else if !self.volumes.iter().any(|x| x.target == v.target) {
                     self.volumes.push(*v);
                     self.choices.push(Choice::default());
-                    self.selected = self.volumes.len() - 1;
+                    self.act(Act::Select(self.volumes.len() - 1));
                 }
             }
             Msg::Done { note } => {
@@ -860,7 +867,9 @@ impl App {
                     // SAFETY: the window is alive.
                     unsafe { KillTimer(self.hwnd, TIMER_STATUS) };
                 }
-                self.scrub = Some(s);
+                if self.scrub.as_ref().is_some_and(|old| old.running && old.point == s.point) {
+                    self.scrub = Some(s);
+                }
             }
             Msg::Browser(b) => {
                 self.busy = None;
