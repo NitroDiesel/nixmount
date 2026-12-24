@@ -61,6 +61,27 @@ impl Hash {
     }
 }
 
+/// Runs `f` and overwrites the `8 * N` bytes of stack below here, where hashes and ciphers leave
+/// parts of keys. What `f` returns must not have a key in itself, only somewhere on the heap.
+pub fn leaving_nothing<const N: usize, T>(f: impl FnOnce() -> T) -> T {
+    #[inline(never)]
+    fn run<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    #[inline(never)]
+    fn overwrite<const N: usize>() {
+        std::hint::black_box(&mut [0u64; N]).zeroize();
+    }
+    let result = run(f);
+    overwrite::<N>();
+    result
+}
+
+/// Enough for deriving and checking keys.
+pub const DEEP: usize = 8192;
+/// Enough for encrypting data. That happens all the time, and this much costs next to nothing.
+pub const SHALLOW: usize = 1024;
+
 pub fn sha256(data: &[u8]) -> Zeroizing<Vec<u8>> {
     Hash::Sha256.digest(&[data])
 }
@@ -125,13 +146,18 @@ enum Aes {
 }
 
 impl Aes {
-    fn new(key: &[u8]) -> Result<Aes> {
-        let bad = || FsError::Unsupported("invalid AES key".into());
-        Ok(match key.len() {
-            16 => Aes::A128(Aes128::new_from_slice(key).map_err(|_| bad())?),
-            24 => Aes::A192(Aes192::new_from_slice(key).map_err(|_| bad())?),
-            32 => Aes::A256(Aes256::new_from_slice(key).map_err(|_| bad())?),
-            _ => return Err(bad()),
+    /// It never moves again, so that no copy of the key stays behind. The memory it doesn't use
+    /// keeps what the stack had there, so that has to be overwritten before as well.
+    fn new(key: &[u8]) -> Result<Box<Aes>> {
+        leaving_nothing::<DEEP, _>(|| ());
+        leaving_nothing::<DEEP, _>(|| {
+            let bad = || FsError::Unsupported("invalid AES key".into());
+            Ok(Box::new(match key.len() {
+                16 => Aes::A128(Aes128::new_from_slice(key).map_err(|_| bad())?),
+                24 => Aes::A192(Aes192::new_from_slice(key).map_err(|_| bad())?),
+                32 => Aes::A256(Aes256::new_from_slice(key).map_err(|_| bad())?),
+                _ => return Err(bad()),
+            }))
         })
     }
 
@@ -206,7 +232,7 @@ impl Spec {
 
 enum Kind {
     Xts(Xts),
-    Cbc { aes: Aes, essiv: Option<Aes> },
+    Cbc { aes: Box<Aes>, essiv: Option<Box<Aes>> },
 }
 
 /// Encrypts and decrypts whole sectors, given each one's number in 512-byte units.
@@ -284,8 +310,8 @@ fn cbc_decrypt(aes: &Aes, iv: u128, sector: &mut [u8]) {
 /// AES-XTS over whole sectors, as IEEE 1619 and dm-crypt define it. Sectors are multiples
 /// of 16 bytes, so ciphertext stealing never applies.
 struct Xts {
-    data: Aes,
-    tweak: Aes,
+    data: Box<Aes>,
+    tweak: Box<Aes>,
 }
 
 /// Blocks handled per batch, which lets AES-NI work on several at once.
