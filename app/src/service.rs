@@ -257,9 +257,13 @@ fn start_scrub(s: &State, point: String) -> Response {
             Ok(rep) => {
                 st.scanned_bytes = rep.scanned_bytes;
                 st.repaired = rep.repaired;
+                st.error_count = rep.error_count;
                 st.errors = rep.errors;
             }
-            Err(e) => st.errors = vec![e],
+            Err(e) => {
+                st.error_count = 1;
+                st.errors = vec![e];
+            }
         }
     });
     Response::Ok

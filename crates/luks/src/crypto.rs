@@ -6,7 +6,7 @@ use aes::{Aes128, Aes192, Aes256};
 use fscore::{FsError, Result};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type Block = GenericArray<u8, aes::cipher::consts::U16>;
 
@@ -35,11 +35,15 @@ impl Hash {
         }
     }
 
-    fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
-        fn run<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
+    /// Wipes the result after use: it can be made of a key, or be one.
+    fn digest(self, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+        fn run<D: Digest>(parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
             let mut d = D::new();
             parts.iter().for_each(|p| d.update(p));
-            d.finalize().to_vec()
+            let mut sum = d.finalize();
+            let out = Zeroizing::new(sum.to_vec());
+            sum.as_mut_slice().zeroize();
+            out
         }
         match self {
             Hash::Sha1 => run::<Sha1>(parts),
@@ -57,7 +61,28 @@ impl Hash {
     }
 }
 
-pub fn sha256(data: &[u8]) -> Vec<u8> {
+/// Runs `f` and overwrites the `8 * N` bytes of stack below here, where hashes and ciphers leave
+/// parts of keys. What `f` returns must not have a key in itself, only somewhere on the heap.
+pub fn leaving_nothing<const N: usize, T>(f: impl FnOnce() -> T) -> T {
+    #[inline(never)]
+    fn run<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    #[inline(never)]
+    fn overwrite<const N: usize>() {
+        std::hint::black_box(&mut [0u64; N]).zeroize();
+    }
+    let result = run(f);
+    overwrite::<N>();
+    result
+}
+
+/// Enough for deriving and checking keys.
+pub const DEEP: usize = 8192;
+/// Enough for encrypting data. That happens all the time, and this much costs next to nothing.
+pub const SHALLOW: usize = 1024;
+
+pub fn sha256(data: &[u8]) -> Zeroizing<Vec<u8>> {
     Hash::Sha256.digest(&[data])
 }
 
@@ -89,7 +114,6 @@ pub fn argon2(id: bool, passphrase: &[u8], salt: &[u8], time: u32, memory_kib: u
     let argon = Argon2::new(alg, Version::V0x13, params);
     let r = pool.install(|| argon.hash_password_into_with_memory(passphrase, salt, out, &mut memory[..]));
     // The memory holds values derived from the passphrase.
-    use zeroize::Zeroize;
     memory.iter_mut().for_each(|b| b.zeroize());
     r.map_err(|e| FsError::Corrupt(format!("Argon2 failed: {e}")))
 }
@@ -122,13 +146,18 @@ enum Aes {
 }
 
 impl Aes {
-    fn new(key: &[u8]) -> Result<Aes> {
-        let bad = || FsError::Unsupported("invalid AES key".into());
-        Ok(match key.len() {
-            16 => Aes::A128(Aes128::new_from_slice(key).map_err(|_| bad())?),
-            24 => Aes::A192(Aes192::new_from_slice(key).map_err(|_| bad())?),
-            32 => Aes::A256(Aes256::new_from_slice(key).map_err(|_| bad())?),
-            _ => return Err(bad()),
+    /// It never moves again, so that no copy of the key stays behind. The memory it doesn't use
+    /// keeps what the stack had there, so that has to be overwritten before as well.
+    fn new(key: &[u8]) -> Result<Box<Aes>> {
+        leaving_nothing::<DEEP, _>(|| ());
+        leaving_nothing::<DEEP, _>(|| {
+            let bad = || FsError::Unsupported("invalid AES key".into());
+            Ok(Box::new(match key.len() {
+                16 => Aes::A128(Aes128::new_from_slice(key).map_err(|_| bad())?),
+                24 => Aes::A192(Aes192::new_from_slice(key).map_err(|_| bad())?),
+                32 => Aes::A256(Aes256::new_from_slice(key).map_err(|_| bad())?),
+                _ => return Err(bad()),
+            }))
         })
     }
 
@@ -203,7 +232,7 @@ impl Spec {
 
 enum Kind {
     Xts(Xts),
-    Cbc { aes: Aes, essiv: Option<Aes> },
+    Cbc { aes: Box<Aes>, essiv: Option<Box<Aes>> },
 }
 
 /// Encrypts and decrypts whole sectors, given each one's number in 512-byte units.
@@ -281,8 +310,8 @@ fn cbc_decrypt(aes: &Aes, iv: u128, sector: &mut [u8]) {
 /// AES-XTS over whole sectors, as IEEE 1619 and dm-crypt define it. Sectors are multiples
 /// of 16 bytes, so ciphertext stealing never applies.
 struct Xts {
-    data: Aes,
-    tweak: Aes,
+    data: Box<Aes>,
+    tweak: Box<Aes>,
 }
 
 /// Blocks handled per batch, which lets AES-NI work on several at once.

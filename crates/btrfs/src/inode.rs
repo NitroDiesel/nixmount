@@ -145,7 +145,8 @@ impl Fs {
                 // A subvolume whose root was deleted can leave a dangling entry behind.
                 let Ok(ino) = self.resolve_location(dir, &e) else { continue };
                 let de = DirEntry { kind: FileKind::from_dirent(e.ftype), name: e.name, ino };
-                if !out(k.off + 1, de) {
+                let next = k.off.checked_add(1).ok_or_else(|| FsError::Corrupt("directory index overflow".into()))?;
+                if !out(next, de) {
                     return Ok(false);
                 }
             }

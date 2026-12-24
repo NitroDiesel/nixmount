@@ -22,6 +22,8 @@ jobs:
       - name: Linux kernel reads what the engines wrote
         run: bash ci/kernel-check.sh "$NIXMOUNT_OUT"
       - name: Kernel-made images (dirty journals, compression, shared snapshots)
+        env:
+          NIXMOUNT_REQUIRE_FIXTURES: "1"
         run: |
           cargo test --profile ci-test -p ext4 --test dirty -- --nocapture
           cargo test --profile ci-test -p btrfs --test kernel -- --nocapture

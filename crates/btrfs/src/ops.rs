@@ -407,6 +407,19 @@ impl Fs {
                 _ => {}
             }
         }
+        // The reference is keyed by parent. A same-directory rename frees
+        // the old regular reference, but an extended reference occupies a different item.
+        let refs = Key::new(ino.id, K_INODE_REF, to.id);
+        if let Some(old) = self.get(self.tree(ino.tree)?, refs)? {
+            let released = if from == to && !self.find_link(ino, from.id, name)?.ext {
+                inode_ref(0, name).len()
+            } else {
+                0
+            };
+            if old.len().saturating_sub(released) + inode_ref(0, new_name).len() > self.nodesize / 2 {
+                return Err(FsError::TooManyLinks);
+            }
+        }
         if let Some((t, te)) = target {
             let mut dst = self.inode_item(to)?;
             let mut victim = self.inode_item(t)?;
@@ -505,7 +518,7 @@ impl Btrfs {
     }
 
     fn write_lock(&self) -> Result<RwLockWriteGuard<'_, Fs>> {
-        self.fs.write().map_err(|_| FsError::Corrupt("engine stopped after an internal error".into()))
+        self.gate.write(&self.fs)
     }
 
     /// Runs one mutation, reserving space for it up front.
@@ -515,27 +528,16 @@ impl Btrfs {
             return Err(FsError::ReadOnly);
         }
         fs.ensure_space(data)?;
+        fs.txn.modified = false;
         match f(&mut fs) {
             Ok(v) => {
                 fs.maybe_commit()?;
                 Ok(v)
             }
-            // These are all raised before anything changes.
-            Err(
-                e @ (FsError::NotFound
-                | FsError::Exists
-                | FsError::NotDir
-                | FsError::IsDir
-                | FsError::NotEmpty
-                | FsError::NameTooLong
-                | FsError::TooManyLinks
-                | FsError::ReadOnly
-                | FsError::CrossDevice
-                | FsError::Invalid(_)
-                | FsError::Unsupported(_)),
-            ) => Err(e),
             Err(e) => {
-                fs.abort(&e);
+                if fs.txn.modified || matches!(e, FsError::Corrupt(_) | FsError::Io(_)) {
+                    fs.abort(&e);
+                }
                 Err(e)
             }
         }
@@ -617,15 +619,27 @@ impl Filesystem for Btrfs {
         self.op(data.len() as u64 + 2 * 65536, |f| f.op_write(ino, off, data))
     }
 
+    fn write_full(&self, ino: Ino, off: u64, data: &[u8]) -> Result<()> {
+        // op_write publishes the whole extent change or rolls it back.
+        self.write(ino, off, data).map(|_| ())
+    }
+
     fn set_attr(&self, ino: Ino, attr: &SetAttr) -> Result<Stat> {
         self.op(2 * 65536, |f| f.op_set_attr(ino, attr))
     }
 
     fn sync(&self) -> Result<()> {
+        {
+            let f = self.read_lock()?;
+            if !f.has_changes() && f.txn.failure.is_none() {
+                return Ok(());
+            }
+        }
         self.write_lock()?.commit()
     }
 
     fn unmount(&self) -> Result<()> {
+        self.gate.close();
         let mut f = self.write_lock()?;
         f.commit()?;
         f.read_only = true;
@@ -633,7 +647,11 @@ impl Filesystem for Btrfs {
     }
 
     fn scrub(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<CheckReport> {
-        self.read_lock()?.scrub_all(progress)
+        let mut f = self.write_lock()?;
+        self.gate.begin()?;
+        f.commit()?;
+        // No writer can slip in between the barrier and the first tree read.
+        RwLockWriteGuard::downgrade(f).scrub_all(progress, &self.gate)
     }
 
     fn create_subvolume(&self, dir: Ino, name: &[u8]) -> Result<Ino> {

@@ -1301,7 +1301,7 @@ impl App {
             } else if s.errors.is_empty() {
                 format!("All good: {} verified, {} repaired", human(s.scanned_bytes), s.repaired)
             } else {
-                format!("{} problems found. {}", s.errors.len(), s.errors[0])
+                format!("{} problems found. {}", s.total_errors(), s.errors[0])
             };
             let color = if s.errors.is_empty() { t.ok } else { t.bad };
             let tr = Rect::new(r.x, y, r.w, self.canvas.px(20.0));

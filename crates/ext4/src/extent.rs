@@ -2,6 +2,7 @@
 use crate::inode::{Inode, I_BLOCK};
 use crate::{corrupt, Fs, Result};
 use fscore::{crc32c_raw, FsError, Le, LeMut};
+use std::ops::Range;
 
 const MAGIC: u16 = 0xF30A;
 const HDR: usize = 12;
@@ -73,13 +74,36 @@ fn set_entries(b: &mut [u8], n: usize) {
     b.put_u16(2, n as u16);
 }
 
-fn check_header(b: &[u8], want_depth: Option<u16>) -> Result<()> {
+/// Every logical block a file can have.
+const WHOLE: Range<u64> = 0..1 << 32;
+
+/// The logical blocks that belong below index entry `i` of `b`, whose own end at `end`.
+fn below(b: &[u8], i: usize, end: u64) -> Range<u64> {
+    let next = if i + 1 < entries(b) { idx_at(b, i + 1).0 as u64 } else { end };
+    idx_at(b, i).0 as u64..next
+}
+
+/// Checks a node its parent holds responsible for the logical blocks in `range`. Nodes that keep
+/// to their share can't appear in a tree twice, so walking one takes no longer than it is large.
+fn check_node(b: &[u8], want_depth: Option<u16>, range: Range<u64>) -> Result<()> {
     let room = (b.len() - HDR) / ENT;
     if b.u16_at(0) != MAGIC || entries(b) > max_entries(b) || max_entries(b) > room || depth(b) > MAX_DEPTH {
         return corrupt("bad extent header");
     }
     if want_depth.is_some_and(|d| d != depth(b)) {
         return corrupt("extent tree depth mismatch");
+    }
+    let leaf = depth(b) == 0;
+    if entries(b) == 0 && !leaf {
+        return corrupt("empty extent index");
+    }
+    let mut from = range.start;
+    for i in 0..entries(b) {
+        let first = b.u32_at(HDR + i * ENT) as u64;
+        if first < from || first >= range.end {
+            return corrupt("extents overlap or are out of order");
+        }
+        from = first + if leaf { read_extent(b, i).len.max(1) as u64 } else { 1 };
     }
     Ok(())
 }
@@ -105,9 +129,9 @@ impl Fs {
         crc32c_raw(self.inode_seed(ino, gen), &b[..end.min(b.len())])
     }
 
-    fn ext_block(&self, ino: u32, gen: u32, n: u64, want: u16) -> Result<std::sync::Arc<[u8]>> {
+    fn ext_block(&self, ino: u32, gen: u32, n: u64, want: u16, range: Range<u64>) -> Result<std::sync::Arc<[u8]>> {
         let b = self.block(n)?;
-        check_header(&b, Some(want))?;
+        check_node(&b, Some(want), range)?;
         if self.g.metadata_csum {
             let end = HDR + max_entries(&b) * ENT;
             if b.u32_at(end) != self.ext_tail_csum(ino, gen, &b) {
@@ -130,22 +154,21 @@ impl Fs {
     /// Finds what backs logical block `lblk`.
     pub fn ext_map(&self, ino: u32, raw: &[u8], lblk: u32) -> Result<Run> {
         let root = &raw[I_BLOCK..I_BLOCK + 60];
-        check_header(root, None)?;
+        check_node(root, None, WHOLE)?;
         let mut d = depth(root);
         let mut cur: std::sync::Arc<[u8]> = root.into();
         // The start of the next extent bounds a hole.
-        let mut next = u32::MAX as u64 + 1;
+        let mut next = WHOLE.end;
         while d > 0 {
             let Some(i) = find(&cur, lblk) else {
                 let (first, _) = idx_at(&cur, 0);
                 return Ok(hole(lblk, if entries(&cur) > 0 { first as u64 } else { next }));
             };
-            if i + 1 < entries(&cur) {
-                next = idx_at(&cur, i + 1).0 as u64;
-            }
+            let range = below(&cur, i, next);
+            next = range.end;
             let (_, child) = idx_at(&cur, i);
             d -= 1;
-            cur = self.ext_block(ino, raw.generation(), child, d)?;
+            cur = self.ext_block(ino, raw.generation(), child, d, range)?;
         }
         match find(&cur, lblk) {
             Some(i) => {
@@ -180,7 +203,7 @@ impl Fs {
     fn ext_insert_root(&mut self, ino: u32, raw: &mut [u8], e: Extent, d: u16) -> Result<Inserted> {
         let gen = raw.generation();
         let mut root = raw[I_BLOCK..I_BLOCK + 60].to_vec();
-        check_header(&root, None)?;
+        check_node(&root, None, WHOLE)?;
         if d == 0 {
             if insert_leaf(&mut root, e) {
                 raw[I_BLOCK..I_BLOCK + 60].copy_from_slice(&root);
@@ -188,14 +211,11 @@ impl Fs {
             }
             return Ok(Inserted::Grow);
         }
-        if entries(&root) == 0 {
-            return corrupt("empty extent index");
-        }
         // A full root can't take a split from below, so make room first.
         let i = find(&root, e.lblk).unwrap_or(0);
         if entries(&root) >= max_entries(&root) {
             let (_, child) = idx_at(&root, i);
-            if self.subtree_full(ino, gen, child, d - 1)? {
+            if self.subtree_full(ino, gen, child, d - 1, below(&root, i, WHOLE.end))? {
                 return Ok(Inserted::Grow);
             }
         }
@@ -203,7 +223,7 @@ impl Fs {
         if e.lblk < first {
             put_idx(&mut root, i, e.lblk, child);
         }
-        let split = self.ext_insert_node(ino, raw, child, d - 1, e)?;
+        let split = self.ext_insert_node(ino, raw, child, d - 1, below(&root, i, WHOLE.end), e)?;
         if let Some((lblk, blk)) = split {
             insert_idx(&mut root, i + 1, lblk, blk);
         }
@@ -212,15 +232,24 @@ impl Fs {
     }
 
     /// True if inserting below `n` could propagate a split all the way up.
-    fn subtree_full(&self, ino: u32, gen: u32, n: u64, d: u16) -> Result<bool> {
-        let b = self.ext_block(ino, gen, n, d)?;
+    fn subtree_full(&self, ino: u32, gen: u32, n: u64, d: u16, range: Range<u64>) -> Result<bool> {
+        let b = self.ext_block(ino, gen, n, d, range)?;
         Ok(entries(&b) >= max_entries(&b))
     }
 
     /// Inserts into the subtree at block `n`. On a split, returns the new sibling.
-    fn ext_insert_node(&mut self, ino: u32, raw: &mut [u8], n: u64, d: u16, e: Extent) -> Result<Option<(u32, u64)>> {
+    fn ext_insert_node(
+        &mut self,
+        ino: u32,
+        raw: &mut [u8],
+        n: u64,
+        d: u16,
+        range: Range<u64>,
+        e: Extent,
+    ) -> Result<Option<(u32, u64)>> {
         let gen = raw.generation();
-        let mut b = self.ext_block(ino, gen, n, d)?.to_vec();
+        let end = range.end;
+        let mut b = self.ext_block(ino, gen, n, d, range)?.to_vec();
         if d == 0 {
             if insert_leaf(&mut b, e) {
                 self.modify(n)?.copy_from_slice(&b);
@@ -244,7 +273,7 @@ impl Fs {
             self.modify(n)?.copy_from_slice(&b);
             self.seal_ext_block(ino, gen, n)?;
         }
-        let Some((lblk, blk)) = self.ext_insert_node(ino, raw, child, d - 1, e)? else {
+        let Some((lblk, blk)) = self.ext_insert_node(ino, raw, child, d - 1, below(&b, i, end), e)? else {
             return Ok(None);
         };
         if entries(&b) < max_entries(&b) {
@@ -316,10 +345,9 @@ impl Fs {
     pub fn ext_truncate(&mut self, ino: u32, raw: &mut [u8], from: u32) -> Result<u64> {
         let gen = raw.generation();
         let mut root = raw[I_BLOCK..I_BLOCK + 60].to_vec();
-        check_header(&root, None)?;
-        let d = depth(&root);
+        check_node(&root, None, WHOLE)?;
         let mut freed = 0;
-        self.trunc_node(ino, gen, &mut root, d, from, &mut freed)?;
+        self.trunc_node(ino, gen, &mut root, WHOLE.end, from, &mut freed)?;
         if entries(&root) == 0 {
             root.put_u16(6, 0);
         }
@@ -328,7 +356,9 @@ impl Fs {
         Ok(freed)
     }
 
-    fn trunc_node(&mut self, ino: u32, gen: u32, b: &mut [u8], d: u16, from: u32, freed: &mut u64) -> Result<()> {
+    /// Truncates below node `b`, whose share of the file ends at `end`.
+    fn trunc_node(&mut self, ino: u32, gen: u32, b: &mut [u8], end: u64, from: u32, freed: &mut u64) -> Result<()> {
+        let d = depth(b);
         if d == 0 {
             let mut keep = entries(b);
             while keep > 0 {
@@ -356,8 +386,10 @@ impl Fs {
         let mut keep = entries(b);
         while keep > 0 {
             let (first, child) = idx_at(b, keep - 1);
-            let mut c = self.ext_block(ino, gen, child, d - 1)?.to_vec();
-            self.trunc_node(ino, gen, &mut c, d - 1, from, freed)?;
+            let range = below(b, keep - 1, end);
+            let end = range.end;
+            let mut c = self.ext_block(ino, gen, child, d - 1, range)?.to_vec();
+            self.trunc_node(ino, gen, &mut c, end, from, freed)?;
             if entries(&c) == 0 {
                 self.free_blocks(child, 1)?;
                 *freed += 1;
@@ -381,11 +413,14 @@ impl Fs {
         let mut root = raw[I_BLOCK..I_BLOCK + 60].to_vec();
         let d = depth(&root);
         let mut loc = None;
+        let mut end = WHOLE.end;
         let mut cur = root.clone();
         for level in (0..d).rev() {
             let i = find(&cur, lblk).ok_or_else(|| FsError::Corrupt("extent index gap".into()))?;
             let (_, child) = idx_at(&cur, i);
-            cur = self.ext_block(ino, gen, child, level)?.to_vec();
+            let range = below(&cur, i, end);
+            end = range.end;
+            cur = self.ext_block(ino, gen, child, level, range)?.to_vec();
             loc = Some(child);
         }
         let i = find(&cur, lblk).ok_or_else(|| FsError::Corrupt("unwritten extent missing".into()))?;
@@ -419,16 +454,19 @@ impl Fs {
     /// Visits every extent-tree node block of the file.
     pub fn ext_verify(&self, ino: u32, raw: &[u8]) -> Result<()> {
         let root = &raw[I_BLOCK..I_BLOCK + 60];
-        check_header(root, None)?;
-        self.verify_node(ino, raw.generation(), root, depth(root))
+        check_node(root, None, WHOLE)?;
+        self.verify_node(ino, raw.generation(), root, WHOLE.end)
     }
 
-    fn verify_node(&self, ino: u32, gen: u32, b: &[u8], d: u16) -> Result<()> {
+    fn verify_node(&self, ino: u32, gen: u32, b: &[u8], end: u64) -> Result<()> {
+        let d = depth(b);
         for i in 0..entries(b) {
             if d > 0 {
                 let (_, child) = idx_at(b, i);
-                let c = self.ext_block(ino, gen, child, d - 1)?;
-                self.verify_node(ino, gen, &c, d - 1)?;
+                let range = below(b, i, end);
+                let end = range.end;
+                let c = self.ext_block(ino, gen, child, d - 1, range)?;
+                self.verify_node(ino, gen, &c, end)?;
             } else {
                 let e = read_extent(b, i);
                 if e.len == 0 || e.phys.checked_add(e.len as u64).is_none_or(|end| end > self.g.blocks) {

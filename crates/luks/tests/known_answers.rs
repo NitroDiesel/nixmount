@@ -71,9 +71,9 @@ fn a_header_asking_for_endless_work_is_refused() {
     let mut all = vec![0u8; dev.len() as usize];
     dev.read_at(0, &mut all).unwrap();
     // The iteration count of keyslot 0, and then of the key digest.
-    for at in [208 + 4, 164] {
+    for (at, n) in [(208 + 4, u32::MAX), (164, (1 << 24) + 1)] {
         let mut hostile = all.clone();
-        hostile[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        hostile[at..at + 4].copy_from_slice(&n.to_be_bytes());
         let e = luks::read_header(&MemDev::new(hostile)).unwrap_err();
         assert!(e.to_string().contains("key-derivation work"), "{e}");
     }

@@ -12,6 +12,9 @@ const COMMIT_NODES: usize = 8192;
 /// In-flight changes.
 #[derive(Default)]
 pub struct Txn {
+    /// Set on the first allocation or edit within an operation.
+    pub modified: bool,
+    pub failure: Option<String>,
     pub gen: u64,
     /// Tree blocks created in this transaction; these alone may be edited in place.
     pub nodes: HashMap<u64, Arc<[u8]>>,
@@ -54,12 +57,11 @@ impl Fs {
         }
     }
 
-    pub fn chunk_tree_uuid(&self) -> [u8; 16] {
+    pub fn chunk_tree_uuid(&self) -> Result<[u8; 16]> {
+        let b = self.node(self.chunk_tree)?;
         let mut u = [0u8; 16];
-        if let Ok(b) = self.node(self.chunk_tree.bytenr, None) {
-            u.copy_from_slice(&b[0x40..0x50]);
-        }
-        u
+        u.copy_from_slice(&b[0x40..0x50]);
+        Ok(u)
     }
 
     /// Writes each changed tree's location into its root item.
@@ -91,13 +93,16 @@ impl Fs {
         Ok(any)
     }
 
-    fn has_changes(&self) -> bool {
+    pub fn has_changes(&self) -> bool {
         self.txn.touched || !self.txn.nodes.is_empty() || !self.txn.delayed.is_empty()
     }
 
     /// Lands the transaction: new blocks first, then a barrier, then the superblocks that
     /// point at them. Power loss at any step leaves the previous transaction intact.
     pub fn commit(&mut self) -> Result<()> {
+        if let Some(reason) = &self.txn.failure {
+            return Err(FsError::Corrupt(reason.clone()));
+        }
         if self.read_only || !self.has_changes() {
             return Ok(());
         }
@@ -157,6 +162,7 @@ impl Fs {
         }
         self.sb.put_u64(0x233, gen);
         self.write_supers()?;
+        self.alloc.committed_sb.clone_from(&self.sb);
         for (logical, v) in done {
             self.cache.insert(logical, v.into());
         }
@@ -200,15 +206,18 @@ impl Fs {
         Ok(())
     }
 
-    /// Gives up on the transaction after an internal failure. Nothing it did has been
-    /// published, so the volume stays exactly as of the last commit.
+    /// If publication failed, keep the last known durable view and require
+    /// a remount before writing again. A secondary may already have advanced.
     pub fn abort(&mut self, why: &FsError) {
+        if self.txn.failure.is_some() {
+            return;
+        }
         self.read_only = true;
-        self.ro_reasons.push(format!("Switched to read-only after an error: {why}"));
-        self.txn = Txn::default();
+        let reason = format!("Write failed. Changes may have been lost. Remount required. {why}");
+        self.ro_reasons.push(reason.clone());
+        self.txn = Txn { failure: Some(reason), ..Txn::default() };
+        self.sb.clone_from(&self.alloc.committed_sb);
         self.cache.clear();
-        let sb = &self.sb;
-        self.root_tree = Root { bytenr: sb.u64_at(0x50), level: sb.u8_at(0xC6) };
-        self.chunk_tree = Root { bytenr: sb.u64_at(0x58), level: sb.u8_at(0xC7) };
+        (self.root_tree, self.chunk_tree) = Root::from_super(&self.sb);
     }
 }

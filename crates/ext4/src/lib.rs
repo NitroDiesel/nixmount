@@ -19,6 +19,8 @@ mod inode;
 mod journal;
 mod mount;
 mod ops;
+#[cfg(test)]
+mod recovery_tests;
 mod xattr;
 
 use fscore::cache::BlockCache;
@@ -31,6 +33,7 @@ pub use mount::{inspect, Ext4};
 pub(crate) const ROOT_INO: u32 = 2;
 
 /// Immutable geometry derived from the validated superblock.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Geo {
     pub bs: usize,
     pub blocks: u64,
@@ -108,18 +111,21 @@ pub(crate) struct Fs {
     pub gds: Vec<u8>,
     /// The running transaction: metadata blocks changed but not yet committed.
     pub dirty: HashMap<u64, Arc<[u8]>>,
-    /// Journal contents replayed in memory for read-only mounts of dirty volumes,
-    /// so looking at a volume never changes it.
-    pub overlay: HashMap<u64, Arc<[u8]>>,
+    /// Blocks whose newest contents are still in the journal, for read-only mounts of dirty
+    /// volumes: looking at a volume never changes it. They are read from there when needed, as
+    /// a small journal can stand for more data than fits in memory.
+    pub overlay: HashMap<u64, journal::Logged>,
     /// Blocks freed in this transaction. Their bitmap bits clear at commit, which
     /// keeps them from being reused while the old metadata may still be what's on disk.
     pub pending_free: Vec<(u64, u32)>,
     pub touched: BTreeSet<u32>,
     pub journal: Option<journal::Journal>,
     pub read_only: bool,
+    pub failure: Option<String>,
     pub ro_reasons: Vec<String>,
     pub notes: Vec<String>,
     pub features: Vec<String>,
+    pub unclosed: Option<String>,
     /// Savepoint of the operation in progress, for rollback on failure.
     pub undo: Option<Undo>,
 }
@@ -131,6 +137,7 @@ pub(crate) struct Undo {
     pub gds: HashMap<u32, Vec<u8>>,
     pub sb: Vec<u8>,
     pub pending: usize,
+    pub staged_tail: bool,
 }
 
 impl Fs {
@@ -143,16 +150,22 @@ impl Fs {
 
     /// Reads a metadata block through the transaction, recovery overlay and cache.
     pub fn block(&self, n: u64) -> Result<Arc<[u8]>> {
-        if let Some(b) = self.dirty.get(&n).or_else(|| self.overlay.get(&n)) {
+        if let Some(b) = self.dirty.get(&n) {
             return Ok(b.clone());
         }
         if let Some(b) = self.cache.get(n) {
             return Ok(b);
         }
         self.check_block(n)?;
-        let mut v = vec![0; self.g.bs];
-        self.dev.read_at(n * self.g.bs as u64, &mut v)?;
-        let b: Arc<[u8]> = v.into();
+        let b: Arc<[u8]> = match self.overlay.get(&n) {
+            Some(l) => self.logged(*l)?,
+            None => {
+                let mut v = vec![0; self.g.bs];
+                self.dev.read_at(n * self.g.bs as u64, &mut v)?;
+                v
+            }
+        }
+        .into();
         self.cache.insert(n, b.clone());
         Ok(b)
     }

@@ -12,8 +12,8 @@ can't crash Windows.
 
 | | Ext4Fsd + WinBtrfs | NixMount |
 |---|---|---|
-| Install | Separate installers per project | One 4 MB file, nothing else to download |
-| Runs as | Two kernel drivers | One program, using the Microsoft-signed [WinFsp] driver it carries |
+| Install | Separate installers per project | One installer, nothing else to download |
+| Runs as | Two kernel drivers | One program with the signed [WinFsp] 2.2 driver |
 | Bad data on disk | Can crash the machine | An error on that request |
 | ext4 writes | Not journaled | Journaled through the real jbd2 log |
 | Mounting read-only | May replay the journal to disk | Never writes: recovery happens in memory |

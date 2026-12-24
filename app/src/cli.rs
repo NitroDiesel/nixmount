@@ -428,7 +428,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), String> {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let Response::Scrub(s) = call(&Request::ScrubProgress)? else { break };
                 if !s.running {
-                    println!("Scanned {}, {} repaired, {} errors.", human(s.scanned_bytes), s.repaired, s.errors.len());
+                    println!("Scanned {}, {} repaired, {} errors.", human(s.scanned_bytes), s.repaired, s.total_errors());
                     s.errors.iter().for_each(|e| println!("  {e}"));
                     break;
                 }

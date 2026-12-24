@@ -702,7 +702,7 @@ unsafe extern "system" fn write(
             Ok(s) => s.size,
             Err(e) => return status_of(&e),
         };
-        let mut off = if to_end != 0 { size } else { offset };
+        let off = if to_end != 0 { size } else { offset };
         let mut len = length as u64;
         // Paging writes must not extend the file.
         if constrained != 0 {
@@ -715,18 +715,13 @@ unsafe extern "system" fn write(
         }
         // SAFETY: WinFsp provides `length` readable bytes at `buffer`.
         let src = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
-        let mut written = 0;
-        while written < src.len() {
-            match h.fs.write(f.ino, off, &src[written..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    written += n;
-                    off += n as u64;
-                }
-                Err(FsError::NoSpace) if written > 0 => break,
-                Err(e) => return status_of(&e),
+        // A short paging write could leave part of a cached Windows page on disk.
+        if !src.is_empty() {
+            if let Err(e) = h.fs.write_full(f.ino, off, src) {
+                return status_of(&e);
             }
         }
+        let written = src.len();
         h.stats.writes.fetch_add(1, Ordering::Relaxed);
         h.stats.written_bytes.fetch_add(written as u64, Ordering::Relaxed);
         // SAFETY: valid out-pointer.

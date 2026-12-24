@@ -9,7 +9,11 @@ use std::sync::Arc;
 fn replays_linux_journal() {
     let Ok(out) = std::env::var("NIXMOUNT_OUT") else { return };
     let path = std::path::Path::new(&out).join("dirty.img");
-    let Ok(img) = std::fs::read(&path) else { return };
+    let img = match std::fs::read(&path) {
+        Ok(img) => img,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("NIXMOUNT_REQUIRE_FIXTURES").is_none() => return,
+        Err(e) => panic!("{}: {e}", path.display()),
+    };
 
     // Read-only: recovered in memory, disk untouched.
     let mem = Arc::new(MemDev::new(img.clone()));
@@ -23,6 +27,7 @@ fn replays_linux_journal() {
     // Read-write: replayed to disk, and e2fsck agrees.
     let mem = Arc::new(MemDev::new(img));
     let fs = Ext4::open(mem.clone(), MountOpts { write: true, cache_bytes: 0 }).unwrap();
+    assert!(!fs.info().read_only, "expected on-disk recovery: {:?}", fs.info().ro_reasons);
     assert_same(&walk(&fs).unwrap(), &seen, "replay");
     let f = resolve(&fs, "/journaled/f7").unwrap();
     assert_eq!(read_all(&fs, f, 7).unwrap(), b"file-7\n");

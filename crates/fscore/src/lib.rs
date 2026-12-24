@@ -17,6 +17,15 @@ pub fn crc32c_raw(seed: u32, data: &[u8]) -> u32 {
     !crc32c::crc32c_append(!seed, data)
 }
 
+/// A zeroed buffer of a size that comes from a disk. Too little memory for it is an error for
+/// that disk: a plain allocation that fails ends the whole process.
+pub fn zeroed(n: usize) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| FsError::Unsupported(format!("this needs {} MiB of free memory", n >> 20)))?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
 /// Little-endian field readers that return 0 past the end, so a short or hostile
 /// on-disk structure can never cause a panic while being decoded.
 pub trait Le {

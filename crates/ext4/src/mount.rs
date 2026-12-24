@@ -1,15 +1,18 @@
 //! Superblock validation and the mount policy: a volume is only writable when every
 //! feature it uses is fully supported and its state is known to be safe.
-use crate::inode::{Inode, F_INLINE};
+use crate::inode::Inode;
 use crate::journal::Journal;
 use crate::{corrupt, Fs, Geo, Shared};
 use fscore::cache::BlockCache;
 use fscore::{crc32c_raw, fmt_uuid, BlockDev, FsError, Le, LeMut, MountOpts, Result, Time, VolumeInfo};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 const SB_OFFSET: u64 = 1024;
 const MAGIC: u16 = 0xEF53;
+/// The most memory the group descriptors may take, which they do for as long as the volume is
+/// mounted. It is enough for 128 TiB in blocks of 4 KiB.
+const MAX_DESCRIPTORS: u64 = 64 << 20;
 
 const COMPAT_HAS_JOURNAL: u32 = 0x4;
 const COMPAT_DIR_INDEX: u32 = 0x20;
@@ -63,6 +66,13 @@ const RO_ORPHAN_PRESENT: u32 = 0x1_0000;
 const RO_WRITABLE: u32 =
     RO_SPARSE_SUPER | RO_LARGE_FILE | 0x4 | RO_HUGE_FILE | RO_GDT_CSUM | RO_DIR_NLINK | RO_EXTRA_ISIZE | RO_METADATA_CSUM;
 
+/// The fewest blocks a group can have.
+const MIN_GROUP: u32 = 256;
+/// The most changed metadata kept in memory until it is written, in bytes.
+const MAX_TRANSACTION: usize = 64 << 20;
+/// How many pieces of freed space are enough to commit before the next operation.
+const MANY_PENDING: usize = 1 << 20;
+
 /// Reasons a known feature forces read-only, with the wording shown to the user.
 const RO_INCOMPAT: &[(u32, &str)] = &[
     (IN_INLINE_DATA, "Small files are stored inside inodes (inline_data), which can't be written yet"),
@@ -80,6 +90,39 @@ const RO_ROCOMPAT: &[(u32, &str)] = &[
     (RO_SHARED_BLOCKS, "Deduplicated blocks (shared_blocks) can't be written yet"),
     (RO_READONLY, "The volume is flagged read-only"),
 ];
+
+/// Reasons the superblock itself argues against writing.
+fn write_blockers(sb: &[u8]) -> Vec<String> {
+    let (compat, incompat, ro) = (sb.u32_at(0x5C), sb.u32_at(0x60), sb.u32_at(0x64));
+    let mut reasons = vec![];
+    for (bit, why) in RO_INCOMPAT {
+        if incompat & bit != 0 {
+            reasons.push((*why).to_string());
+        }
+    }
+    for (bit, why) in RO_ROCOMPAT {
+        if ro & bit != 0 {
+            reasons.push((*why).to_string());
+        }
+    }
+    if ro & !(RO_WRITABLE | RO_ROCOMPAT.iter().fold(0, |a, r| a | r.0)) != 0 {
+        reasons.push(format!("Unknown read-only features {:#x}", ro & !RO_WRITABLE));
+    }
+    if compat & COMPAT_SPARSE_SUPER2 != 0 {
+        reasons.push("sparse_super2 volumes can't be written yet".into());
+    }
+    if sb.u16_at(0x3A) & 2 != 0 {
+        reasons.push("The filesystem has recorded errors. Run e2fsck in Linux first".into());
+    }
+    reasons
+}
+
+/// Tells one mount that can write from every other: Linux and this engine both count them in the
+/// superblock, and note the time.
+fn mount_id(sb: &[u8]) -> String {
+    let time = sb.u32_at(0x2C) as u64 | (sb.u8_at(0x275) as u64) << 32;
+    format!("{}@{time}", sb.u16_at(0x34))
+}
 
 fn feature_names(compat: u32, incompat: u32, ro: u32) -> Vec<String> {
     let table: &[(u32, u32, &str)] = &[
@@ -137,6 +180,17 @@ fn parse_geo(sb: &[u8], dev_len: u64) -> Result<Geo> {
     if bpg == 0 || ipg == 0 || blocks <= first_data || first_data != (bs == 1024) as u64 {
         return corrupt("bad block group geometry");
     }
+    // A cluster is a power of two of blocks, and as many of them make a group as fit its bitmap.
+    if bigalloc {
+        let ratio = sb.u32_at(0x1C).checked_sub(log).filter(|r| *r <= 20);
+        if cpg == 0 || ratio.is_none_or(|r| (cpg as u64) << r != bpg as u64) {
+            return corrupt("bad cluster geometry");
+        }
+    }
+    // mke2fs makes none smaller. Many tiny groups would have more bitmaps than files.
+    if bpg < MIN_GROUP {
+        return Err(FsError::Unsupported("block groups this small aren't supported".into()));
+    }
     if cpg as usize > bs * 8 || ipg as usize > bs * 8 || (!bigalloc && bpg as usize > bs * 8) {
         return corrupt("block group larger than its bitmap");
     }
@@ -146,17 +200,23 @@ fn parse_geo(sb: &[u8], dev_len: u64) -> Result<Geo> {
     if isize < 128 || isize > bs || !isize.is_power_of_two() || first_ino < 3 || first_ino > inodes {
         return corrupt("bad inode geometry");
     }
+    if (ipg as usize) < bs / isize {
+        return corrupt("block group with too few inodes");
+    }
     let desc_size = if is_64bit { (sb.u16_at(0xFE) as usize).max(64) } else { 32 };
     if desc_size > bs.min(1024) || !desc_size.is_power_of_two() {
         return corrupt("bad group descriptor size");
     }
     let groups = (blocks - first_data).div_ceil(bpg as u64);
-    if groups > u32::MAX as u64 / 2 || groups.saturating_mul(ipg as u64) < inodes as u64 {
+    if groups > u32::MAX as u64 / 2 || groups.saturating_mul(ipg as u64) != inodes as u64 {
         return corrupt("group count disagrees with inode count");
     }
     let gd_bytes = groups * desc_size as u64;
     if gd_bytes > dev_len {
         return corrupt("group descriptors exceed the device");
+    }
+    if gd_bytes > MAX_DESCRIPTORS {
+        return Err(FsError::Unsupported("volumes with this many block groups aren't supported".into()));
     }
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&sb[0x68..0x78]);
@@ -206,6 +266,7 @@ fn sb_csum(sb: &[u8]) -> u32 {
 
 pub struct Ext4 {
     pub(crate) fs: Shared,
+    pub(crate) gate: fscore::ScrubGate,
 }
 
 impl Ext4 {
@@ -224,24 +285,8 @@ impl Ext4 {
             let unknown = incompat & !IN_KNOWN;
             return Err(FsError::Unsupported(format!("incompatible features {unknown:#x}")));
         }
-        let mut reasons: Vec<String> = vec![];
+        let mut reasons = write_blockers(&sb);
         let mut notes: Vec<String> = vec![];
-        for (bit, why) in RO_INCOMPAT {
-            if incompat & bit != 0 {
-                reasons.push((*why).to_string());
-            }
-        }
-        for (bit, why) in RO_ROCOMPAT {
-            if ro & bit != 0 {
-                reasons.push((*why).to_string());
-            }
-        }
-        if ro & !(RO_WRITABLE | RO_ROCOMPAT.iter().fold(0, |a, r| a | r.0)) != 0 {
-            reasons.push(format!("Unknown read-only features {:#x}", ro & !RO_WRITABLE));
-        }
-        if compat & COMPAT_SPARSE_SUPER2 != 0 {
-            reasons.push("sparse_super2 volumes can't be written yet".into());
-        }
         if !g.extents && g.is_64bit {
             reasons.push("64bit without extents isn't a supported layout".into());
         }
@@ -249,9 +294,7 @@ impl Ext4 {
             reasons.push("The superblock failed its checksum. Run e2fsck in Linux".into());
         }
         let state = sb.u16_at(0x3A);
-        if state & 2 != 0 {
-            reasons.push("The filesystem has recorded errors. Run e2fsck in Linux first".into());
-        }
+        let unclosed = (incompat & IN_RECOVER != 0 || state & 1 == 0).then(|| mount_id(&sb));
         if dev.len() < g.blocks * g.bs as u64 {
             reasons.push("The device is smaller than the filesystem, so it may be truncated".into());
         }
@@ -276,16 +319,18 @@ impl Ext4 {
         let mut fs = Fs {
             cache,
             sb,
-            gds: vec![0; groups as usize * desc_size],
+            gds: fscore::zeroed(groups as usize * desc_size)?,
             dirty: HashMap::new(),
             overlay: HashMap::new(),
             pending_free: vec![],
             touched: BTreeSet::new(),
             journal: None,
             read_only: true,
+            failure: None,
             ro_reasons: vec![],
             notes: vec![],
             features: feature_names(compat, incompat, ro),
+            unclosed,
             undo: None,
             g,
             dev,
@@ -300,23 +345,32 @@ impl Ext4 {
                 reasons.push("fast_commit journals can't be written yet".into());
             }
             if incompat & IN_RECOVER != 0 && !j.is_clean() {
-                let replay = fs.scan_journal(&j)?;
-                let want_write = want_write && reasons.is_empty();
-                if want_write {
-                    notes.push(format!("Journal recovered: {} blocks replayed", replay.len()));
+                // Validate the recovered view before the first write, including
+                // clearing the journal. A veto must leave the source untouched.
+                let mut replay = fs.scan_journal(&j)?;
+                fs.overlay = std::mem::take(&mut replay.blocks);
+                fs.cache.clear();
+                fs.reload_superblock()?;
+                for why in write_blockers(&fs.sb) {
+                    if !reasons.contains(&why) {
+                        reasons.push(why);
+                    }
+                }
+                let count = fs.overlay.len();
+                if want_write && reasons.is_empty() {
+                    replay.blocks = std::mem::take(&mut fs.overlay);
                     fs.replay_to_disk(&mut j, &replay)?;
                     fs.cache.clear();
+                    notes.push(format!("Journal recovered: {count} blocks replayed"));
                 } else {
                     notes.push(format!(
-                        "Not cleanly unmounted: {} journal blocks applied in memory only, nothing was written",
-                        replay.len()
+                        "Not cleanly unmounted: {count} journal blocks applied in memory only, nothing was written"
                     ));
-                    fs.overlay = replay;
                 }
-                fs.reload_superblock()?;
             }
             journal = Some(j);
         }
+        fs.recount_free();
         let want_write = want_write && reasons.is_empty();
         fs.journal = journal;
         fs.ro_reasons = reasons;
@@ -326,7 +380,7 @@ impl Ext4 {
             fs.mark_mounted()?;
             fs.process_orphans()?;
         }
-        Ok(Ext4 { fs: RwLock::new(fs) })
+        Ok(Ext4 { fs: RwLock::new(fs), gate: Default::default() })
     }
 }
 
@@ -364,10 +418,26 @@ impl Fs {
 
     /// Re-reads superblock and descriptors after journal recovery changed them.
     fn reload_superblock(&mut self) -> Result<()> {
-        let sb_blk = if self.g.bs == 1024 { 1 } else { 0 };
-        let off = if self.g.bs == 1024 { 0 } else { 1024 };
-        let b = self.block(sb_blk)?;
-        self.sb.copy_from_slice(&b[off..off + 1024]);
+        let (blk, off) = self.sb_location();
+        if self.overlay.contains_key(&blk) {
+            let b = self.block(blk)?;
+            let sb = &b[off..off + 1024];
+            if self.g.metadata_csum && sb.u32_at(0x3FC) != sb_csum(sb) {
+                return corrupt("recovered superblock failed its checksum");
+            }
+            // The journal mapping, descriptor storage and mount policy were
+            // derived from the original layout. A resize needs Linux recovery.
+            let (compat, incompat, ro) = (sb.u32_at(0x5C), sb.u32_at(0x60), sb.u32_at(0x64));
+            if parse_geo(sb, self.dev.len())? != self.g
+                || (incompat ^ self.sb.u32_at(0x60)) & !IN_RECOVER != 0
+                || compat != self.sb.u32_at(0x5C)
+                || sb[0xD0..0xE8] != self.sb[0xD0..0xE8]
+            {
+                return corrupt("journal changes the filesystem layout or identity, recover in Linux first");
+            }
+            self.features = feature_names(compat, incompat, ro);
+            self.sb.copy_from_slice(sb);
+        }
         self.load_group_descriptors()
     }
 
@@ -387,7 +457,7 @@ impl Fs {
     }
 
     /// Writes the superblock directly, outside any transaction.
-    fn write_sb_direct(&mut self) -> Result<()> {
+    pub(crate) fn write_sb_direct(&mut self) -> Result<()> {
         self.stamp_superblock();
         self.dev.write_at(SB_OFFSET, &self.sb)?;
         self.dev.flush()?;
@@ -396,53 +466,65 @@ impl Fs {
         Ok(())
     }
 
-    /// Flags the volume as in use, so a crash is noticed by the next mount or fsck.
+    /// Flags the volume as in use, so a crash is noticed by the next mount or fsck. With a journal
+    /// that is only the recovery flag, as in Linux: Linux puts the state back as it found it, so a
+    /// volume without the valid state would stay that way after Linux recovered it.
     fn mark_mounted(&mut self) -> Result<()> {
         let now = Time::now();
         self.sb.put_u32(0x2C, now.sec as u32);
         self.sb.put_u8(0x275, (now.sec >> 32) as u8);
         let mounts = self.sb.u16_at(0x34).wrapping_add(1);
         self.sb.put_u16(0x34, mounts);
-        let state = self.sb.u16_at(0x3A) & !1;
-        self.sb.put_u16(0x3A, state);
         if self.journal.is_some() {
             let v = self.sb.u32_at(0x60) | IN_RECOVER;
             self.sb.put_u32(0x60, v);
+        } else {
+            let state = self.sb.u16_at(0x3A) & !1;
+            self.sb.put_u16(0x3A, state);
         }
-        self.write_sb_direct()
+        self.write_sb_direct()?;
+        self.unclosed = Some(mount_id(&self.sb));
+        Ok(())
     }
 
-    /// Finishes deletions that a crash interrupted.
+    /// Finishes deletions that a crash interrupted. The list of them can be long, so what is done
+    /// is committed along the way, and each commit leaves a list of what remains.
     fn process_orphans(&mut self) -> Result<()> {
         let mut ino = self.sb.u32_at(0xE8);
-        let mut steps = 0;
+        let mut seen = HashSet::new();
+        let mut deleted = 0u64;
         while ino != 0 {
-            steps += 1;
-            if steps > self.g.inodes {
+            if !seen.insert(ino) {
                 return corrupt("orphan list has a cycle");
             }
             let mut raw = self.inode(ino)?;
             let next = raw.u32_at(0x14);
             raw.put_u32(0x14, 0);
             if raw.links() == 0 {
-                self.notes.push(format!("finished deleting orphaned inode {ino}"));
+                deleted += 1;
                 self.drop_inode(ino, &mut raw)?;
-            } else if raw.flags() & F_INLINE == 0 {
+            } else {
+                // Linux may have persisted i_size before removing the old mappings.
                 let size = raw.size();
-                self.truncate_to(ino, &mut raw, size)?;
+                self.release_past_eof(ino, &mut raw, size)?;
                 self.put_inode(ino, &mut raw)?;
             }
+            self.sb.put_u32(0xE8, next);
+            self.make_room()?;
             ino = next;
         }
-        if self.sb.u32_at(0xE8) != 0 {
-            self.sb.put_u32(0xE8, 0);
-            self.commit()?;
+        if deleted > 0 {
+            let files = if deleted == 1 { "a file that was" } else { &format!("{deleted} files that were") };
+            self.notes.push(format!("Finished deleting {files} still in use when the volume was last written"));
         }
-        Ok(())
+        if seen.is_empty() { Ok(()) } else { self.commit() }
     }
 
     /// Commits the running transaction.
     pub fn commit(&mut self) -> Result<()> {
+        if let Some(reason) = &self.failure {
+            return Err(FsError::Corrupt(reason.clone()));
+        }
         if self.read_only {
             return Ok(());
         }
@@ -450,7 +532,9 @@ impl Fs {
         if let Err(e) = &r {
             // The disk is in an unknown state: refuse further writes rather than guess.
             self.read_only = true;
-            self.ro_reasons.push(format!("A write failed, so the volume switched to read-only: {e}"));
+            let reason = format!("A write failed. Changes may have been lost. Remount required. {e}");
+            self.ro_reasons.push(reason.clone());
+            self.failure = Some(reason);
         }
         r
     }
@@ -489,13 +573,16 @@ impl Fs {
         }
     }
 
+    /// How many blocks a transaction may have: what the journal can hold, and never more than
+    /// should be in memory at once.
     fn commit_budget(&self) -> usize {
-        self.journal.as_ref().map_or(usize::MAX, |j| j.capacity() * 3 / 4)
+        let journal = self.journal.as_ref().map_or(usize::MAX, |j| j.capacity() * 3 / 4);
+        journal.min(MAX_TRANSACTION / self.g.bs)
     }
 
-    /// Commits early when the transaction is approaching what the journal can hold.
+    /// Commits early when the transaction is getting large.
     pub fn make_room(&mut self) -> Result<()> {
-        if self.dirty.len() > self.commit_budget() / 2 {
+        if self.dirty.len() > self.commit_budget() / 2 || self.pending_free.len() > MANY_PENDING {
             self.commit()?;
         }
         Ok(())
@@ -503,16 +590,22 @@ impl Fs {
 
     /// Clean shutdown: commit, then record that nothing needs recovery.
     pub fn clean_unmount(&mut self) -> Result<()> {
+        self.commit()?;
         if self.read_only {
             return Ok(());
         }
-        self.commit()?;
         let v = self.sb.u32_at(0x60) & !IN_RECOVER;
         self.sb.put_u32(0x60, v);
         let state = self.sb.u16_at(0x3A) | 1;
         self.sb.put_u16(0x3A, state);
-        self.write_sb_direct()?;
         self.read_only = true;
+        if let Err(e) = self.write_sb_direct() {
+            let reason = format!("Failed to mark the filesystem clean. Check before remounting. {e}");
+            self.ro_reasons.push(reason.clone());
+            self.failure = Some(reason);
+            return Err(e);
+        }
+        self.unclosed = None;
         Ok(())
     }
 
@@ -531,6 +624,7 @@ impl Fs {
             ro_reasons: self.ro_reasons.clone(),
             notes: self.notes.clone(),
             features: self.features.clone(),
+            unclosed: self.unclosed.clone(),
         }
     }
 }

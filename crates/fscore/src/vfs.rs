@@ -1,4 +1,4 @@
-//! The contract between filesystem engines and their hosts (WinFsp, CLI, browser, tests).
+//! The contract between filesystem engines and their hosts (Windows, CLI, browser, tests).
 use std::fmt;
 
 pub type Result<T> = std::result::Result<T, FsError>;
@@ -182,6 +182,10 @@ pub struct VolumeInfo {
     /// Non-fatal observations (unclean state, journal recovered in memory, ...).
     pub notes: Vec<String>,
     pub features: Vec<String>,
+    /// The mount that wrote here last and never said that it was done, if there is one: it crashed,
+    /// or it is still there. Mounting it again to write gives this another value. Btrfs doesn't
+    /// keep track of it.
+    pub unclosed: Option<String>,
 }
 
 /// Mount-time policy.
@@ -205,8 +209,19 @@ pub struct Subvolume {
 #[derive(Clone, Debug, Default)]
 pub struct CheckReport {
     pub scanned_bytes: u64,
+    pub error_count: u64,
     pub errors: Vec<String>,
     pub repaired: u64,
+}
+
+impl CheckReport {
+    /// Keep detailed examples bounded even when a whole device is missing.
+    pub fn record_error(&mut self, message: String) {
+        self.error_count += 1;
+        if self.errors.len() < 64 {
+            self.errors.push(message);
+        }
+    }
 }
 
 pub trait Filesystem: Send + Sync {
@@ -231,6 +246,11 @@ pub trait Filesystem: Send + Sync {
     /// Moves an entry; an existing target is replaced only if `replace` is set.
     fn rename(&self, from: Ino, name: &[u8], to: Ino, new_name: &[u8], replace: bool) -> Result<()>;
     fn write(&self, ino: Ino, off: u64, data: &[u8]) -> Result<usize>;
+    /// Reject insufficient allocation space before writing a prefix. This is
+    /// not a guarantee against media failure or power loss during data I/O.
+    fn write_full(&self, _ino: Ino, _off: u64, _data: &[u8]) -> Result<()> {
+        Err(FsError::Unsupported("full writes unavailable".into()))
+    }
     fn set_attr(&self, ino: Ino, attr: &SetAttr) -> Result<Stat>;
     /// Makes everything so far durable.
     fn sync(&self) -> Result<()>;
@@ -263,4 +283,41 @@ pub fn resolve(fs: &dyn Filesystem, path: &str) -> Result<Ino> {
         cur = fs.lookup(cur, part.as_bytes())?;
     }
     Ok(cur)
+}
+
+/// A verification pass holds a consistent read view, including during mirror repair.
+/// Yield at a safe boundary if an operation needs exclusive access to the engine.
+#[derive(Default)]
+pub struct ScrubGate(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicBool);
+
+impl ScrubGate {
+    pub fn write<'a, T>(&self, lock: &'a std::sync::RwLock<T>) -> Result<std::sync::RwLockWriteGuard<'a, T>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.fetch_add(1, Relaxed);
+        let result = lock.write();
+        self.0.fetch_sub(1, Relaxed);
+        result.map_err(|_| FsError::Corrupt("engine stopped after an internal error".into()))
+    }
+
+    /// The volume is being unmounted. No verification begins from now on, because it would keep
+    /// the volume, and an encrypted one's key, for as long as it runs.
+    pub fn close(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a verification may begin. Ask once it has the lock that it needs.
+    pub fn begin(&self) -> Result<()> {
+        match self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(FsError::Invalid("the volume has been unmounted")),
+            false => Ok(()),
+        }
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            Ok(())
+        } else {
+            Err(FsError::Invalid("verification interrupted by a pending operation, retry when idle"))
+        }
+    }
 }

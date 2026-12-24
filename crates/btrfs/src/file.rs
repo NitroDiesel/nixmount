@@ -125,9 +125,12 @@ impl Fs {
         let ss = self.sectorsize;
         for (i, part) in buf.chunks_mut(VERIFY_SPAN).enumerate() {
             let at = logical + (i * VERIFY_SPAN) as u64;
+            if !part.len().is_multiple_of(ss) {
+                return bad("unaligned checksummed data");
+            }
             let sums = self.csums_for(at, part.len())?;
             let check = |b: &[u8]| {
-                b.chunks(ss).zip(&sums).all(|(s, c)| c.as_ref().is_none_or(|c| self.csum_matches(s, c)))
+                b.chunks(ss).zip(&sums).all(|(s, c)| c.as_ref().is_some_and(|c| self.csum_matches(s, c)))
             };
             self.read_verified(at, part, &check)?;
         }
@@ -301,6 +304,33 @@ impl Fs {
         if self.has_no_holes() || start >= end {
             return Ok(());
         }
+        // KEEP_SIZE preallocation may already cover parts of the gap beyond EOF.
+        let root = self.tree(ino.tree)?;
+        let key = Key::new(ino.id, K_EXTENT_DATA, start);
+        let first = self.find_le(root, key)?.map(|(k, _)| k)
+            .filter(|k| k.obj == ino.id && k.ty == K_EXTENT_DATA).unwrap_or(key);
+        let mut cursor = start;
+        let mut gaps = Vec::new();
+        self.scan(root, first, &mut |k, d| {
+            if k.obj != ino.id || k.ty != K_EXTENT_DATA || k.off >= end {
+                return Ok(false);
+            }
+            if cursor < k.off {
+                gaps.push((cursor, k.off));
+            }
+            cursor = cursor.max(k.off.saturating_add(FileExtent::parse(d)?.num_bytes));
+            Ok(cursor < end)
+        })?;
+        if cursor < end {
+            gaps.push((cursor, end));
+        }
+        for (lo, hi) in gaps {
+            self.add_hole(ino, lo, hi)?;
+        }
+        Ok(())
+    }
+
+    fn add_hole(&mut self, ino: Ino, start: u64, end: u64) -> Result<()> {
         let e = FileExtent {
             generation: self.txn.gen,
             ram_bytes: end - start,

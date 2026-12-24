@@ -17,6 +17,7 @@ pub struct Group {
 
 #[derive(Default)]
 pub struct Allocator {
+    pub committed_sb: Vec<u8>,
     pub groups: BTreeMap<u64, Group>,
     /// Extent tree of the last commit, which free-space scans read.
     pub committed_extents: Option<Root>,
@@ -83,6 +84,7 @@ impl Fs {
             self.alloc.groups.insert(start, Group { start, len, ty, used: item.u64_at(0), free: None });
         }
         self.alloc.committed_extents = Some(self.tree(EXTENT_TREE)?);
+        self.alloc.committed_sb.clone_from(&self.sb);
         self.txn.gen = self.sb.u64_at(0x48) + 1;
         Ok(())
     }
@@ -167,6 +169,7 @@ impl Fs {
             }
         }
         let Some((a, n)) = best else { return Ok(None) };
+        self.txn.modified = true;
         remove_range(free, a, n);
         self.alloc.allocated.push((a, n));
         Ok(Some((a, n)))
@@ -214,9 +217,19 @@ impl Fs {
         Ok(total)
     }
 
-    /// Guarantees room for an operation before it changes anything, creating chunks
-    /// while that is still safe. Failing here leaves the transaction untouched.
+    /// Retry once after committing delayed frees. Only a clean capacity
+    /// refusal is retryable. A partially installed chunk must never commit.
     pub fn ensure_space(&mut self, data: u64) -> Result<()> {
+        match self.reserve(data) {
+            Err(FsError::NoSpace) if !self.read_only && self.has_changes() => {
+                self.commit()?;
+                self.reserve(data)
+            }
+            result => result,
+        }
+    }
+
+    fn reserve(&mut self, data: u64) -> Result<()> {
         let node = self.nodesize as u64;
         let margin = (256 + 3 * self.txn.nodes.len() as u64) * node;
         while self.free_of(T_SYSTEM)? < 32 * node {
@@ -435,7 +448,15 @@ impl Fs {
 
     /// Creates a chunk in the same profile as existing ones of its type. Returns false
     /// when the devices have no room left.
-    pub fn alloc_chunk(&mut self, ty: u64) -> Result<bool> {
+    fn alloc_chunk(&mut self, ty: u64) -> Result<bool> {
+        let result = self.create_chunk(ty);
+        if let Err(e) = &result {
+            self.abort(e);
+        }
+        result
+    }
+
+    fn create_chunk(&mut self, ty: u64) -> Result<bool> {
         let Some(sample) = self.chunks.values().find(|c| c.ty & ty != 0) else {
             return bad("no chunk of this type to copy a profile from");
         };
@@ -532,7 +553,7 @@ impl Fs {
         if ty == T_SYSTEM {
             self.append_sys_chunk(key, &item)?;
         }
-        let chunk_uuid = self.chunk_tree_uuid();
+        let chunk_uuid = self.chunk_tree_uuid()?;
         for (devid, phys) in &stripes {
             let mut e = vec![0u8; 48];
             e.put_u64(0, CHUNK_TREE);
