@@ -321,7 +321,7 @@ fn volume_on(write: bool, disk: impl FnOnce(Arc<dyn fscore::BlockDev>) -> Arc<dy
     flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut img).unwrap();
     let fs = ext4::Ext4::open(disk(Arc::new(fscore::MemDev::new(img))), fscore::MountOpts { write, cache_bytes: 0 }).unwrap();
     let fs: Arc<dyn fscore::Filesystem> = Arc::new(fs);
-    Volume { session: Session::new(fs, NonZeroU64::MIN, write), label: "Daten ü".into(), kind: "ext4".into(), serial: 7 }
+    Volume { session: Session::new(fs, NonZeroU64::MIN, write), label: "Daten Ã¼".into(), kind: "ext4".into(), serial: 7 }
 }
 
 /// A server for this program's own user and logon session, with one volume.
@@ -887,7 +887,19 @@ fn queued_writes_leave_room_for_other_drives_on_the_same_connection() {
     for _ in 0..9 {
         assert!(c.post(9, &write));
     }
+    // An active write holds an answer slot. Use up the rest before the refusal.
+    let answers = &s.door.budgets.answers;
+    let mut held = answers.part();
+    let end = Instant::now() + Duration::from_secs(5);
+    while answers.left() == 32 << 20 && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert!(answers.left() < 32 << 20);
+    while !held.hold(answers.left()) {
+        std::thread::yield_now();
+    }
     let last = c.ask(9, &writing(f, 0, &vec![4; 1 << 20]));
+    drop(held);
     assert_eq!(last.status, INSUFFICIENT_RESOURCES);
     assert_ne!(last.flags & wire::SIGNED, 0);
     assert!(share.requests.left() < data.len());

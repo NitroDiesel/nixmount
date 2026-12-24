@@ -186,7 +186,8 @@ needs a port, which every program on the PC can reach, so these are the rules fo
   - 32 MiB for requests, and 32 MiB for answers until Windows has taken them. One drive gets 10 MiB of
     each and 8 threads in each connection. The first request in a group decides which drive it counts
     against. If the group won't fit in that drive's request limit, the service refuses the whole group
-    so other drives on the connection can still work.
+    so other drives on the connection can still work. Each connection can send one such reply
+    of up to 16 fixed-size errors outside the answer limit.
   - 48 requests or answers beyond that, of about 1 MiB at most. They let a connection that has nothing under way
     go on without waiting for others. Those of a connection that has ended count for as long as a disk keeps
     them, so connecting again and again doesn't get anybody more. Requests that are sent together get

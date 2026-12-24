@@ -611,20 +611,23 @@ impl Conn {
     /// Answers a frame. An error ends the connection.
     fn serve(self: &Arc<Self>, job: Job, out: &mut Vec<u8>, refuse: bool) -> Result<(), Malformed> {
         let Job { mut frame, parts, share, _pass, _drive_room } = job;
-        let (drive, cost) = if refuse {
-            (None, parts.len() * EXTRA)
+        // The reader can have only one refusal in flight, at most MAX_CHAIN
+        // fixed-size errors. Waiting for the answer gate here would block CANCEL.
+        let _answer = if refuse {
+            None
         } else {
-            (share.as_ref().map(|s| &s.answers), cost(&parts))
+            let drive = share.as_ref().map(|s| &s.answers);
+            let cost = cost(&parts);
+            if out.capacity() > cost.max(MAX_SPARE) {
+                *out = vec![];
+            }
+            let pass = self.answers.try_enter(cost, drive).or_else(|| {
+                *out = vec![];
+                self.answers.enter(cost, drive, || self.gone())
+            });
+            let Some(pass) = pass else { return Ok(()) };
+            Some(pass)
         };
-        // What is left from the last answer isn't counted while this one waits.
-        if out.capacity() > cost.max(MAX_SPARE) {
-            *out = vec![];
-        }
-        let pass = self.answers.try_enter(cost, drive).or_else(|| {
-            *out = vec![];
-            self.answers.enter(cost, drive, || self.gone())
-        });
-        let Some(_pass) = pass else { return Ok(()) };
         let mut chain = Chain::default();
         let mut waiting = vec![];
         let mut answers: Vec<(usize, Option<Arc<Login>>)> = vec![];
