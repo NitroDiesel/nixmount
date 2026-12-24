@@ -38,7 +38,10 @@ support needs a network adapter that is turned on, connected or not.
 
 A few things are different from a disk in this PC:
 
-- There is no Recycle Bin. What you delete is gone.
+- There is no Recycle Bin. What you delete is gone. If a program still has a file open that another one
+  deletes, it can go on using it. Until it closes the file, Windows may refuse to make a new one with the
+  same name. Should the disk be unplugged before that, the deleted file is still there afterwards,
+  perhaps with a name like `.nixmount-deleted-5`.
 - Programs with administrator rights have the letter if an administrator mounted the drive with
   those rights. If you mount an image without them, only your ordinary programs have it.
 - Another sign-in doesn't have it, such as somebody else's, a scheduled task that runs without

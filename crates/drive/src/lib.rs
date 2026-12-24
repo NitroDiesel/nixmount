@@ -40,6 +40,10 @@ const SEPARATOR: u16 = b'\\' as u16;
 const READ_ONLY_ATTRIBUTE: u32 = 1;
 const WRITE_BITS: u32 = 0o222;
 
+/// In a disposition, which only [`direct`] can ask for: the name seems gone as soon as this handle
+/// is closed, and not only with the last one.
+const EARLY: u64 = 4;
+
 /// A name in a directory.
 type Link = (Ino, Vec<u8>);
 
@@ -117,6 +121,25 @@ fn sharing(rights: u32) -> u8 {
         | u8::from(rights & DELETE != 0) << 2
 }
 
+/// A name that goes with the last live handle opened by it.
+struct Deletion {
+    ino: Ino,
+    /// Handles that want it to seem gone as soon as one of them is closed.
+    early: Vec<u64>,
+    /// And now it does. Whoever still has the file open can go on using it.
+    hidden: bool,
+}
+
+impl Deletion {
+    fn of(ino: Ino) -> Self {
+        Self {
+            ino,
+            early: vec![],
+            hidden: false,
+        }
+    }
+}
+
 struct State {
     handles: HashMap<u64, Open>,
     /// How long their paths are together.
@@ -125,9 +148,7 @@ struct State {
     room: Part,
     /// Live handles of each inode.
     live: HashMap<Ino, Vec<u64>>,
-    /// Links to remove with the last live handle opened by each, and the inode
-    /// they name.
-    pending: HashMap<Link, Ino>,
+    pending: HashMap<Link, Deletion>,
     /// Node of each inode with handles, live or not, and their number. A new
     /// file that reuses the number of a deleted one gets another node.
     nodes: HashMap<Ino, (u64, usize)>,
@@ -142,6 +163,12 @@ impl State {
     /// Gives back what the paths don't need.
     fn settle(&mut self) {
         self.room.hold(self.paths * PATH);
+    }
+
+    /// Whether this name on the disk is one that nobody may find any more.
+    fn hides(&self, dir: Ino, name: &[u8]) -> bool {
+        !self.pending.is_empty()
+            && self.pending.get(&(dir, name.to_vec())).is_some_and(|d| d.hidden)
     }
 
     fn get(&self, handle: u64) -> Result<(&Open, Ino)> {
@@ -489,7 +516,7 @@ impl Session {
             Op::Flush => self.sync().map(|()| (0, 0)),
             Op::List => {
                 let args = ListArgs::unpack(r.offset).ok_or(Fail::Status(Status::Invalid))?;
-                self.list(open, ino, &args, r.data, out).map(|n| (0, n))
+                self.list(state, open, ino, &args, r.data, out).map(|n| (0, n))
             }
             Op::Info => {
                 let mut info = self.info(ino)?;
@@ -595,7 +622,7 @@ impl Session {
     }
 
     fn directory(&self, state: &State, ino: Ino) -> Result<()> {
-        if state.pending.values().any(|&i| i == ino) {
+        if state.pending.values().any(|d| d.ino == ino) {
             return refuse(Status::Pending);
         }
         match self.fs.stat(ino)?.kind {
@@ -606,16 +633,18 @@ impl Session {
 
     /// The stored name and inode behind a Windows name: the exact match, else
     /// the only one that differs in case. More than one is never guessed.
-    fn resolve(&self, dir: Ino, name: &[u16]) -> Result<Option<(Vec<u8>, Ino)>> {
+    fn resolve(&self, state: &State, dir: Ino, name: &[u16]) -> Result<Option<(Vec<u8>, Ino)>> {
         let Some(exact) = names::from_windows(name) else {
             return refuse(Status::BadName);
         };
         match self.fs.lookup(dir, &exact) {
+            Ok(_) if state.hides(dir, &exact) => {}
             Ok(ino) => return Ok(Some((exact, ino))),
             Err(FsError::NotFound | FsError::NameTooLong) => {}
             Err(e) => return Err(e.into()),
         }
-        let found = lock(&self.folded).find(&*self.fs, dir, name)?;
+        let hidden = |name: &[u8]| state.hides(dir, name);
+        let found = lock(&self.folded).find(&*self.fs, dir, name, &hidden)?;
         match &found[..] {
             [] => Ok(None),
             [one] => Ok(Some((one.clone(), self.fs.lookup(dir, one)?))),
@@ -666,7 +695,7 @@ impl Session {
                 Err(Fail::Status(Status::NotDir)) => return refuse(Status::NoPath),
                 other => other?,
             }
-            let found = self.resolve(dir, part)?;
+            let found = self.resolve(state, dir, part)?;
             if last && args.flags & TARGET_PARENT != 0 {
                 let result = if found.is_some() {
                     EXISTS
@@ -697,7 +726,7 @@ impl Session {
             if trailing && !wants_dir {
                 return refuse(Status::NotDir);
             }
-            let ino = self.create(parent, &name, wants_dir, args.attributes)?;
+            let ino = self.create(state, parent, &name, wants_dir, args.attributes)?;
             return self.publish(state, ino, parent, name, full, args, CREATED);
         };
         let info = self.info(ino)?;
@@ -729,7 +758,15 @@ impl Session {
         self.publish(state, ino, parent, name, full, args, OPENED)
     }
 
-    fn create(&self, dir: Ino, name: &[u8], is_dir: bool, attributes: u16) -> Result<Ino> {
+    fn create(
+        &self,
+        state: &mut State,
+        dir: Ino,
+        name: &[u8],
+        is_dir: bool,
+        attributes: u16,
+    ) -> Result<Ino> {
+        self.vacate(state, dir, name)?;
         let owner = self.fs.stat(dir)?;
         let (node, mut mode) = if is_dir {
             (NewNode::Dir, 0o700)
@@ -807,33 +844,78 @@ impl Session {
         Ok((f, ino))
     }
 
+    /// Makes a name on the disk free that nobody can find any more.
+    fn vacate(&self, state: &mut State, dir: Ino, name: &[u8]) -> Result<()> {
+        if !state.hides(dir, name) {
+            return Ok(());
+        }
+        self.aside(state, &(dir, name.to_vec()), dir)
+    }
+
+    /// Gives a file that is gone for everybody but whoever has it open another name in `to`. After
+    /// a power cut it is still there.
+    fn aside(&self, state: &mut State, link: &Link, to: Ino) -> Result<()> {
+        let name = loop {
+            let n = self.last_id.fetch_add(1, SeqCst);
+            let name = format!(".nixmount-deleted-{n}").into_bytes();
+            match self.fs.lookup(to, &name) {
+                Ok(_) => {}
+                Err(FsError::NotFound) => break name,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        self.changed();
+        self.fs.rename(link.0, &link.1, to, &name, false)?;
+        lock(&self.folded).removed(link.0, &link.1);
+        let Some(deletion) = state.pending.remove(link) else {
+            return Ok(());
+        };
+        let same = |f: &&mut Open| f.parent == link.0 && f.name == link.1;
+        for f in state.handles.values_mut().filter(same) {
+            f.parent = to;
+            f.name = name.clone();
+        }
+        state.pending.insert((to, name), deletion);
+        Ok(())
+    }
+
+    /// Nothing, delete with the last handle, also if it is read-only, and [`EARLY`].
     fn disposition(&self, state: &mut State, r: &Request<'_>) -> Result<()> {
+        let link = state.get(r.handle)?.0.link();
+        let hidden = state.hides(link.0, &link.1);
         if r.offset == 0 {
-            let link = state.get(r.handle)?.0.link();
+            if hidden {
+                return refuse(Status::Missing);
+            }
             state.pending.remove(&link);
             return Ok(());
         }
-        let (f, ino) = self.link(state, r.handle)?;
+        if hidden {
+            return Ok(());
+        }
+        let (_, ino) = self.link(state, r.handle)?;
         if r.offset & 2 == 0 && self.info(ino)?.read_only {
             return refuse(Status::Denied);
         }
         if self.fs.stat(ino)?.kind == FileKind::Dir {
             let mut empty = true;
-            self.fs.read_dir(ino, 0, &mut |_, _| {
-                empty = false;
-                false
+            self.fs.read_dir(ino, 0, &mut |_, e| {
+                empty = state.hides(ino, &e.name);
+                empty
             })?;
             if !empty {
                 return refuse(Status::NotEmpty);
             }
         }
-        let link = f.link();
-        state.pending.insert(link, ino);
+        let deletion = state.pending.entry(link).or_insert(Deletion::of(ino));
+        if r.offset & EARLY != 0 && !deletion.early.contains(&r.handle) {
+            deletion.early.push(r.handle);
+        }
         Ok(())
     }
 
-    /// The last live handle opened by a link completes its pending delete. The
-    /// handle stops counting for sharing even if that fails.
+    /// The last live handle opened by a link completes its pending delete, and one that asked for
+    /// it early hides the name until then. The handle stops counting for sharing even if that fails.
     fn cleanup(&self, state: &mut State, handle: u64) -> Result<()> {
         let Some(f) = state.handles.get_mut(&handle).filter(|_| handle != ROOT) else {
             return refuse(Status::Invalid);
@@ -844,13 +926,18 @@ impl Session {
         let Some(ino) = f.ino else { return Ok(()) };
         let link = f.link();
         if f.delete_on_close {
-            state.pending.insert(link.clone(), ino);
+            state.pending.entry(link.clone()).or_insert(Deletion::of(ino));
         }
         if let Some(live) = state.live.get_mut(&ino) {
             live.retain(|&h| h != handle);
             let handles = &state.handles;
             let same = |h: &u64| handles.get(h).is_some_and(|o| o.link() == link);
             if live.iter().any(same) {
+                let deletion = state.pending.get_mut(&link);
+                if let Some(d) = deletion.filter(|d| d.early.contains(&handle)) {
+                    d.hidden = true;
+                    lock(&self.folded).removed(link.0, &link.1);
+                }
                 return Ok(());
             }
             if live.is_empty() {
@@ -870,6 +957,11 @@ impl Session {
         let st = self.fs.stat(ino)?;
         self.changed();
         if st.kind == FileKind::Dir {
+            // It may have files that seem gone already.
+            let left: Vec<Link> = state.pending.keys().filter(|l| l.0 == ino).cloned().collect();
+            for link in left {
+                self.aside(state, &link, parent)?;
+            }
             self.fs.rmdir(parent, &name)?;
             lock(&self.folded).forget(ino);
         } else {
@@ -910,14 +1002,16 @@ impl Session {
             && state
                 .handles
                 .values()
-                .any(|o| o.live && o.path.starts_with(&below))
+                .any(|o| {
+                    o.live && o.path.starts_with(&below) && !state.hides(o.parent, &o.name)
+                })
         {
             return refuse(Status::Sharing);
         }
         // The destination check and the engine rename share one exclusive
         // section. The target is never unlinked in a separate operation.
         let mut replace = false;
-        if let Some((name, target)) = self.resolve(to, &wanted)? {
+        if let Some((name, target)) = self.resolve(state, to, &wanted)? {
             if to == from && name == old {
                 if new == old {
                     return Ok(());
@@ -949,6 +1043,7 @@ impl Session {
                 replace = true;
             }
         }
+        self.vacate(state, to, &new)?;
         path.push(SEPARATOR);
         path.extend(names::to_windows(&new));
         let same = |f: &Open| f.ino == Some(ino) && f.parent == from && f.name == old;

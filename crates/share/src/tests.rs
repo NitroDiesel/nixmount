@@ -839,6 +839,81 @@ fn closing_says_nothing_about_a_file_that_it_deletes() {
     assert_eq!(close(0x1000), (0, false));
 }
 
+/// As DeleteFile does it. Somebody else still has the file open, and goes on with it.
+#[test]
+fn a_deleted_name_is_gone_though_somebody_has_the_file_open() {
+    let (s, share) = server(true);
+    let (mut c, mut watcher) = (client(&s), client(&s));
+    let folder = watcher.ask(5, &opening("", 1, 7, 1, 0)).file();
+    assert_eq!(watcher.ask(15, &watching(folder)).status, PENDING);
+    let deleting = |f: &[u8; 16], class: u8, flags: u32| [&[33, 0, 1, class, 4, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0][..], f, &flags.to_le_bytes()].concat();
+    for (class, flags, gone) in [(64, 1, false), (13, 1, true), (64, 3, true), (64, 0x13, true)] {
+        let mut other = client(&s);
+        let held = other.ask(5, &opening("temp", ALL, 7, 3, 0)).file();
+        assert_eq!(other.write(held, 0, b"still here"), SUCCESS);
+        let f = c.ask(5, &opening("temp", 0x1_0000, 7, 1, 0)).file();
+        assert_eq!(c.ask(17, &deleting(&f, class, flags)).status, SUCCESS);
+        let a = c.ask(6, &[&[24, 0, 1, 0, 0, 0, 0, 0][..], &f].concat());
+        assert_eq!((a.status, a.body()[2]), (SUCCESS, 0), "it says nothing about the file");
+        let wanted = if gone { OBJECT_NAME_NOT_FOUND } else { DELETE_PENDING };
+        assert_eq!(c.ask(5, &opening("temp", 1, 7, 1, 0)).status, wanted);
+        if gone {
+            let new = c.ask(5, &opening("temp", ALL, 7, 2, 0)).file();
+            assert_eq!(c.write(new, 0, b"new"), SUCCESS);
+            assert_eq!(c.ask(17, &deleting(&new, 13, 1)).status, SUCCESS);
+            assert_eq!(c.close(new), SUCCESS);
+        }
+        assert_eq!(other.read(held, 0, 100).body()[16..], b"still here"[..]);
+        assert_eq!(other.close(held), SUCCESS);
+        assert_eq!(c.ask(5, &opening("temp", 1, 7, 1, 0)).status, OBJECT_NAME_NOT_FOUND);
+    }
+    assert_eq!(share.handles(), 1);
+    // Each name came and went once, as far as anybody could tell.
+    c.ask(5, &opening("end", ALL, 7, 2, 0)).file();
+    let mut seen = vec![];
+    let mut a = watcher.answer().unwrap();
+    while !seen.contains(&(notify::ADDED, "end".into())) {
+        assert_eq!(a.status, SUCCESS);
+        let mut b = &a.body()[8..];
+        loop {
+            let number = |at| wire::u32_at(b, at).unwrap();
+            let name: Vec<u16> = b[12..12 + number(8) as usize].as_chunks().0.iter().map(|u| u16::from_le_bytes(*u)).collect();
+            seen.push((number(4), String::from_utf16(&name).unwrap()));
+            match number(0) {
+                0 => break,
+                next => b = &b[next as usize..],
+            }
+        }
+        a = watcher.ask(15, &watching(folder));
+    }
+    seen.retain(|(what, name)| *what != notify::MODIFIED && name == "temp");
+    let wanted: Vec<_> = (0..14).map(|i| (if i % 2 == 0 { notify::ADDED } else { notify::REMOVED }, "temp".to_string())).collect();
+    assert_eq!(seen, wanted);
+}
+
+#[test]
+fn a_folder_that_somebody_watches_can_be_deleted() {
+    let (s, share) = server(true);
+    let (mut c, mut watcher) = (client(&s), client(&s));
+    let made = c.ask(5, &opening("folder", ALL, 7, 2, 1)).file();
+    assert_eq!(c.close(made), SUCCESS);
+    let [above, folder] = ["", "folder"].map(|name| watcher.ask(5, &opening(name, 1, 7, 1, 1)).file());
+    assert_eq!(watcher.ask(15, &watching(folder)).status, PENDING);
+    let f = c.ask(5, &opening("folder", 0x1_0000, 7, 1, 1)).file();
+    assert_eq!(c.ask(17, &[&[33, 0, 1, 13, 1, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0][..], &f, &[1]].concat()).status, SUCCESS);
+    assert_eq!(watcher.answer().unwrap().status, DELETE_PENDING);
+    // Asking again doesn't help, and other folders don't matter.
+    assert_eq!(watcher.ask(15, &watching(folder)).status, PENDING);
+    assert_eq!(watcher.answer().unwrap().status, DELETE_PENDING);
+    assert_eq!(watcher.ask(15, &watching(above)).status, PENDING);
+    assert_eq!(c.close(f), SUCCESS);
+    assert_eq!(c.ask(5, &opening("folder", 1, 7, 1, 1)).status, OBJECT_NAME_NOT_FOUND);
+    assert_eq!(watcher.answer().unwrap().status, SUCCESS, "it went");
+    assert_eq!(watcher.close(folder), SUCCESS);
+    assert_eq!(watcher.close(above), SUCCESS);
+    assert_eq!(share.handles(), 0);
+}
+
 /// Waits for the server to end this connection without another word.
 fn hung_up(mut c: Client) -> bool {
     matches!(c.s.read(&mut [0]), Ok(0) | Err(_))

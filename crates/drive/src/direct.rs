@@ -169,14 +169,15 @@ impl Direct<'_> {
         if reset {
             *lock(&open.scan) = list::Scan::default();
         }
-        self.0.list(open, ino, &args, pattern, out).map_err(|e| e.status())
+        self.0.list(&state, open, ino, &args, pattern, out).map_err(|e| e.status())
     }
 
     /// Marks the name this handle was opened by for removal with its last handle, or unmarks it.
-    /// `anyway` includes read-only files.
-    pub fn delete(&self, handle: u64, delete: bool, anyway: bool) -> Answer<()> {
-        let how = u64::from(delete) | u64::from(delete && anyway) << 1;
-        self.call(Op::Disposition, handle, how, &[], &mut []).map(drop)
+    /// `anyway` includes read-only files. With `early` nobody finds the name once this handle is
+    /// closed, while other handles can go on using the file.
+    pub fn delete(&self, handle: u64, delete: bool, anyway: bool, early: bool) -> Answer<()> {
+        let how = 1 | u64::from(anyway) << 1 | if early { EARLY } else { 0 };
+        self.call(Op::Disposition, handle, if delete { how } else { 0 }, &[], &mut []).map(drop)
     }
 
     /// `to` is a full path below the volume root.
@@ -197,7 +198,7 @@ impl Direct<'_> {
         })
     }
 
-    /// Ends the handle. If that removed its name, returns the path that is gone.
+    /// Ends the handle. If that removed or hid its name, returns the path that is gone.
     pub fn close(&self, handle: u64) -> Answer<Option<Vec<u16>>> {
         if handle == ROOT {
             return Err(Status::Invalid);
@@ -205,11 +206,14 @@ impl Direct<'_> {
         self.alone(false, |state| {
             let open = state.handles.get(&handle).ok_or(Fail::Status(Status::Invalid))?;
             let (link, path) = (open.link(), open.path.clone());
-            let marked = open.delete_on_close || state.pending.contains_key(&link);
+            let known = state.pending.get(&link);
+            let marked = open.delete_on_close || known.is_some();
+            let before = known.is_some_and(|d| d.hidden);
             let result = self.0.cleanup(state, handle);
             self.forget(state, handle);
             result?;
-            Ok((marked && !state.pending.contains_key(&link)).then_some(path))
+            let gone = state.pending.get(&link).is_none_or(|d| d.hidden);
+            Ok((marked && gone && !before).then_some(path))
         })
     }
 

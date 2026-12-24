@@ -205,6 +205,14 @@ impl Watches {
         }
     }
 
+    /// Answers everybody who waits for news of this folder, which is about to go.
+    pub fn deleting(&self, folder: &[u16]) {
+        let these: Vec<_> = lock(&self.all).iter().filter(|w| lock(&w.state).folder == folder).cloned().collect();
+        for w in these {
+            w.end(DELETE_PENDING);
+        }
+    }
+
     /// The volume goes away.
     pub fn end(&self) {
         for w in lock(&self.all).iter() {

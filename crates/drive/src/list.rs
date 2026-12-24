@@ -13,14 +13,64 @@ pub(super) struct Scan {
     done: bool,
 }
 
-/// Entries that one answer has at most, however short their names are.
-const MAX_ENTRIES: usize = 8192;
+/// Entries in the caller's buffer. They take no other memory, however many there are.
+struct Page<'a> {
+    out: &'a mut [u8],
+    name_at: usize,
+    used: usize,
+    /// Where the last entry begins.
+    last: Option<usize>,
+    single: bool,
+    /// One didn't fit.
+    full: bool,
+}
 
-struct Entry {
-    name: Vec<u16>,
-    ino: Ino,
-    /// Position after this entry: dots, cookie.
-    next: (usize, u64),
+impl Page<'_> {
+    /// Adds a name, and for [`Page::entries`] what it stands for. False if there is no room.
+    fn add(&mut self, name: &[u16], ino: Ino) -> bool {
+        let start = self.used.next_multiple_of(8);
+        let bytes = name.len() * 2;
+        let end = start + self.name_at + bytes;
+        if end > self.out.len() || self.single && self.last.is_some() {
+            self.full = true;
+            return false;
+        }
+        self.out[self.used..end].fill(0);
+        let b = &mut self.out[start..end];
+        let length_at = if self.name_at == 12 { 8 } else { 60 };
+        b[length_at..length_at + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
+        if self.name_at > 12 {
+            b[8..16].copy_from_slice(&ino.tree.to_le_bytes());
+            b[16..24].copy_from_slice(&ino.id.to_le_bytes());
+        }
+        for (dst, unit) in b[self.name_at..].as_chunks_mut::<2>().0.iter_mut().zip(name) {
+            *dst = unit.to_le_bytes();
+        }
+        if let Some(last) = self.last {
+            self.out[last..last + 4].copy_from_slice(&((start - last) as u32).to_le_bytes());
+        }
+        (self.last, self.used) = (Some(start), end);
+        true
+    }
+
+    /// Completes each entry with what `fill` writes over the first 60 bytes.
+    fn entries(&mut self, fill: impl Fn(Ino, &mut [u8]) -> Result<()>) -> Result<()> {
+        let Some(last) = self.last.filter(|_| self.name_at > 12) else {
+            return Ok(());
+        };
+        let mut at = 0;
+        loop {
+            let b = &mut self.out[at..self.used];
+            let number = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or_default());
+            let ino = Ino { tree: number(8), id: number(16) };
+            let next = number(0) as u32 as usize;
+            fill(ino, b)?;
+            if at == last {
+                return Ok(());
+            }
+            at += next;
+        }
+    }
 }
 
 /// Offsets of the file ID and the name. Every class but the names one shares
@@ -42,6 +92,7 @@ fn layout(class: u8) -> Option<(Option<usize>, usize)> {
 impl Session {
     pub(super) fn list(
         &self,
+        state: &State,
         dir: &Open,
         ino: Ino,
         args: &ListArgs,
@@ -72,78 +123,51 @@ impl Session {
             return refuse(Status::BadName);
         }
         scan.pattern = Some(pattern.clone());
-        let limit = if args.single {
-            1
-        } else {
-            MAX_ENTRIES
+        let mut page = Page {
+            out,
+            name_at,
+            used: 0,
+            last: None,
+            single: args.single,
+            full: false,
         };
-        let (entries, more) = if names::has_wildcards(&pattern) {
-            let size = |name: &[u16]| name_at + name.len() * 2;
-            self.page(dir, ino, &scan, &names::fold(&pattern), limit, out.len(), size)?
-        } else if scan.done {
-            (vec![], false)
+        let mut at = (scan.dots, scan.cookie);
+        if scan.done {
+        } else if names::has_wildcards(&pattern) {
+            let hidden = |name: &[u8]| state.hides(ino, name);
+            self.search(dir, ino, &names::fold(&pattern), &hidden, &mut at, &mut page)?;
         } else {
-            let found = match self.resolve(ino, &pattern) {
+            let found = match self.resolve(state, ino, &pattern) {
                 Err(Fail::Status(Status::BadName)) => None,
                 other => other?,
             };
-            let found = found.filter(|(_, ino)| {
-                let kind = self.fs.stat(*ino).map(|st| st.kind);
-                !matches!(kind, Ok(kind) if !matches!(kind, FileKind::File | FileKind::Dir))
-            });
-            let entry = found.map(|(name, ino)| Entry {
-                name: names::to_windows(&name),
-                ino,
-                next: (0, 0),
-            });
-            (entry.into_iter().collect(), false)
-        };
-        let count = entries.len();
-        let mut used = 0usize;
-        let mut last = 0;
-        let mut written = 0;
-        for e in entries {
-            let start = used.next_multiple_of(8);
-            let bytes = e.name.len() * 2;
-            let end = start + name_at + bytes;
-            if end > out.len() {
-                break;
-            }
-            out[used..end].fill(0);
-            let b = &mut out[start..end];
-            if name_at == 12 {
-                b[8..12].copy_from_slice(&(bytes as u32).to_le_bytes());
-            } else {
-                let info = self.info(e.ino)?;
-                for (dst, t) in b[8..40].as_chunks_mut::<8>().0.iter_mut().zip(info.times) {
-                    *dst = t.to_le_bytes();
-                }
-                b[40..48].copy_from_slice(&info.size.to_le_bytes());
-                b[48..56].copy_from_slice(&info.allocated.to_le_bytes());
-                b[56..60].copy_from_slice(&info.attributes(self.writable).to_le_bytes());
-                b[60..64].copy_from_slice(&(bytes as u32).to_le_bytes());
-                if let Some(at) = id_at {
-                    b[at..at + 8].copy_from_slice(&info.object.to_le_bytes());
+            if let Some((name, ino)) = found {
+                let kind = self.fs.stat(ino).map(|st| st.kind);
+                if !matches!(kind, Ok(kind) if !matches!(kind, FileKind::File | FileKind::Dir)) {
+                    page.add(&names::to_windows(&name), ino);
                 }
             }
-            for (dst, unit) in b[name_at..].as_chunks_mut::<2>().0.iter_mut().zip(&e.name) {
-                *dst = unit.to_le_bytes();
-            }
-            if written > 0 {
-                out[last..last + 4].copy_from_slice(&((start - last) as u32).to_le_bytes());
-            }
-            (last, used) = (start, end);
-            written += 1;
-            (scan.dots, scan.cookie) = e.next;
         }
-        if written == count && !more {
-            scan.done = true;
-        }
-        if written > 0 {
+        page.entries(|ino, b| {
+            let info = self.info(ino)?;
+            for (dst, t) in b[8..40].as_chunks_mut::<8>().0.iter_mut().zip(info.times) {
+                *dst = t.to_le_bytes();
+            }
+            b[40..48].copy_from_slice(&info.size.to_le_bytes());
+            b[48..56].copy_from_slice(&info.allocated.to_le_bytes());
+            b[56..60].copy_from_slice(&info.attributes(self.writable).to_le_bytes());
+            if let Some(at) = id_at {
+                b[at..at + 8].copy_from_slice(&info.object.to_le_bytes());
+            }
+            Ok(())
+        })?;
+        (scan.dots, scan.cookie) = at;
+        scan.done |= !page.full;
+        if page.last.is_some() {
             scan.found = true;
-            return Ok(used);
+            return Ok(page.used);
         }
-        refuse(if count > 0 {
+        refuse(if page.full {
             Status::TooSmall
         } else if scan.found {
             Status::End
@@ -152,60 +176,41 @@ impl Session {
         })
     }
 
-    /// Up to `limit` matches from the current position, but not many more than
-    /// fit in `room`, and whether there may be more. Symbolic links and special
-    /// files stay hidden.
-    #[allow(clippy::too_many_arguments)]
-    fn page(
+    /// Adds the matches after `at`, how many dots and the engine's cookie, which it moves on.
+    /// Symbolic links and special files stay hidden.
+    fn search(
         &self,
         dir: &Open,
         ino: Ino,
-        scan: &Scan,
         pattern: &[u16],
-        limit: usize,
-        room: usize,
-        size: impl Fn(&[u16]) -> usize,
-    ) -> Result<(Vec<Entry>, bool)> {
-        let mut entries = vec![];
-        if scan.done {
-            return Ok((entries, false));
-        }
-        for (n, dots) in [".", ".."].into_iter().enumerate().skip(scan.dots) {
+        hidden: &dyn Fn(&[u8]) -> bool,
+        at: &mut (usize, u64),
+        page: &mut Page<'_>,
+    ) -> Result<()> {
+        for (n, dots) in [".", ".."].into_iter().enumerate().skip(at.0) {
             let name: Vec<_> = dots.encode_utf16().collect();
             if dir.path.is_empty() || !names::matches(pattern, &name) {
                 continue;
             }
-            if entries.len() == limit {
-                return Ok((entries, true));
+            if !page.add(&name, if n == 0 { ino } else { dir.parent }) {
+                return Ok(());
             }
-            entries.push(Entry {
-                name,
-                ino: if n == 0 { ino } else { dir.parent },
-                next: (n + 1, 0),
-            });
+            *at = (n + 1, 0);
         }
-        let mut more = false;
-        let mut used = 0;
-        self.fs.read_dir(ino, scan.cookie, &mut |cookie, e| {
-            if !matches!(e.kind, FileKind::File | FileKind::Dir) {
+        self.fs.read_dir(ino, at.1, &mut |cookie, e| {
+            if !matches!(e.kind, FileKind::File | FileKind::Dir) || hidden(&e.name) {
                 return true;
             }
             let name = names::to_windows(&e.name);
             if !names::matches(pattern, &name) {
                 return true;
             }
-            if entries.len() == limit || used > room {
-                more = true;
+            if !page.add(&name, e.ino) {
                 return false;
             }
-            used += size(&name);
-            entries.push(Entry {
-                name,
-                ino: e.ino,
-                next: (2, cookie),
-            });
+            *at = (2, cookie);
             true
         })?;
-        Ok((entries, more))
+        Ok(())
     }
 }

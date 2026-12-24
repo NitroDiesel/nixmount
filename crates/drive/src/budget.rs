@@ -29,6 +29,11 @@ pub struct Part {
 }
 
 impl Part {
+    /// The most that it could hold now.
+    pub fn most(&self) -> usize {
+        self.held + self.of.left()
+    }
+
     /// Has `n` from now on, instead of what it had. False if there isn't that much, and then it
     /// keeps what it had. Having less always works.
     pub fn hold(&mut self, n: usize) -> bool {

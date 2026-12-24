@@ -243,7 +243,7 @@ impl Handle {
         }
     }
 
-    /// Ends the handle, and says whether that deleted what it was for. Safe to call more than once:
+    /// Ends the handle, and says whether that took away the name of what it was for. Safe to call more than once:
     /// only the first call does anything.
     pub fn close(&self) -> Result<bool, u32> {
         if self.closed.swap(true, SeqCst) {
@@ -282,8 +282,8 @@ impl Handle {
             true => self.share.with(|v| Ok((v.session.direct().info(self.id).ok(), v.session.writable()))).unwrap_or_default(),
             false => (None, false),
         };
-        // Nothing about what is gone now, or the client might go on believing that it exists.
-        let info = if self.close()? { (None, false) } else { info };
+        // Nothing about what is gone now or soon, or the client might go on believing that it exists.
+        let info = if self.close()? || info.0.is_some_and(|i| i.deleting) { (None, false) } else { info };
         put(out, &[60, 0, info.0.is_some() as u8, 0, 0, 0, 0, 0]);
         match info {
             (Some(i), writable) => put(out, &network_open(&i, writable)[..52]),
@@ -427,7 +427,12 @@ impl Handle {
         let who = later()?;
         let id = who.id;
         match watch.wait(who, length) {
-            None => Ok(PENDING),
+            None => {
+                if self.share.with(|v| v.session.direct().info(self.id).map_err(status)).is_ok_and(|i| i.deleting) {
+                    self.unwatched();
+                }
+                Ok(PENDING)
+            }
             Some((status, data)) => {
                 never_mind(id);
                 if data.is_empty() {
@@ -435,6 +440,15 @@ impl Handle {
                 }
                 put(out, &data);
                 Ok(status)
+            }
+        }
+    }
+
+    /// Whoever watches a folder that is to be deleted has to let go of it. Explorer would keep it.
+    fn unwatched(&self) {
+        if self.share.watches.any() {
+            if let Ok(path) = self.share.with(|v| v.session.direct().path(self.id).map_err(status)) {
+                self.share.watches.deleting(&path);
             }
         }
     }
@@ -567,15 +581,21 @@ impl Handle {
             13 | 64 => {
                 self.may(DELETE)?;
                 let flags = if class == 13 { u32::from(*b.first().ok_or(INFO_LENGTH_MISMATCH)? != 0) } else { wire::u32_at(b, 0).map_err(short)? };
-                // Delete, POSIX semantics, image check, ignore read-only. The name of an open
-                // file always stays until its last handle is closed.
+                // Delete, POSIX semantics, image check, ignore read-only. With the second one the
+                // name goes with this handle, and otherwise with the last one that is open.
+                // Programs ask for that by default, but Windows' client uses the older class for
+                // everything and leaves it out.
+                let early = class == 13 || flags & 2 != 0;
                 if flags & !0x17 != 0 {
                     return Err(NOT_SUPPORTED);
                 }
-                self.share.with(|v| v.session.direct().delete(self.id, flags & 1 != 0, flags & 0x10 != 0).map_err(|e| match e {
+                self.share.with(|v| v.session.direct().delete(self.id, flags & 1 != 0, flags & 0x10 != 0, early).map_err(|e| match e {
                     Status::Denied => CANNOT_DELETE,
                     e => of(e),
                 }))?;
+                if self.dir && flags & 1 != 0 {
+                    self.unwatched();
+                }
             }
             19 | 20 => {
                 self.may(WRITE_DATA)?;

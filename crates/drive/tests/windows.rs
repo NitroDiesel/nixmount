@@ -1,4 +1,4 @@
-//! What Windows applications rely on: names, searches, sharing and
+//! What Wi        assert!(disk.contains(&"Work".into()) && !disk.iter().any(|n| n.contains("nixmount")));dows applications rely on: names, searches, sharing and
 //! simultaneous requests, on both filesystems.
 mod common;
 #[path = "../../ext4/tests/common/mod.rs"]
@@ -11,6 +11,7 @@ use nixmount_protocol::{
     reply::{Expected, Status, CREATED, DOES_NOT_EXIST, EXISTS, FRAME, MAX_WRITE, OPENED},
     request::*,
 };
+use std::num::NonZeroU64;
 use std::sync::{
     atomic::{AtomicU64, Ordering::SeqCst},
     Arc, Barrier,
@@ -642,4 +643,135 @@ fn the_paths_of_open_files_have_a_limit() {
     w.close(first);
     w.close(dir);
     w.session.detach().unwrap();
+}
+
+fn direct_open(s: &Session, path: &str, rights: u32, disposition: u8) -> Result<u64, Status> {
+    let args = OpenArgs {
+        rights,
+        disposition,
+        ..OPEN_ALL
+    };
+    let path: Vec<_> = path.encode_utf16().collect();
+    s.direct().open(&path, args).map(|o| o.handle)
+}
+
+fn names_in(s: &Session, path: &str) -> Vec<String> {
+    let h = direct_open(s, path, READ_DATA, OPEN).unwrap();
+    let mut out = vec![0; 65536];
+    let args = ListArgs {
+        class: 12,
+        restart: true,
+        single: false,
+        capacity: 65536,
+    };
+    let n = s.direct().list(h, args, true, &[], &mut out);
+    s.direct().close(h).unwrap();
+    let (mut names, mut b) = (vec![], &out[..n.unwrap_or(0)]);
+    while let Some((head, _)) = b.split_first_chunk::<12>() {
+        let number = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap()) as usize;
+        let name: Vec<_> = b[12..12 + number(8)]
+            .as_chunks()
+            .0
+            .iter()
+            .map(|u| u16::from_le_bytes(*u))
+            .collect();
+        names.push(String::from_utf16(&name).unwrap());
+        b = if number(0) == 0 { &[] } else { &b[number(0)..] };
+    }
+    names.retain(|n| n != "." && n != "..");
+    names.sort();
+    names
+}
+
+/// Deletes as `DeleteFile` does, with a handle of its own.
+fn delete(s: &Session, path: &str, early: bool) -> Option<Vec<u16>> {
+    let h = direct_open(s, path, DELETE, OPEN).unwrap();
+    s.direct().delete(h, true, true, early).unwrap();
+    s.direct().close(h).unwrap()
+}
+
+/// Another program still has it open. Its name is free at once, and that program goes on.
+#[test]
+fn a_file_deleted_early_is_gone_for_everybody_else() {
+    // Whether the names of the folder are remembered or not.
+    for (kind, bytes) in KINDS.iter().flat_map(|k| [(*k, 0), (*k, 1 << 20)]) {
+        let dev = image(kind);
+        let fs = mount(kind, dev.clone(), true);
+        seed(&*fs, "Work", &[b"a", b"b", b"c"]);
+        let mut s = Session::new(fs, NonZeroU64::MIN, true);
+        s.draw_from(&Room {
+            names: Budget::new(bytes),
+            paths: Budget::new(1 << 20),
+        });
+        let d = s.direct();
+        let all = READ_DATA | WRITE_DATA | DELETE;
+        let (a, c) = (
+            direct_open(&s, "Work\\a", all, OPEN).unwrap(),
+            direct_open(&s, "Work\\c", READ_DATA, OPEN).unwrap(),
+        );
+        d.write(a, 0, b"old").unwrap();
+        // Without that wish the name stays until the last handle is closed, as on Windows.
+        assert_eq!(delete(&s, "Work\\c", false), None);
+        assert_eq!(names_in(&s, "Work"), ["a", "b", "c"]);
+        let refused = direct_open(&s, "Work\\c", READ_DATA, OPEN).unwrap_err();
+        assert_eq!(refused, Status::Pending);
+        assert_eq!(d.close(c).unwrap(), Some(wide_units("\\Work\\c")));
+
+        assert_eq!(delete(&s, "work\\A", true), Some(wide_units("\\Work\\a")));
+        assert_eq!(names_in(&s, "Work"), ["b"]);
+        for name in ["Work\\a", "Work\\A"] {
+            let e = direct_open(&s, name, READ_DATA, OPEN).unwrap_err();
+            assert_eq!(e, Status::Missing);
+        }
+        assert!(d.info(a).unwrap().deleting);
+        assert_eq!(d.delete(a, false, false, false), Err(Status::Missing));
+        assert_eq!(d.rename(a, &wide_units("back"), false), Err(Status::Pending));
+        d.delete(a, true, false, true).unwrap();
+        // Something new can have the name, twice.
+        let new = direct_open(&s, "Work\\a", all, CREATE).unwrap();
+        d.write(new, 0, b"new one").unwrap();
+        assert!(delete(&s, "Work\\a", true).is_some());
+        let b = direct_open(&s, "Work\\b", DELETE, OPEN).unwrap();
+        d.rename(b, &wide_units("Work\\A"), false).unwrap();
+        d.rename(b, &wide_units("Work\\a"), false).unwrap();
+        d.close(b).unwrap();
+        assert_eq!(names_in(&s, "Work"), ["a"]);
+        d.write(a, 3, b"er").unwrap();
+        let mut data = [0; 16];
+        assert_eq!(d.read(a, 0, &mut data), Ok(5));
+        assert_eq!(&data[..5], b"older");
+        assert_eq!(d.read(new, 0, &mut data), Ok(7));
+
+        // Not even their folder has to stay.
+        let e = direct_open(&s, "Work\\a", DELETE, OPEN).unwrap();
+        d.delete(e, true, false, true).unwrap();
+        d.close(e).unwrap();
+        let watcher = direct_open(&s, "Work", READ_DATA, OPEN).unwrap();
+        assert!(delete(&s, "Work", true).is_some());
+        assert!(!names_in(&s, "").contains(&"Work".into()));
+        let again = direct_open(&s, "Work", READ_DATA, CREATE).unwrap();
+        d.close(again).unwrap();
+        d.close(watcher).unwrap();
+        assert_eq!(d.read(a, 0, &mut data), Ok(5));
+        let left = names_in(&s, "");
+        assert!(left.iter().all(|n| !n.contains("nixmount")), "{left:?}");
+        // The news about it was told long ago.
+        assert_eq!(d.close(a).unwrap(), None);
+        d.close_all();
+        s.detach().unwrap();
+        let fs = mount(kind, dev, false);
+        let mut disk = vec![];
+        fs.read_dir(fs.root(), 0, &mut |_, e| {
+            disk.push(String::from_utf8(e.name).unwrap());
+            true
+        })
+        .unwrap();
+        assert!(disk.contains(&"Work".into()));
+        assert!(!disk.iter().any(|n| n.contains("nixmount")), "{disk:?}");
+        fs.unmount().unwrap();
+    }
+}
+
+fn wide_units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
 }
