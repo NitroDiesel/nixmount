@@ -46,7 +46,12 @@ try {
     Set-Content 'J:\before-upgrade.txt' 'written before the upgrade'
     $before = Get-Content (@($settings, $oldSettings) | Where-Object { Test-Path $_ } | Select-Object -First 1) -Raw
 
-    Run $New install
+    $env:NIXMOUNT_MSI_LOG = "$Out/msi.log"
+    try {
+        Run $New install
+    } finally {
+        Remove-Item Env:NIXMOUNT_MSI_LOG
+    }
     $bundled = (Get-FileHash 'app/res/winfsp-2.2.26323.msi').Hash
     Check 'setup kept the new WinFsp uninstaller' ((Get-FileHash "$env:ProgramFiles/NixMount/winfsp.msi").Hash -eq $bundled)
     Check 'Windows installed WinFsp 2.2' ((New-Object -ComObject WindowsInstaller.Installer).ProductState('{6C5B526B-1884-4388-B46B-5349A211BDD4}') -eq 5)
@@ -62,8 +67,14 @@ try {
     Check 'the new version can write' ((Get-Content 'J:\after-upgrade.txt') -eq 'written by the new version')
     Run $New automount off $image
     Run $New unmount 'J:'
+} catch {
+    Write-Host "Upgrade failed at $($_.InvocationInfo.PositionMessage) $($_.Exception.Message)"
+    throw
 } finally {
     $ErrorActionPreference = 'Continue'
+    if (Test-Path "$Out/msi.log") {
+        Select-String "$Out/msi.log" -Pattern 'Return value 3|MainEngineThread is returning|Error [0-9]{4}\.' | ForEach-Object { $_.Line }
+    }
     & $New uninstall 2>&1 | Out-Host
 }
 Check 'uninstall removed the program' (-not (Test-Path "$env:ProgramFiles\NixMount"))

@@ -100,6 +100,7 @@ fn ensure_winfsp(dir: &Path) -> Result<(), String> {
 /// including whoever ran this. Disabled, a locked file just finishes at the next restart.
 fn run_msi(action: &str, msi: &Path) -> Result<Option<i32>, String> {
     let mut cmd = Command::new(system_dir().join("msiexec.exe"));
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg(action).arg(msi).args(["/qn", "/norestart", "MSIRESTARTMANAGERCONTROL=Disable"]);
     if let Some(log) = std::env::var_os("NIXMOUNT_MSI_LOG") {
         cmd.arg("/l*v").arg(log);
