@@ -50,7 +50,7 @@ disk first.
 
 ## Contributors
 
-Built by NitroDiesel and Claude. See [CONTRIBUTORS](CONTRIBUTORS.md).
+Built by NitroDiesel with Claude and Devin. See [CONTRIBUTORS](CONTRIBUTORS.md).
 
 ## License
 
