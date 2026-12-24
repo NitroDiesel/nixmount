@@ -65,6 +65,15 @@ fn main() {
     if args.is_empty() {
         return gui::run();
     }
+    // Stay detached so closing the UI or cancelling the CLI cannot interrupt
+    // the interval between driver removal and installation.
+    if args == ["--install-worker"] && install::elevated() {
+        if let Err(e) = install::install_worker() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // A GUI-subsystem program has no console unless it borrows its parent's.
     // SAFETY: no pointers involved.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };

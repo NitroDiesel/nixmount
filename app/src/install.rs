@@ -190,6 +190,22 @@ fn create_shortcut(exe: &Path) {
 
 /// Installs or upgrades everything. Safe to run again: each step keeps what is already right.
 pub fn install() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let result = Command::new(exe)
+        .arg("--install-worker")
+        .output()
+        .map_err(|e| format!("could not start setup: {e}"))?;
+    if result.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&result.stderr);
+    if error.trim().is_empty() {
+        return Err(format!("setup failed: {}", result.status));
+    }
+    Err(error.trim().to_owned())
+}
+
+pub fn install_worker() -> Result<(), String> {
     let dir = program_dir();
     let dest = dir.join("nixmount.exe");
     let this = std::env::current_exe().map_err(|e| e.to_string())?;
