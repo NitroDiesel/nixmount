@@ -1,6 +1,7 @@
 //! One-step setup. Everything needed ships inside this executable, including the signed
 //! WinFsp installer, so a user runs one file and approves one elevation prompt.
 use crate::{config, service, wide, winfsp};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -205,7 +206,31 @@ pub fn install() -> Result<(), String> {
     Err(error.trim().to_owned())
 }
 
+// Keep the named object alive for the whole operation, including rollback.
+// The kernel closes the handle even if setup exits unexpectedly.
+fn setup_guard() -> Result<OwnedHandle, String> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name = wide(r"Global\NixMount.Setup");
+    // SAFETY: default security, terminated name, and immediate last-error capture.
+    let (raw, error) = unsafe {
+        let raw = CreateMutexW(null(), 0, name.as_ptr());
+        (raw, GetLastError())
+    };
+    if raw.is_null() {
+        return Err(format!("could not reserve setup (Windows error {error})"));
+    }
+    // SAFETY: each successful CreateMutexW returns a new handle owned by the caller.
+    let guard = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if error == ERROR_ALREADY_EXISTS {
+        return Err("NixMount setup is already running. Wait for it to finish.".into());
+    }
+    Ok(guard)
+}
+
 pub fn install_worker() -> Result<(), String> {
+    let _guard = setup_guard()?;
     let dir = program_dir();
     let dest = dir.join("nixmount.exe");
     let this = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -246,6 +271,7 @@ fn replace_program(from: &Path, to: &Path) -> Result<(), String> {
 /// Removes everything `install` added, including WinFsp if NixMount was what installed it.
 /// If another program brought WinFsp, it stays.
 pub fn uninstall() -> Result<(), String> {
+    let _guard = setup_guard()?;
     let dir = program_dir();
     service::unregister()?;
     let _ = std::fs::remove_file(start_menu_link());
