@@ -167,6 +167,7 @@ enum Msg {
     Added(Box<Volume>),
     Done { note: Option<String> },
     Failed(String),
+    ScrubStarted(Target, String),
     Scrub(ScrubState),
     Browser(Box<Browser>),
     /// The outcome of unlock attempt `job`.
@@ -208,7 +209,7 @@ struct App {
     busy: Option<String>,
     banner: Option<(bool, String)>,
     browser: Option<Browser>,
-    scrub: Option<ScrubState>,
+    scrub: Option<(Target, ScrubState)>,
     scanned: bool,
     side_scroll: usize,
     side_max: usize,
@@ -529,7 +530,6 @@ impl App {
                 self.selected = i;
                 self.browser = None;
                 self.banner = None;
-                self.scrub = None;
                 self.detail_scroll = 0;
                 self.focus_pass = self.volumes.get(i).is_some_and(|v| v.locked);
             }
@@ -565,11 +565,19 @@ impl App {
             Act::ToggleAuto => self.toggle_auto(),
             Act::Scrub => {
                 let Some(point) = self.mount_point() else { return };
-                let req = Request::Scrub { point: point.clone() };
-                self.request("Starting verification…", req, None);
-                self.scrub = Some(ScrubState { running: true, point, ..ScrubState::default() });
-                // SAFETY: the window is alive.
-                unsafe { SetTimer(self.hwnd, TIMER_STATUS, 500, None) };
+                if self.scrub.as_ref().is_some_and(|(_, s)| s.running) {
+                    self.banner = Some((true, "Verification is already running".into()));
+                    self.invalidate();
+                    return;
+                }
+                let Some(target) = self.current().map(|v| v.target.clone()) else { return };
+                self.set_busy("Starting verification…");
+                let w = self.wnd();
+                std::thread::spawn(move || match ipc::call(&Request::Scrub { point: point.clone() }) {
+                    Ok(Response::Ok) => w.post(Msg::ScrubStarted(target, point)),
+                    Ok(Response::Error(e)) => w.post(Msg::Failed(e)),
+                    _ => w.post(Msg::Failed("Could not start verification".into())),
+                });
             }
             Act::Snapshot => {
                 let Some(point) = self.mount_point() else { return };
@@ -768,7 +776,9 @@ impl App {
                     }
                 }
                 self.mounts = mounts;
-                if self.scrub.as_ref().is_some_and(|s| self.mount_point().as_ref() != Some(&s.point)) {
+                if self.scrub.as_ref().is_some_and(|(target, s)| {
+                    !self.mounts.iter().any(|m| m.target == *target && m.mount_point == s.point)
+                }) {
                     self.scrub = None;
                 }
                 self.autos = autos;
@@ -806,7 +816,6 @@ impl App {
                     .iter()
                     .map(|x| old.iter().find(|o| o.0 == x.target).map_or_else(Choice::default, |o| o.1.clone()))
                     .collect();
-                let previous = self.current().map(|v| v.target.clone());
                 self.volumes = v;
                 // Keys of volumes that went away go with them; the rest stay unlocked.
                 let present = |u: &Unlocked| self.volumes.iter().any(|x| x.target == u.open.target);
@@ -817,9 +826,6 @@ impl App {
                     }
                 }
                 self.selected = self.selected.min(self.volumes.len().saturating_sub(1));
-                if self.current().map(|v| &v.target) != previous.as_ref() {
-                    self.scrub = None;
-                }
             }
             Msg::Unlocked { job, result } => {
                 if job != self.unlock_job.load(Relaxed) {
@@ -862,13 +868,21 @@ impl App {
                 self.banner = Some((true, e));
                 self.refresh_status();
             }
+            Msg::ScrubStarted(target, point) => {
+                self.busy = None;
+                self.scrub = Some((target, ScrubState { running: true, point, ..ScrubState::default() }));
+                // SAFETY: the window is alive.
+                unsafe { SetTimer(self.hwnd, TIMER_STATUS, 500, None) };
+            }
             Msg::Scrub(s) => {
                 if !s.running {
                     // SAFETY: the window is alive.
                     unsafe { KillTimer(self.hwnd, TIMER_STATUS) };
                 }
-                if self.scrub.as_ref().is_some_and(|old| old.running && old.point == s.point) {
-                    self.scrub = Some(s);
+                if let Some((_, old)) = &mut self.scrub {
+                    if old.running && old.point == s.point {
+                        *old = s;
+                    }
                 }
             }
             Msg::Browser(b) => {
@@ -1303,7 +1317,7 @@ impl App {
         y += self.canvas.px(4.0);
 
         // Live state of a verification pass.
-        if let Some(s) = self.scrub.clone() {
+        if let Some((_, s)) = self.scrub.as_ref().filter(|(target, _)| *target == v.target) {
             let text = if s.running {
                 let pct = (s.done * 100).checked_div(s.total).unwrap_or(0);
                 format!("Verifying… {pct}%")
