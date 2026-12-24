@@ -321,7 +321,7 @@ fn volume_on(write: bool, disk: impl FnOnce(Arc<dyn fscore::BlockDev>) -> Arc<dy
     flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut img).unwrap();
     let fs = ext4::Ext4::open(disk(Arc::new(fscore::MemDev::new(img))), fscore::MountOpts { write, cache_bytes: 0 }).unwrap();
     let fs: Arc<dyn fscore::Filesystem> = Arc::new(fs);
-    Volume { session: Session::new(fs, NonZeroU64::MIN, write), label: "Daten Ã¼".into(), kind: "ext4".into(), serial: 7 }
+    Volume { session: Session::new(fs, NonZeroU64::MIN, write), label: "Daten ü".into(), kind: "ext4".into(), serial: 7 }
 }
 
 /// A server for this program's own user and logon session, with one volume.
