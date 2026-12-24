@@ -6,19 +6,22 @@ Neither driver is required.
 
 ## Getting started
 
-**[NixMount 0.2.4] is the version to use.** Download `NixMount-Setup.exe` from its release page
+**[NixMount 0.2.5] is the version to use.** Download `NixMount-Setup.exe` from its release page
 and run it. Linux volumes get drive letters that work in Explorer and any other file manager,
-and turn writable with **Allow writing**. The drive letters come from [WinFsp], which the
+and turn writable with **Allow writing**. The drive letters come from [WinFsp] 2.2, which the
 installer includes. See the
-[0.2.4 user guide](https://github.com/NitroDiesel/nixmount/blob/v0.2.4/docs/guide.md).
+[0.2.5 user guide](https://github.com/NitroDiesel/nixmount/blob/v0.2.5/docs/guide.md).
 
 ## Next version
 
-**Future releases will be fully independent: NixMount's own driver replaces WinFsp.** The
-[independent Rust driver](driver/README.md) has a read-only request queue and a test harness
-using embedded images. Windows file requests cannot reach the engines through it yet.
-Installer releases are paused until it supports reliable read/write drive letters and file
-transfers. The 0.3.0 installer was withdrawn; its source tag remains available.
+NixMount already reads and writes Btrfs with its own Rust code. The
+[drive-letter branch](https://github.com/NitroDiesel/nixmount/tree/smb/drive-letters)
+uses the Windows SMB client to mount volumes locally on Windows 11 24H2 or later.
+It tests writable mounts without WinFsp or WinBtrfs. This work is experimental.
+
+The [Rust driver](driver/README.md) is a separate experiment with a read-only request
+queue and a test harness using embedded images. The 0.3.0 installer was withdrawn.
+Its source tag remains available.
 
 | Build | Explorer | Files without mounting |
 |---|---|---|
@@ -40,7 +43,7 @@ Use a recent stable Rust toolchain and the Windows SDK to build the desktop prog
 ```
 
 Run `target/x86_64-pc-windows-msvc/release/nixmount.exe` to browse without installing. For drive letters enable
-Windows Projected File System and select **Install**. Installing over 0.2.4 replaces its service and removes access
+Windows Projected File System and select **Install**. Installing over 0.2.5 replaces its service and removes access
 to writable mounts. Keep the older installation if you depend on those mounts.
 
 ## How far to trust it
@@ -62,7 +65,7 @@ These describe the next version.
 
 ## Contributors
 
-Built by NitroDiesel with Claude and Codex. See [CONTRIBUTORS](CONTRIBUTORS.md).
+Built by NitroDiesel with Claude, Codex and Devin. See [CONTRIBUTORS](CONTRIBUTORS.md).
 
 ## License
 
@@ -70,5 +73,5 @@ GPL-2.0-only. See [NOTICE](NOTICE) for how this relates to the original projects
 
 [Ext4Fsd]: https://github.com/bobranten/Ext4Fsd
 [WinBtrfs]: https://github.com/maharmstone/btrfs
-[NixMount 0.2.4]: https://github.com/NitroDiesel/nixmount/releases/tag/v0.2.4
+[NixMount 0.2.5]: https://github.com/NitroDiesel/nixmount/releases/tag/v0.2.5
 [WinFsp]: https://github.com/winfsp/winfsp
