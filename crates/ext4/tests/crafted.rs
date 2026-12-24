@@ -309,9 +309,9 @@ fn an_interrupted_cleanup_goes_on_at_the_next_mount() {
             d.put(BS + g * 32 + 8, &(TABLE as u32 + g as u32).to_le_bytes());
             d.put(bitmap(g), &[0xFF; 32]);
             let ino = g * 256 + 1;
-            // Sixteen groups fit in one transaction. The list still needs many commits.
-            let extent = [(0, g * 32768, 4096)];
-            inode(&d, ino, 0o100600, 0, 4096 * BS, EXTENTS, &node(0, 4, &extent));
+            // One release fits in the journal but two together do not.
+            let extent = [(0, g * 32768, 7168)];
+            inode(&d, ino, 0o100600, 0, 7168 * BS, EXTENTS, &node(0, 4, &extent));
             let next = if g + 1 < GROUPS.end { ino as u32 + 256 } else { 0 };
             d.put(TABLE * BS + (ino - 1) * 256 + 0x14, &next.to_le_bytes());
         }

@@ -510,7 +510,13 @@ impl Fs {
                 self.put_inode(ino, &mut raw)?;
             }
             self.sb.put_u32(0xE8, next);
-            self.make_room()?;
+            // Preserve the next orphan on disk before starting another release.
+            // Two individually valid deletes may exceed the journal together.
+            if self.pending_free.is_empty() {
+                self.make_room()?;
+            } else {
+                self.commit()?;
+            }
             ino = next;
         }
         if deleted > 0 {
