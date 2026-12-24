@@ -1,7 +1,7 @@
 //! One-step setup. Everything needed ships inside this executable, including the signed
 //! WinFsp installer, so a user runs one file and approves one elevation prompt.
 use crate::{config, service, wide, winfsp};
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -206,27 +206,26 @@ pub fn install() -> Result<(), String> {
     Err(error.trim().to_owned())
 }
 
-// Keep the named object alive for the whole operation, including rollback.
-// The kernel closes the handle even if setup exits unexpectedly.
-fn setup_guard() -> Result<OwnedHandle, String> {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+// Reserve a file alongside the program directory, where only administrators
+// can create it. Windows deletes it when setup closes, even after a crash.
+fn setup_guard() -> Result<std::fs::File, String> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
-    let name = wide(r"Global\NixMount.Setup");
-    // SAFETY: default security, terminated name, and immediate last-error capture.
-    let (raw, error) = unsafe {
-        let raw = CreateMutexW(null(), 0, name.as_ptr());
-        (raw, GetLastError())
-    };
-    if raw.is_null() {
-        return Err(format!("could not reserve setup (Windows error {error})"));
-    }
-    // SAFETY: each successful CreateMutexW returns a new handle owned by the caller.
-    let guard = unsafe { OwnedHandle::from_raw_handle(raw) };
-    if error == ERROR_ALREADY_EXISTS {
-        return Err("NixMount setup is already running. Wait for it to finish.".into());
-    }
-    Ok(guard)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(program_dir().with_file_name("NixMount.setup.lock"))
+        .map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+                "NixMount setup is already running. Wait for it to finish.".into()
+            } else {
+                format!("could not reserve setup: {e}")
+            }
+        })
 }
 
 pub fn install_worker() -> Result<(), String> {
