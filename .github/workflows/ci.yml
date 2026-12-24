@@ -53,18 +53,8 @@ jobs:
       - name: End to end through the real service and WinFsp
         shell: pwsh
         env:
-          NIXMOUNT_MSI_LOG: ${{ github.workspace }}e2emsi.log
+          NIXMOUNT_MSI_LOG: ${{ github.workspace }}/e2e/msi.log
         run: ci/windows-e2e.ps1 -Exe (Resolve-Path target/release/nixmount.exe).Path -Out e2e
-      - name: Upgrading from the last release keeps settings and an open mount
-        shell: pwsh
-        run: |
-          Invoke-WebRequest https://github.com/NitroDiesel/nixmount/releases/latest/download/NixMount-Setup.exe -OutFile last-release.exe
-          ci/windows-upgrade.ps1 -Old (Resolve-Path last-release.exe).Path -New (Resolve-Path target/release/nixmount.exe).Path -Out upgrade
-      - name: Upgrading from 0.2.1 moves its settings to where they live now
-        shell: pwsh
-        run: |
-          Invoke-WebRequest https://github.com/NitroDiesel/nixmount/releases/download/v0.2.1/NixMount-Setup.exe -OutFile release-0.2.1.exe
-          ci/windows-upgrade.ps1 -Old (Resolve-Path release-0.2.1.exe).Path -New (Resolve-Path target/release/nixmount.exe).Path -Out upgrade-0.2.1
       - name: The bundled installer is the official, unmodified release
         shell: pwsh
         run: |
@@ -82,6 +72,27 @@ jobs:
             e2e/*.img
             e2e/msi.log
           retention-days: 3
+
+  # Each upgrade starts with the released driver on a fresh Windows installation.
+  upgrade:
+    needs: windows
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        old: ['0.2.4', '0.2.1']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nixmount-windows-x64
+          path: candidate
+      - name: Keep settings and an open writable mount across the upgrade
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/NitroDiesel/nixmount/releases/download/v${{ matrix.old }}/NixMount-Setup.exe -OutFile old.exe
+          ci/windows-upgrade.ps1 -Old (Resolve-Path old.exe).Path -New (Resolve-Path candidate/nixmount.exe).Path -Out upgrade
 
   # What Windows wrote through the whole stack, judged by the real Linux tools.
   verify:
