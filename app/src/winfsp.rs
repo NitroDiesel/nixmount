@@ -808,12 +808,22 @@ unsafe extern "system" fn set_file_size(
     })
 }
 
-unsafe extern "system" fn can_delete(fs: Fsp, ctx: *mut c_void, _name: Pwstr) -> Ntstatus {
+unsafe extern "system" fn can_delete(fs: Fsp, ctx: *mut c_void, name: Pwstr) -> Ntstatus {
     guard(|| {
         let (h, f) = (host(fs), handle(ctx));
         if h.opts.read_only {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
+        if name.is_null() {
+            return STATUS_OBJECT_PATH_NOT_FOUND;
+        }
+        let check = |directory| {
+            let (dir, leaf) = match h.parent_and_name(wstr(name)) {
+                Ok(pair) => pair,
+                Err(status) => return status,
+            };
+            h.fs.check_delete(dir, &leaf, directory).map_or_else(|e| status_of(&e), |()| STATUS_SUCCESS)
+        };
         match h.fs.stat(f.ino) {
             Ok(s) if s.kind == FileKind::Dir => {
                 let mut empty = true;
@@ -824,10 +834,10 @@ unsafe extern "system" fn can_delete(fs: Fsp, ctx: *mut c_void, _name: Pwstr) ->
                 match r {
                     Err(e) => status_of(&e),
                     Ok(()) if !empty => STATUS_DIRECTORY_NOT_EMPTY,
-                    Ok(()) => STATUS_SUCCESS,
+                    Ok(()) => check(true),
                 }
             }
-            Ok(_) => STATUS_SUCCESS,
+            Ok(_) => check(false),
             Err(e) => status_of(&e),
         }
     })

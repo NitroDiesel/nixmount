@@ -512,6 +512,20 @@ impl Filesystem for Ext4 {
         self.op(|f| f.op_link(n, d, name))
     }
 
+    fn check_delete(&self, dir: Ino, name: &[u8], directory: bool) -> Result<()> {
+        let d = id(dir)?;
+        let mut fs = self.write_lock()?;
+        fs.require_write()?;
+        fs.commit()?;
+        // WinFsp cleanup cannot return an error. Rehearse the metadata changes
+        // before approving delete-on-close, then restore the original entry.
+        fs.begin_op();
+        let result = if directory { fs.op_rmdir(d, name) } else { fs.op_unlink(d, name) };
+        let result = result.and_then(|()| fs.check_frees());
+        fs.rollback_op();
+        result
+    }
+
     fn unlink(&self, dir: Ino, name: &[u8]) -> Result<()> {
         let d = id(dir)?;
         self.op(|f| f.op_unlink(d, name))

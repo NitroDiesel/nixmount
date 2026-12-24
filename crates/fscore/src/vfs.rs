@@ -241,6 +241,10 @@ pub trait Filesystem: Send + Sync {
 
     fn create(&self, dir: Ino, name: &[u8], node: NewNode, owner: Owner) -> Result<Ino>;
     fn link(&self, ino: Ino, dir: Ino, name: &[u8]) -> Result<()>;
+    /// Check engine-specific limits before a caller commits to delete on close.
+    fn check_delete(&self, _dir: Ino, _name: &[u8], _directory: bool) -> Result<()> {
+        Ok(())
+    }
     fn unlink(&self, dir: Ino, name: &[u8]) -> Result<()>;
     fn rmdir(&self, dir: Ino, name: &[u8]) -> Result<()>;
     /// Moves an entry; an existing target is replaced only if `replace` is set.
